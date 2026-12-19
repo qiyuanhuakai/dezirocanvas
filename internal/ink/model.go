@@ -10,6 +10,21 @@ import (
 // after pen-up (Spec Section 6.3: 1.5s smooth auto-fade).
 const DefaultLaserFadeDuration = 1500 * time.Millisecond
 
+const (
+	// DefaultPenWidth is the default logical stroke width (px) for crisp PPT writing.
+	DefaultPenWidth = 3.5
+	// DefaultPenThinning is the default gentle velocity-to-width thinning factor.
+	DefaultPenThinning = 0.25
+	// MinThinning and MaxThinning bound the configurable velocity-to-width thinning slider.
+	MinThinning = 0.0
+	MaxThinning = 0.8
+)
+
+// ClampThinning clamps a velocity-to-width thinning factor to [MinThinning, MaxThinning].
+func ClampThinning(v float64) float64 {
+	return clamp(v, MinThinning, MaxThinning)
+}
+
 // RawPoint represents a timestamped 2D input sample in logical canvas pixels.
 type RawPoint struct {
 	X, Y float64
@@ -306,7 +321,7 @@ type StrokeStyle struct {
 	Color uint32
 	// BaseWidth is the nominal stroke diameter in logical pixels.
 	BaseWidth float64
-	// Thinning controls velocity-to-width sensitivity in [0, 1].
+	// Thinning controls velocity-to-width sensitivity in [MinThinning, MaxThinning] ([0.0, 0.8]).
 	// 0 produces uniform width; higher values make fast strokes thinner and
 	// slow/dwell strokes thicker.
 	Thinning float64
@@ -323,15 +338,15 @@ type StrokeStyle struct {
 	Opacity float64
 }
 
-// DefaultPenStyle returns a balanced calligraphic pen preset for presentation writing.
+// DefaultPenStyle returns a balanced, crisp calligraphic pen preset for presentation writing.
 func DefaultPenStyle() StrokeStyle {
 	return StrokeStyle{
 		Color:      RGB(0xE6, 0x39, 0x46), // high-contrast vermilion red
-		BaseWidth:  5.0,
-		Thinning:   0.65,
+		BaseWidth:  DefaultPenWidth,
+		Thinning:   DefaultPenThinning,
 		Smoothing:  0.5,
-		StartTaper: 12.0,
-		EndTaper:   22.0,
+		StartTaper: 8.0,
+		EndTaper:   16.0,
 		Mode:       ToolPen,
 		Opacity:    1.0,
 	}
@@ -341,7 +356,7 @@ func DefaultPenStyle() StrokeStyle {
 func DefaultHighlighterStyle() StrokeStyle {
 	return StrokeStyle{
 		Color:      RGB(0xFF, 0xD6, 0x0A), // bright presentation yellow
-		BaseWidth:  22.0,
+		BaseWidth:  20.0,
 		Thinning:   0.0,
 		Smoothing:  0.45,
 		StartTaper: 0.0,
@@ -355,11 +370,11 @@ func DefaultHighlighterStyle() StrokeStyle {
 func DefaultLaserStyle() StrokeStyle {
 	return StrokeStyle{
 		Color:      RGB(0xFF, 0x2A, 0x55),
-		BaseWidth:  6.0,
-		Thinning:   0.35,
+		BaseWidth:  4.0,
+		Thinning:   0.20,
 		Smoothing:  0.4,
-		StartTaper: 6.0,
-		EndTaper:   18.0,
+		StartTaper: 5.0,
+		EndTaper:   14.0,
 		Mode:       ToolLaser,
 		Opacity:    0.95,
 	}
@@ -974,6 +989,9 @@ func ensureStrokeBounds(s *Stroke) {
 // Internal geometry helpers shared across ink package files.
 
 func clamp(v, lo, hi float64) float64 {
+	if math.IsNaN(v) {
+		return lo
+	}
 	if v < lo {
 		return lo
 	}
@@ -981,6 +999,10 @@ func clamp(v, lo, hi float64) float64 {
 		return hi
 	}
 	return v
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func distSqPointToSegment(p, a, b Vec2) float64 {

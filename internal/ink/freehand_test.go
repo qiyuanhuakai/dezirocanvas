@@ -224,3 +224,223 @@ func TestGenerateShapeOutlines(t *testing.T) {
 		t.Fatalf("hollow ellipse should emit 2 contours [outer, inner], got %d", len(ellContours))
 	}
 }
+
+func TestFreehandShortDragFastDragCollinearAndNaNResilience(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	style := DefaultPenStyle()
+
+	cases := []struct {
+		name string
+		pts  []RawPoint
+	}{
+		{
+			name: "single point tap",
+			pts:  []RawPoint{{X: 120, Y: 80, T: t0}},
+		},
+		{
+			name: "duplicate tap points (click without move)",
+			pts: []RawPoint{
+				{X: 120, Y: 80, T: t0},
+				{X: 120, Y: 80, T: t0.Add(40 * time.Millisecond)},
+			},
+		},
+		{
+			name: "sub-pixel 0.3px micro-drag",
+			pts: []RawPoint{
+				{X: 120, Y: 80, T: t0},
+				{X: 120.3, Y: 80.1, T: t0.Add(10 * time.Millisecond)},
+			},
+		},
+		{
+			name: "very short 2px drag",
+			pts: []RawPoint{
+				{X: 120, Y: 80, T: t0},
+				{X: 122, Y: 80, T: t0.Add(10 * time.Millisecond)},
+			},
+		},
+		{
+			name: "short 5px tick mark",
+			pts: []RawPoint{
+				{X: 120, Y: 80, T: t0},
+				{X: 122.5, Y: 81.5, T: t0.Add(8 * time.Millisecond)},
+				{X: 125, Y: 83, T: t0.Add(16 * time.Millisecond)},
+			},
+		},
+		{
+			name: "2-point 8px quick stroke",
+			pts: []RawPoint{
+				{X: 120, Y: 80, T: t0},
+				{X: 128, Y: 80, T: t0.Add(8 * time.Millisecond)},
+			},
+		},
+		{
+			name: "fast 2-point flick",
+			pts: []RawPoint{
+				{X: 50, Y: 50, T: t0},
+				{X: 350, Y: 50, T: t0.Add(5 * time.Millisecond)},
+			},
+		},
+		{
+			name: "collinear 180-degree hairpin reversal",
+			pts: []RawPoint{
+				{X: 100, Y: 100, T: t0},
+				{X: 150, Y: 100, T: t0.Add(15 * time.Millisecond)},
+				{X: 200, Y: 100, T: t0.Add(30 * time.Millisecond)},
+				{X: 150, Y: 100, T: t0.Add(45 * time.Millisecond)},
+				{X: 100, Y: 100, T: t0.Add(60 * time.Millisecond)},
+			},
+		},
+		{
+			name: "points mixed with NaN and Inf",
+			pts: []RawPoint{
+				{X: math.NaN(), Y: 10, T: t0},
+				{X: 100, Y: 100, T: t0.Add(10 * time.Millisecond)},
+				{X: math.Inf(1), Y: 100, T: t0.Add(20 * time.Millisecond)},
+				{X: 140, Y: 110, T: t0.Add(30 * time.Millisecond)},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			poly := GenerateStrokeOutline(tc.pts, style)
+			assertValidPolygon(t, poly)
+			b := RectFromPoints(poly)
+			if b.Width() < 1.0 || b.Height() < 1.0 {
+				t.Fatalf("outline collapsed to invisible bounds %+v", b)
+			}
+			// Also verify live incomplete preview is valid and non-empty.
+			live := GenerateStrokeOutlineWithOptions(tc.pts, style, false)
+			assertValidPolygon(t, live)
+		})
+	}
+
+	// NaN style parameters must never poison outline generation.
+	badStyle := StrokeStyle{
+		BaseWidth:  math.NaN(),
+		Thinning:   math.NaN(),
+		StartTaper: math.NaN(),
+		EndTaper:   math.Inf(1),
+		Mode:       ToolPen,
+	}
+	poly := GenerateStrokeOutline([]RawPoint{
+		{X: 10, Y: 10, T: t0},
+		{X: 90, Y: 10, T: t0.Add(30 * time.Millisecond)},
+	}, badStyle)
+	assertValidPolygon(t, poly)
+
+	// BuildStroke with a degenerate empty SnappedShape must fall back to freehand outline
+	// rather than producing an empty/invisible stroke.
+	degenerateSnap := &SnappedShape{Kind: ShapeRect, Rect: EmptyRect()}
+	st := BuildStroke([]RawPoint{
+		{X: 10, Y: 10, T: t0},
+		{X: 80, Y: 10, T: t0.Add(30 * time.Millisecond)},
+	}, style, degenerateSnap)
+	assertValidPolygon(t, st.Outline)
+	if st.SnappedShape != nil {
+		t.Fatalf("expected degenerate SnappedShape to fall back to freehand (SnappedShape=nil)")
+	}
+	if st.Bounds.IsEmpty() {
+		t.Fatalf("expected non-empty Bounds on fallback stroke")
+	}
+}
+
+func TestDefaultPenGentleThinningVsHighThinning(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+
+	slowPts := make([]RawPoint, 40)
+	fastPts := make([]RawPoint, 40)
+	for i := range slowPts {
+		slowPts[i] = RawPoint{X: float64(i) * 5.0, Y: 100, T: t0.Add(time.Duration(i*50) * time.Millisecond)}
+		fastPts[i] = RawPoint{X: float64(i) * 10.0, Y: 100, T: t0.Add(time.Duration(i*5) * time.Millisecond)}
+	}
+
+	gentle := DefaultPenStyle()
+	gentle.StartTaper = 0
+	gentle.EndTaper = 0
+	gentleRatio := measureCrossSectionHeight(GenerateStrokeOutline(slowPts, gentle), 120, 10) /
+		measureCrossSectionHeight(GenerateStrokeOutline(fastPts, gentle), 200, 15)
+
+	strong := gentle
+	strong.Thinning = MaxThinning
+	strongRatio := measureCrossSectionHeight(GenerateStrokeOutline(slowPts, strong), 120, 10) /
+		measureCrossSectionHeight(GenerateStrokeOutline(fastPts, strong), 200, 15)
+
+	if gentleRatio < 1.05 || gentleRatio > 1.45 {
+		t.Fatalf("expected gentle default thinning ratio in [1.05, 1.45], got %.3f", gentleRatio)
+	}
+	if strongRatio <= gentleRatio {
+		t.Fatalf("expected MaxThinning ratio (%.3f) > default gentle ratio (%.3f)", strongRatio, gentleRatio)
+	}
+
+	// Zero thinning must yield uniform stroke width.
+	uniform := gentle
+	uniform.Thinning = 0
+	uSlow := measureCrossSectionHeight(GenerateStrokeOutline(slowPts, uniform), 120, 10)
+	uFast := measureCrossSectionHeight(GenerateStrokeOutline(fastPts, uniform), 200, 15)
+	if math.Abs(uSlow-uFast) > 0.2 {
+		t.Fatalf("Thinning=0 should give uniform width: slow=%.3f fast=%.3f", uSlow, uFast)
+	}
+}
+
+func TestFreehandChineseWidthRangeAndDtJitterImmunity(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	style := DefaultPenStyle()
+	style.BaseWidth = 10.0
+	style.Thinning = MaxThinning // 0.8 (maximum variation)
+	style.StartTaper = 0
+	style.EndTaper = 0
+
+	// 1. Extreme slow (10 px/s) vs extreme fast (10,000 px/s) must stay strictly
+	// within [0.75x, 1.15x] of BaseWidth (7.5px .. 11.5px).
+	slowPts := make([]RawPoint, 40)
+	fastPts := make([]RawPoint, 40)
+	for i := range slowPts {
+		slowPts[i] = RawPoint{X: float64(i) * 2.0, Y: 100, T: t0.Add(time.Duration(i*200) * time.Millisecond)}
+		fastPts[i] = RawPoint{X: float64(i) * 40.0, Y: 100, T: t0.Add(time.Duration(i*4) * time.Millisecond)}
+	}
+	slowThick := measureCrossSectionHeight(GenerateStrokeOutline(slowPts, style), 40, 8)
+	fastThick := measureCrossSectionHeight(GenerateStrokeOutline(fastPts, style), 800, 40)
+	if slowThick > style.BaseWidth*1.16 || slowThick < style.BaseWidth*0.95 {
+		t.Fatalf("slow stroke width %.3f outside steady Chinese upper bound [9.5, 11.5]", slowThick)
+	}
+	if fastThick < style.BaseWidth*0.74 || fastThick > style.BaseWidth*1.0 {
+		t.Fatalf("fast stroke width %.3f outside steady Chinese lower bound [7.5, 10.0]", fastThick)
+	}
+
+	// 2. Simulate severe dt jitter (alternating 0.5ms polling bursts and 250ms OS stalls)
+	// on a uniformly spaced stroke: dt clamping + EMA velocity + maxDeltaRadius clamp
+	// must prevent "糖葫芦" sausage-link width spikes!
+	jitterPts := make([]RawPoint, 40)
+	curT := t0
+	for i := range jitterPts {
+		if i > 0 {
+			if i%2 == 0 {
+				curT = curT.Add(500 * time.Microsecond) // high-polling burst
+			} else {
+				curT = curT.Add(250 * time.Millisecond) // OS stall
+			}
+		}
+		jitterPts[i] = RawPoint{X: float64(i) * 6.0, Y: 100, T: curT}
+	}
+	poly := GenerateStrokeOutline(jitterPts, style)
+	assertValidPolygon(t, poly)
+
+	minW := math.Inf(1)
+	maxW := 0.0
+	for x := 30.0; x <= 200.0; x += 12.0 {
+		h := measureCrossSectionHeight(poly, x, 6.0)
+		if h <= 0 {
+			continue
+		}
+		if h < minW {
+			minW = h
+		}
+		if h > maxW {
+			maxW = h
+		}
+	}
+	if maxW-minW > style.BaseWidth*0.20 {
+		t.Fatalf("dt jitter caused sausage-link width twitching: minW=%.2f maxW=%.2f (diff=%.2f)", minW, maxW, maxW-minW)
+	}
+}

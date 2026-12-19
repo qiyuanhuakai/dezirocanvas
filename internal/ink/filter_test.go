@@ -165,3 +165,27 @@ func TestOneEuroSmoothCurveDoesNotFalseReset(t *testing.T) {
 		t.Fatalf("smooth circle should not trigger false corner resets, got %d", resets)
 	}
 }
+
+func TestOneEuroIgnoresNonFiniteInput(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	f := NewOneEuroFilterFromSmoothing(0.5)
+
+	p0, _ := f.FilterPoint(math.NaN(), 10, t0)
+	if math.IsNaN(p0.X) || math.IsNaN(p0.Y) {
+		t.Fatalf("filter returned NaN before init: %+v", p0)
+	}
+
+	p1, _ := f.FilterPoint(50, 60, t0.Add(10*time.Millisecond))
+	if p1.X != 50 || p1.Y != 60 {
+		t.Fatalf("expected clean init after ignored NaN, got %+v", p1)
+	}
+
+	p2, _ := f.FilterPoint(math.Inf(1), math.NaN(), t0.Add(20*time.Millisecond))
+	if math.IsNaN(p2.X) || math.IsNaN(p2.Y) || math.IsInf(p2.X, 0) || math.IsInf(p2.Y, 0) {
+		t.Fatalf("non-finite sample corrupted filter state: %+v", p2)
+	}
+	p3, _ := f.FilterPoint(70, 80, t0.Add(30*time.Millisecond))
+	if math.IsNaN(p3.X) || math.IsNaN(p3.Y) {
+		t.Fatalf("subsequent valid sample produced NaN: %+v", p3)
+	}
+}

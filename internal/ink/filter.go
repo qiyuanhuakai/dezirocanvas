@@ -204,6 +204,10 @@ func (f *OneEuroFilter2D) FilterCornerAware(p RawPoint) ([]RawPoint, bool) {
 // FilterPoint filters (x, y) at timestamp t and returns the filtered position
 // along with a boolean indicating whether a corner-preservation reset occurred.
 func (f *OneEuroFilter2D) FilterPoint(x, y float64, t time.Time) (Vec2, bool) {
+	if !isFinite(x) || !isFinite(y) {
+		f.lastCorner = false
+		return f.xHat, false
+	}
 	raw := Vec2{X: x, Y: y}
 	f.lastCorner = false
 

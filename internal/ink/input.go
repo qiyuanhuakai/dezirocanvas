@@ -31,6 +31,20 @@ func NormalizeHoldKey(key string) HoldKey {
 	}
 }
 
+const (
+	// DefaultPrecisionScale is the default Hold-to-Draw "Sniper Button" software
+	// low-DPI delta multiplier (0.50x = half speed for ultra-steady handwriting).
+	DefaultPrecisionScale = 0.50
+	// MinPrecisionScale and MaxPrecisionScale clamp the configurable PrecisionScale.
+	MinPrecisionScale = 0.35
+	MaxPrecisionScale = 1.00
+)
+
+// ClampPrecisionScale clamps a Hold-to-Draw precision delta scale to [0.35, 1.0].
+func ClampPrecisionScale(v float64) float64 {
+	return clamp(v, MinPrecisionScale, MaxPrecisionScale)
+}
+
 // InputConfig configures the Hold-to-Draw input decoupling state machine.
 type InputConfig struct {
 	// HoldToDrawEnabled enables keyboard hold (Space / Z) as primary pen-down.
@@ -39,21 +53,29 @@ type InputConfig struct {
 	TriggerKey HoldKey
 	// MouseFallbackEnabled keeps traditional left mouse button press as fallback pen-down.
 	MouseFallbackEnabled bool
-	// Smoothing configures the internal One Euro Filter in [0, 1].
+	// Smoothing configures the internal Spring-Mass-Damper filter in [0, 1].
 	Smoothing float64
 	// DwellRadius is the movement threshold (px) used for DwellDuration tracking.
 	DwellRadius float64
+	// SniperSlowdownEnabled enables software low-DPI delta scaling during keyboard Hold-to-Draw.
+	SniperSlowdownEnabled bool
+	// PrecisionScale scales pointer movement deltas while SniperSlowdownEnabled is active
+	// (default 0.50, clamped to [0.35, 1.0]).
+	PrecisionScale float64
 }
 
 // DefaultInputConfig returns the recommended Hold-to-Draw configuration:
-// Space key primary pen-down + mouse left-button fallback + balanced 0.5 smoothing.
+// Space key primary pen-down + mouse left-button fallback + balanced 0.5 smoothing
+// + 0.50x Sniper Slowdown during keyboard Hold-to-Draw.
 func DefaultInputConfig() InputConfig {
 	return InputConfig{
-		HoldToDrawEnabled:    true,
-		TriggerKey:           HoldKeySpace,
-		MouseFallbackEnabled: true,
-		Smoothing:            0.5,
-		DwellRadius:          DefaultSnapConfig().DwellRadius,
+		HoldToDrawEnabled:     true,
+		TriggerKey:            HoldKeySpace,
+		MouseFallbackEnabled:  true,
+		Smoothing:             0.5,
+		DwellRadius:           DefaultSnapConfig().DwellRadius,
+		SniperSlowdownEnabled: true,
+		PrecisionScale:        DefaultPrecisionScale,
 	}
 }
 
@@ -97,25 +119,28 @@ type InputResult struct {
 	CornerReset bool       // true when One Euro Filter reset inertia on a corner
 }
 
-// InputController implements the Hold-to-Draw input decoupling state machine
+	// InputController implements the Hold-to-Draw input decoupling state machine
 // (Spec Section 4.1). It cleanly decouples keyboard pen-down (`Space` / `Z`)
 // and mouse left-button fallback so pressing/releasing both concurrently never
-// triggers a premature pen-up, manages tool mode transitions safely, and tracks
-// both raw cursor and One-Euro-filtered nib positions.
+// triggers a premature pen-up, applies optional Sniper Slowdown delta scaling
+// during keyboard Hold-to-Draw, manages tool mode transitions safely, and tracks
+// both raw cursor and Spring-Mass-Damper filtered nib positions.
 type InputController struct {
 	cfg  InputConfig
 	mode ToolMode
 
-	keyDown   bool
-	mouseDown bool
-	drawing   bool
-	erasing   bool
+	keyDown      bool
+	mouseDown    bool
+	drawing      bool
+	erasing      bool
+	sniperActive bool
 
 	hasCursor    bool
 	rawCursor    Vec2
+	virtualPos   Vec2
 	filteredNib  Vec2
-	cursorFilter *OneEuroFilter2D
-	strokeFilter *OneEuroFilter2D
+	cursorFilter *SpringFilter2D
+	strokeFilter *SpringFilter2D
 
 	activePoints []RawPoint
 	dwellAnchor  Vec2
@@ -128,8 +153,8 @@ func NewInputController(cfg InputConfig) *InputController {
 	return &InputController{
 		cfg:          cfg,
 		mode:         ToolPassThrough,
-		cursorFilter: NewOneEuroFilterFromSmoothing(cfg.Smoothing),
-		strokeFilter: NewOneEuroFilterFromSmoothing(cfg.Smoothing),
+		cursorFilter: NewSpringFilterFromSmoothing(cfg.Smoothing),
+		strokeFilter: NewSpringFilterFromSmoothing(cfg.Smoothing),
 	}
 }
 
@@ -142,6 +167,11 @@ func sanitizeInputConfig(cfg InputConfig) InputConfig {
 	cfg.Smoothing = clamp(cfg.Smoothing, 0, 1)
 	if cfg.DwellRadius <= 0 {
 		cfg.DwellRadius = DefaultSnapConfig().DwellRadius
+	}
+	if !isFinite(cfg.PrecisionScale) || cfg.PrecisionScale <= 0 {
+		cfg.PrecisionScale = DefaultPrecisionScale
+	} else {
+		cfg.PrecisionScale = ClampPrecisionScale(cfg.PrecisionScale)
 	}
 	return cfg
 }
@@ -165,24 +195,56 @@ func (c *InputController) SetTriggerKey(key HoldKey) {
 	if norm == "" {
 		return
 	}
+	if norm != c.cfg.TriggerKey {
+		c.keyDown = false
+	}
 	c.cfg.TriggerKey = norm
 }
 
 // SetHoldToDraw toggles keyboard Hold-to-Draw mode.
 func (c *InputController) SetHoldToDraw(enabled bool) {
 	c.cfg.HoldToDrawEnabled = enabled
+	if !enabled {
+		c.keyDown = false
+	}
 }
 
 // SetMouseFallback toggles mouse left-button fallback pen-down.
 func (c *InputController) SetMouseFallback(enabled bool) {
 	c.cfg.MouseFallbackEnabled = enabled
+	if !enabled {
+		c.mouseDown = false
+	}
 }
 
-// SetSmoothing updates the One Euro Filter smoothing factor in [0, 1].
+// SetSmoothing updates the Spring-Mass-Damper smoothing factor in [0, 1].
 func (c *InputController) SetSmoothing(smoothing float64) {
 	c.cfg.Smoothing = clamp(smoothing, 0, 1)
 	c.cursorFilter.SetSmoothing(c.cfg.Smoothing)
 	c.strokeFilter.SetSmoothing(c.cfg.Smoothing)
+}
+
+// SetSniperSlowdown enables or disables Hold-to-Draw software low-DPI delta scaling.
+func (c *InputController) SetSniperSlowdown(enabled bool) {
+	c.cfg.SniperSlowdownEnabled = enabled
+	if !enabled && !c.drawing {
+		c.sniperActive = false
+	}
+}
+
+// SetPrecisionScale updates the Hold-to-Draw sniper delta scale in [0.35, 1.0].
+func (c *InputController) SetPrecisionScale(scale float64) {
+	if !isFinite(scale) || scale <= 0 {
+		c.cfg.PrecisionScale = DefaultPrecisionScale
+		return
+	}
+	c.cfg.PrecisionScale = ClampPrecisionScale(scale)
+}
+
+// IsSniperActive reports whether software low-DPI delta scaling is currently
+// engaged on the active stroke.
+func (c *InputController) IsSniperActive() bool {
+	return c.drawing && c.sniperActive
 }
 
 // Mode returns the current ToolMode.
@@ -192,23 +254,29 @@ func (c *InputController) Mode() ToolMode {
 
 // SetMode transitions the controller to a new ToolMode. If a stroke is
 // currently active, it is cleanly finalized and returned as ActionStrokeEnd.
-// Transitioning to ToolPassThrough also clears held key/mouse latches because
-// pass-through windows stop receiving key/pointer release events.
+// Held key/mouse latches are cleared on every mode transition so switching tools
+// (e.g. clicking a toolbar button or pressing a hotkey mid-hold) never leaves a
+// stuck latch that swallows the next stroke.
 func (c *InputController) SetMode(mode ToolMode, now time.Time) InputResult {
 	if mode == c.mode {
 		return InputResult{Action: ActionNone}
 	}
+	prevMode := c.mode
 	var res InputResult
 	if c.drawing {
 		res = c.finishStroke(now)
 	}
 	c.erasing = false
+	c.keyDown = false
+	c.mouseDown = false
+	c.sniperActive = false
 	c.mode = mode
 	if mode == ToolPassThrough {
-		c.keyDown = false
-		c.mouseDown = false
 		c.cursorFilter.Reset()
 		c.strokeFilter.Reset()
+	} else if prevMode == ToolPassThrough && c.hasCursor {
+		c.cursorFilter.Reset()
+		c.filteredNib = c.rawCursor
 	}
 	return res
 }
@@ -244,6 +312,40 @@ func (c *InputController) ActivePoints() []RawPoint {
 	return out
 }
 
+// PredictedNib returns a transient 1-frame predicted nib coordinate while
+// actively drawing (and false when hovering, stopped, or right after a corner
+// reset). It never mutates recorded stroke points.
+func (c *InputController) PredictedNib(horizon time.Duration) (Vec2, bool) {
+	if !c.drawing || c.strokeFilter.LastCornerDetected() || len(c.activePoints) < 2 {
+		return c.filteredNib, false
+	}
+	pred, ok := PredictStrokeTip(c.activePoints, horizon)
+	if !ok {
+		return c.filteredNib, false
+	}
+	return pred.Vec2(), true
+}
+
+// PredictedPoints returns a fresh copy of ActivePoints with a single transient
+// 1-frame predicted tip appended when moving smoothly. It NEVER mutates the
+// controller's recorded activePoints slice.
+func (c *InputController) PredictedPoints(horizon time.Duration) []RawPoint {
+	if !c.drawing || len(c.activePoints) == 0 {
+		return nil
+	}
+	if c.strokeFilter.LastCornerDetected() || len(c.activePoints) < 2 {
+		return c.ActivePoints()
+	}
+	pred, ok := PredictStrokeTip(c.activePoints, horizon)
+	if !ok {
+		return c.ActivePoints()
+	}
+	out := make([]RawPoint, len(c.activePoints)+1)
+	copy(out, c.activePoints)
+	out[len(c.activePoints)] = pred
+	return out
+}
+
 // DwellDuration returns how long the pointer has remained within DwellRadius
 // during the current active stroke. Returns 0 when not drawing.
 func (c *InputController) DwellDuration(now time.Time) time.Duration {
@@ -260,15 +362,23 @@ func (c *InputController) DwellDuration(now time.Time) time.Duration {
 // OnPointerMove updates pointer coordinates and advances any active stroke or
 // erase drag.
 func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
+	if !isFinite(x) || !isFinite(y) {
+		return InputResult{Action: ActionNone}
+	}
 	t = ensureTime(t)
+	prevRaw := c.rawCursor
+	hadCursor := c.hasCursor
 	c.rawCursor = Vec2{X: x, Y: y}
 	c.hasCursor = true
 
 	if c.mode == ToolPassThrough {
+		// Keep filteredNib aligned with rawCursor so re-entering Draw Mode
+		// immediately displays the nib crosshair at the current cursor location.
+		c.filteredNib = c.rawCursor
 		return InputResult{Action: ActionNone}
 	}
 
-	// Keep filtered nib updated for visual crosshair even when hovering.
+	// Keep filtered nib updated for visual crosshair even when hovering (1:1).
 	nibPos, _ := c.cursorFilter.FilterPoint(x, y, t)
 	c.filteredNib = nibPos
 
@@ -280,13 +390,30 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 	}
 
 	if c.drawing && c.mode.IsDrawingTool() {
-		pts, corner := c.strokeFilter.FilterCornerAware(RawPoint{X: x, Y: y, T: t})
+		wasEmpty := len(c.activePoints) == 0
+		targetPos := c.rawCursor
+		if c.sniperActive {
+			if !hadCursor || wasEmpty {
+				c.virtualPos = c.rawCursor
+			} else {
+				delta := c.rawCursor.Sub(prevRaw)
+				c.virtualPos = c.virtualPos.Add(delta.Scale(c.cfg.PrecisionScale))
+			}
+			targetPos = c.virtualPos
+		}
+
+		pts, corner := c.strokeFilter.FilterCornerAware(RawPoint{X: targetPos.X, Y: targetPos.Y, T: t})
 		for _, fp := range pts {
 			c.activePoints = append(c.activePoints, fp)
 		}
 		lastPt := pts[len(pts)-1]
 		c.filteredNib = lastPt.Vec2()
-		c.updateDwell(lastPt.Vec2(), t)
+		if wasEmpty {
+			c.dwellAnchor = lastPt.Vec2()
+			c.lastMoveTime = t
+		} else {
+			c.updateDwell(lastPt.Vec2(), t)
+		}
 		return InputResult{
 			Action:      ActionStrokeUpdate,
 			Point:       lastPt,
@@ -318,7 +445,16 @@ func (c *InputController) OnKeyDown(key string, t time.Time) (InputResult, bool)
 	wasEngaged := c.isEngaged()
 	c.keyDown = true
 	if wasEngaged {
-		// Mouse was already holding pen down; continue seamlessly without restarting.
+		// Mouse was already holding pen down; continue seamlessly and engage
+		// sniper slowdown from the current stroke anchor without jumping.
+		if c.drawing && c.cfg.SniperSlowdownEnabled && !c.sniperActive {
+			c.sniperActive = true
+			if len(c.activePoints) > 0 {
+				c.virtualPos = c.rawCursor
+			} else {
+				c.virtualPos = c.rawCursor
+			}
+		}
 		return InputResult{Action: ActionNone}, true
 	}
 	return c.engage(ensureTime(t)), true
@@ -383,13 +519,19 @@ func (c *InputController) OnFocusLost(t time.Time) InputResult {
 // Cancel aborts any active stroke without emitting ActionStrokeEnd and clears
 // held input latches.
 func (c *InputController) Cancel() {
+	wasSniper := c.sniperActive
 	c.keyDown = false
 	c.mouseDown = false
 	c.drawing = false
 	c.erasing = false
+	c.sniperActive = false
 	c.activePoints = nil
 	c.lastMoveTime = time.Time{}
 	c.strokeFilter.Reset()
+	if wasSniper && c.hasCursor {
+		c.cursorFilter.Reset()
+		c.filteredNib = c.rawCursor
+	}
 }
 
 func (c *InputController) isEngaged() bool {
@@ -420,6 +562,7 @@ func (c *InputController) engage(t time.Time) InputResult {
 	}
 
 	c.drawing = true
+	c.sniperActive = c.cfg.SniperSlowdownEnabled && c.keyDown
 	c.strokeFilter.Reset()
 	c.activePoints = c.activePoints[:0]
 
@@ -428,7 +571,8 @@ func (c *InputController) engage(t time.Time) InputResult {
 		return InputResult{Action: ActionStrokeStart}
 	}
 
-	startPt := c.strokeFilter.Filter(RawPoint{X: c.rawCursor.X, Y: c.rawCursor.Y, T: t})
+	c.virtualPos = c.rawCursor
+	startPt := c.strokeFilter.Filter(RawPoint{X: c.virtualPos.X, Y: c.virtualPos.Y, T: t})
 	c.filteredNib = startPt.Vec2()
 	c.activePoints = append(c.activePoints, startPt)
 	c.dwellAnchor = startPt.Vec2()
@@ -452,8 +596,17 @@ func (c *InputController) disengage(t time.Time) InputResult {
 }
 
 func (c *InputController) finishStroke(t time.Time) InputResult {
+	wasSniper := c.sniperActive
 	c.drawing = false
+	c.sniperActive = false
 	c.lastMoveTime = time.Time{}
+
+	if wasSniper && c.hasCursor {
+		// Resume 1:1 hover cleanly at the real cursor position so toolbar/UI
+		// clicking never feels offset after a sniper-slowed stroke.
+		c.cursorFilter.Reset()
+		c.filteredNib = c.rawCursor
+	}
 
 	if len(c.activePoints) == 0 {
 		c.activePoints = nil

@@ -9,9 +9,23 @@ const (
 	// halfPressureVelocity is the writing velocity (px/s) at which simulated
 	// pressure equals 0.5 in the inverse velocity-to-radius mapping.
 	halfPressureVelocity = 480.0
-	// pressureLowPassAlpha controls how smoothly stroke width responds to
-	// instantaneous speed changes (lower = smoother width transitions).
+	// velocityEMAAlpha applies exponential moving average smoothing directly to
+	// instantaneous velocity so high-polling jitter never causes sausage-link blobs.
+	velocityEMAAlpha = 0.25
+	// pressureLowPassAlpha controls how smoothly simulated pressure responds to
+	// velocity changes (lower = smoother width transitions).
 	pressureLowPassAlpha = 0.25
+	// minFrameDtSec and maxFrameDtSec clamp per-segment dt to [4ms, 50ms] to
+	// neutralize OS scheduler stalls and high-polling-rate event bursts.
+	minFrameDtSec = 0.004
+	maxFrameDtSec = 0.050
+	// minPenWidthFactor and maxPenWidthFactor bound velocity-modulated Pen width
+	// to [0.75x, 1.15x] of BaseWidth for steady, grounded Chinese handwriting.
+	minPenWidthFactor = 0.75
+	maxPenWidthFactor = 1.15
+	// maxStepRadiusDeltaRatio caps per-step radius change to 6% of halfWidth so
+	// sudden speed noise can never create "糖葫芦" sausage-link width twitching.
+	maxStepRadiusDeltaRatio = 0.06
 	// capSegments is the number of polyline segments used for rounded caps and
 	// outer corner arcs.
 	capSegments = 10
@@ -40,8 +54,8 @@ func GenerateStrokeOutlineWithOptions(points []RawPoint, style StrokeStyle, isCo
 		return nil
 	}
 	baseWidth := style.BaseWidth
-	if baseWidth <= 0 {
-		baseWidth = 4.0
+	if !isFinite(baseWidth) || baseWidth <= 0 {
+		baseWidth = DefaultPenWidth
 	}
 	halfW := baseWidth * 0.5
 
@@ -57,7 +71,7 @@ func GenerateStrokeOutlineWithOptions(points []RawPoint, style StrokeStyle, isCo
 		r := halfW
 		if style.Mode == ToolPen && style.Thinning > 0 {
 			// A brief press/dwell produces a slightly fuller ink dot.
-			r = halfW * (1.0 + 0.25*clamp(style.Thinning, 0, 1))
+			r = halfW * (1.0 + 0.25*ClampThinning(style.Thinning))
 		}
 		return generateCirclePolygon(pts[0].Vec2(), math.Max(r, 0.5), 16)
 	}
@@ -84,9 +98,12 @@ type strokeSample struct {
 }
 
 func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool) [][2]float64 {
+	// Subdivide sparse segments (e.g. a fast 2-point flick or 8px quick drag)
+	// so start/end tapers never collapse the stroke body to sub-pixel thickness.
+	pts = subdivideSparsePoints(pts, math.Min(12.0, math.Max(style.BaseWidth, 2.0)))
 	n := len(pts)
 	halfW := style.BaseWidth * 0.5
-	thinning := clamp(style.Thinning, 0, 1)
+	thinning := ClampThinning(style.Thinning)
 	minRadius := math.Max(halfW*0.18, 0.35)
 
 	samples := make([]strokeSample, n)
@@ -95,10 +112,11 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 		pressure: 0.55,
 	}
 
-	// Pass 1: compute per-sample distance, direction, velocity, and low-pass
-	// smoothed inverse-velocity pressure.
+	// Pass 1: compute per-sample distance, direction, dt-clamped EMA velocity,
+	// and low-pass smoothed inverse-velocity pressure.
 	hasValidTime := hasMonotonicTimestamps(pts)
-	smoothedPressure := 0.6
+	emaVel := halfPressureVelocity
+	smoothedPressure := 0.5
 	cumDist := 0.0
 
 	for i := 1; i < n; i++ {
@@ -115,18 +133,19 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 			dir = samples[i-1].dir
 		}
 
-		// Inverse velocity-to-pressure mapping:
-		// Slow / dwell -> pressure ~ 1.0 (thicker)
-		// Fast drag    -> pressure ~ 0.0 (thinner)
+		// Inverse velocity-to-pressure mapping with dt clamped to [4ms, 50ms]
+		// and EMA velocity smoothing to eliminate OS-stall / burst jitter.
 		var rawPressure float64
 		if hasValidTime {
-			dt := curr.T.Sub(prev.T).Seconds()
-			if dt <= 1e-5 {
-				dt = 1.0 / 120.0
+			dt := clamp(curr.T.Sub(prev.T).Seconds(), minFrameDtSec, maxFrameDtSec)
+			instVel := d / dt
+			if i == 1 {
+				emaVel = instVel
+			} else {
+				emaVel = emaVel + (instVel-emaVel)*velocityEMAAlpha
 			}
-			vel := d / dt
 			// Smooth monotonic inverse curve: 1 / (1 + (v / v_half)^1.15)
-			rawPressure = 1.0 / (1.0 + math.Pow(vel/halfPressureVelocity, 1.15))
+			rawPressure = 1.0 / (1.0 + math.Pow(emaVel/halfPressureVelocity, 1.15))
 		} else {
 			// Fallback spatial velocity simulation (matching perfect-freehand).
 			sp := math.Min(1.0, d/math.Max(style.BaseWidth*2.5, 1.0))
@@ -134,7 +153,11 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 		}
 
 		// Low-pass filter simulated pressure so width varies organically.
-		smoothedPressure = smoothedPressure + (rawPressure-smoothedPressure)*pressureLowPassAlpha
+		if i == 1 {
+			smoothedPressure = rawPressure
+		} else {
+			smoothedPressure = smoothedPressure + (rawPressure-smoothedPressure)*pressureLowPassAlpha
+		}
 
 		samples[i] = strokeSample{
 			pos:      curr.Vec2(),
@@ -154,24 +177,52 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 		return generateCirclePolygon(pts[0].Vec2(), halfW, 16)
 	}
 
-	// Scale start/end tapers down proportionally on very short strokes so they
-	// never overlap awkwardly.
-	startTaper := math.Max(style.StartTaper, 0)
-	endTaper := math.Max(style.EndTaper, 0)
-	if startTaper+endTaper > totalLen*0.85 {
+	// Disable taper on very short micro-strokes (dots, commas, Chinese 点) so
+	// they render as crisp, visible strokes instead of sub-pixel needles, and
+	// scale tapers proportionally on medium-short strokes so they never overlap.
+	startTaper := style.StartTaper
+	if !isFinite(startTaper) || startTaper < 0 {
+		startTaper = 0
+	}
+	endTaper := style.EndTaper
+	if !isFinite(endTaper) || endTaper < 0 {
+		endTaper = 0
+	}
+	if totalLen <= style.BaseWidth*1.5 {
+		startTaper = 0
+		endTaper = 0
+	} else if startTaper+endTaper > totalLen*0.85 {
 		scale := (totalLen * 0.85) / (startTaper + endTaper)
 		startTaper *= scale
 		endTaper *= scale
 	}
 
-	// Pass 2: map smoothed pressure + taper envelope to radius per sample.
+	// Pass 2: map smoothed pressure to steady Chinese-tuned width range
+	// [0.75x, 1.15x] of BaseWidth (modulated by Thinning), clamp per-step
+	// radius delta to eliminate sausage-link twitching, then apply tapers.
+	thinningNorm := thinning / MaxThinning
+	maxDeltaR := math.Max(halfW*maxStepRadiusDeltaRatio, 0.06)
+	var prevBodyR float64
+
 	for i := 0; i < n; i++ {
-		// Center pressure around 0.5 so medium speed ≈ BaseWidth, slow/dwell is
-		// thicker, and fast strokes thin out cleanly.
-		r := halfW * (1.0 + thinning*(samples[i].pressure-0.5)*1.15)
-		if r < minRadius {
-			r = minRadius
+		p := clamp(samples[i].pressure, 0, 1)
+		var widthFactor float64
+		if p >= 0.5 {
+			widthFactor = 1.0 + (maxPenWidthFactor-1.0)*thinningNorm*((p-0.5)*2.0)
+		} else {
+			widthFactor = 1.0 - (1.0-minPenWidthFactor)*thinningNorm*((0.5-p)*2.0)
 		}
+		bodyR := clamp(halfW*widthFactor, math.Max(minRadius, halfW*minPenWidthFactor), halfW*maxPenWidthFactor)
+		if i > 0 {
+			delta := bodyR - prevBodyR
+			if delta > maxDeltaR {
+				bodyR = prevBodyR + maxDeltaR
+			} else if delta < -maxDeltaR {
+				bodyR = prevBodyR - maxDeltaR
+			}
+		}
+		prevBodyR = bodyR
+		r := bodyR
 
 		// Start taper: smooth ramp-up from subtle tip.
 		if startTaper > 0 && samples[i].cumDist < startTaper {
@@ -192,7 +243,7 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 			r *= minEndFactor + (1.0-minEndFactor)*ease
 		}
 
-		samples[i].radius = math.Max(r, 0.12)
+		samples[i].radius = math.Max(r, 0.25)
 	}
 
 	// Pass 3: compute left and right normal-offset contours with outer arc caps
@@ -337,8 +388,8 @@ func GenerateShapeOutline(shape *SnappedShape, style StrokeStyle) (outline [][2]
 		return nil, nil
 	}
 	width := style.BaseWidth
-	if width <= 0 {
-		width = 4.0
+	if !isFinite(width) || width <= 0 {
+		width = DefaultPenWidth
 	}
 	halfW := width * 0.5
 
@@ -383,6 +434,10 @@ func BuildStroke(points []RawPoint, style StrokeStyle, snapped *SnappedShape) *S
 
 	if snapped != nil && snapped.Kind != ShapeNone {
 		s.Outline, s.Contours = GenerateShapeOutline(snapped, style)
+		if len(s.Outline) == 0 && len(s.Contours) == 0 && len(ptsCopy) > 0 {
+			s.SnappedShape = nil
+			s.Outline = GenerateStrokeOutline(ptsCopy, style)
+		}
 	} else {
 		s.Outline = GenerateStrokeOutline(ptsCopy, style)
 	}
@@ -391,6 +446,9 @@ func BuildStroke(points []RawPoint, style StrokeStyle, snapped *SnappedShape) *S
 }
 
 func generateCapsuleOutline(start, end Vec2, r float64) [][2]float64 {
+	if !isFinite(start.X) || !isFinite(start.Y) || !isFinite(end.X) || !isFinite(end.Y) || !isFinite(r) || r <= 0 {
+		return nil
+	}
 	delta := end.Sub(start)
 	if delta.Len() < 1e-6 {
 		return generateCirclePolygon(start, r, 16)
@@ -412,6 +470,9 @@ func generateCapsuleOutline(start, end Vec2, r float64) [][2]float64 {
 // generateArrowOutline builds a single unified, non-self-intersecting closed
 // polygon for a presentation arrow (rounded-tail shaft + sharp triangular head).
 func generateArrowOutline(start, end Vec2, halfW float64) [][2]float64 {
+	if !isFinite(start.X) || !isFinite(start.Y) || !isFinite(end.X) || !isFinite(end.Y) || !isFinite(halfW) || halfW <= 0 {
+		return nil
+	}
 	delta := end.Sub(start)
 	length := delta.Len()
 	if length < 1e-6 {
@@ -442,7 +503,7 @@ func generateArrowOutline(start, end Vec2, halfW float64) [][2]float64 {
 }
 
 func generateHollowRectOutline(r Rect, halfW float64) ([][2]float64, [][][2]float64) {
-	if r.IsEmpty() {
+	if r.IsEmpty() || !isFinite(r.MinX) || !isFinite(r.MinY) || !isFinite(r.MaxX) || !isFinite(r.MaxY) || !isFinite(halfW) || halfW <= 0 {
 		return nil, nil
 	}
 	outerRect := r.Expand(halfW)
@@ -477,6 +538,9 @@ func generateHollowRectOutline(r Rect, halfW float64) ([][2]float64, [][][2]floa
 }
 
 func generateHollowEllipseOutline(center Vec2, rx, ry, halfW float64) ([][2]float64, [][][2]float64) {
+	if !isFinite(center.X) || !isFinite(center.Y) || !isFinite(rx) || !isFinite(ry) || !isFinite(halfW) || halfW <= 0 {
+		return nil, nil
+	}
 	if rx <= 0 || ry <= 0 {
 		return generateCirclePolygon(center, math.Max(halfW, 1), 16), nil
 	}
@@ -581,22 +645,83 @@ func cleanPoints(points []RawPoint) []RawPoint {
 		return nil
 	}
 	out := make([]RawPoint, 0, len(points))
-	out = append(out, points[0])
-	for i := 1; i < len(points); i++ {
+	var lastFinite RawPoint
+	hasFinite := false
+	for _, curr := range points {
+		if !isFinite(curr.X) || !isFinite(curr.Y) {
+			continue
+		}
+		lastFinite = curr
+		hasFinite = true
+		if len(out) == 0 {
+			out = append(out, curr)
+			continue
+		}
 		prev := out[len(out)-1]
-		curr := points[i]
 		dx := curr.X - prev.X
 		dy := curr.Y - prev.Y
 		if dx*dx+dy*dy >= 0.04 { // >= 0.2px
 			out = append(out, curr)
 		}
 	}
-	// Preserve final timestamp if last raw point was skipped due to dwell.
-	if len(points) > 1 && len(out) > 0 {
-		lastRaw := points[len(points)-1]
-		if !lastRaw.T.IsZero() && lastRaw.T.After(out[len(out)-1].T) {
-			out[len(out)-1].T = lastRaw.T
+	if !hasFinite || len(out) == 0 {
+		return nil
+	}
+	// Preserve final timestamp if last finite raw point was skipped due to dwell.
+	if !lastFinite.T.IsZero() && lastFinite.T.After(out[len(out)-1].T) {
+		out[len(out)-1].T = lastFinite.T
+	}
+	return out
+}
+
+func subdivideSparsePoints(pts []RawPoint, maxSegLen float64) []RawPoint {
+	if len(pts) < 2 || maxSegLen <= 0 {
+		return pts
+	}
+	needsSplit := false
+	maxSq := maxSegLen * maxSegLen
+	for i := 1; i < len(pts); i++ {
+		dx := pts[i].X - pts[i-1].X
+		dy := pts[i].Y - pts[i-1].Y
+		if dx*dx+dy*dy > maxSq {
+			needsSplit = true
+			break
 		}
+	}
+	if !needsSplit {
+		return pts
+	}
+
+	out := make([]RawPoint, 0, len(pts)*2)
+	out = append(out, pts[0])
+	for i := 1; i < len(pts); i++ {
+		a := pts[i-1]
+		b := pts[i]
+		dist := math.Hypot(b.X-a.X, b.Y-a.Y)
+		if dist > maxSegLen {
+			steps := int(math.Ceil(dist / maxSegLen))
+			if steps > 64 {
+				steps = 64
+			}
+			var dt time.Duration
+			hasTime := !a.T.IsZero() && !b.T.IsZero()
+			if hasTime {
+				dt = b.T.Sub(a.T)
+			}
+			for s := 1; s < steps; s++ {
+				u := float64(s) / float64(steps)
+				var ts time.Time
+				if hasTime {
+					ts = a.T.Add(time.Duration(float64(dt) * u))
+				}
+				out = append(out, RawPoint{
+					X: a.X + (b.X-a.X)*u,
+					Y: a.Y + (b.Y-a.Y)*u,
+					T: ts,
+				})
+			}
+		}
+		out = append(out, b)
 	}
 	return out
 }

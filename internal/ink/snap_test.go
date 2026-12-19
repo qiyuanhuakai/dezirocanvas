@@ -22,21 +22,34 @@ func TestHasDwellAndDetectShapeWithDwell(t *testing.T) {
 		t.Fatalf("moving stroke without pause should not report dwell")
 	}
 	if _, ok := DetectShapeWithDwell(pts); ok {
-		t.Fatalf("DetectShapeWithDwell must reject stroke without 300ms dwell")
+		t.Fatalf("DetectShapeWithDwell must reject stroke without %v dwell", DefaultDwellDuration)
 	}
 
-	// Add 320ms stationary dwell at the end (with 2px micro-tremor).
+	// Short natural pause (320ms < 450ms DefaultDwellDuration) must NOT misfire snapping.
 	lastT := pts[len(pts)-1].T
-	pts = append(pts,
+	shortPause := append(append([]RawPoint(nil), pts...),
 		RawPoint{X: 241, Y: 101, T: lastT.Add(160 * time.Millisecond)},
 		RawPoint{X: 240, Y: 99.5, T: lastT.Add(320 * time.Millisecond)},
 	)
+	if HasDwell(shortPause) {
+		t.Fatalf("320ms short pause should not trigger %v default dwell", DefaultDwellDuration)
+	}
+
+	// Intentional hold (480ms >= 450ms) with 2px micro-tremor snaps cleanly.
+	pts = append(pts,
+		RawPoint{X: 241, Y: 101, T: lastT.Add(240 * time.Millisecond)},
+		RawPoint{X: 240, Y: 99.5, T: lastT.Add(480 * time.Millisecond)},
+	)
 	if !HasDwell(pts) {
-		t.Fatalf("expected HasDwell=true after 320ms stationary hold")
+		t.Fatalf("expected HasDwell=true after 480ms stationary hold")
 	}
 	shape, ok := DetectShapeWithDwell(pts)
 	if !ok || shape.Kind != ShapeLine {
 		t.Fatalf("expected ShapeLine after dwell, got ok=%v shape=%+v", ok, shape)
+	}
+	outline, _ := GenerateShapeOutline(shape, DefaultPenStyle())
+	if len(outline) < 3 {
+		t.Fatalf("snapped shape must produce non-empty outline, got %d verts", len(outline))
 	}
 }
 

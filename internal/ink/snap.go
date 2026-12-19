@@ -6,12 +6,13 @@ import (
 )
 
 // DefaultDwellDuration is the pointer hold duration before stroke end that
-// activates geometry snapping (Spec Section 6.2: 300ms).
-const DefaultDwellDuration = 300 * time.Millisecond
+// activates geometry snapping (450ms avoids accidental snaps during natural
+// handwriting pauses while still snapping intentionally held strokes).
+const DefaultDwellDuration = 450 * time.Millisecond
 
 // SnapConfig tunes dwell detection and geometric shape recognition thresholds.
 type SnapConfig struct {
-	// DwellDuration is the minimum stationary time before pen-up (default 300ms).
+	// DwellDuration is the minimum stationary time before pen-up (default 450ms).
 	DwellDuration time.Duration
 	// DwellRadius is the maximum pointer drift (px) considered stationary during dwell.
 	DwellRadius float64
@@ -534,6 +535,9 @@ func axisAlignSegment(start, end Vec2, tolDeg float64) (Vec2, Vec2) {
 func extractSpatialVecs(points []RawPoint) []Vec2 {
 	out := make([]Vec2, 0, len(points))
 	for _, p := range points {
+		if !isFinite(p.X) || !isFinite(p.Y) {
+			continue
+		}
 		v := p.Vec2()
 		if len(out) == 0 || v.DistSq(out[len(out)-1]) >= 0.25 {
 			out = append(out, v)

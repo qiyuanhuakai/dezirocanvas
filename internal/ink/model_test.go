@@ -227,6 +227,45 @@ func TestStrokeTransformZoomBoxScale(t *testing.T) {
 	}
 }
 
+func TestDefaultPenFeelAndThinningClamp(t *testing.T) {
+	pen := DefaultPenStyle()
+	if DefaultPenWidth != 3.5 || pen.BaseWidth != DefaultPenWidth {
+		t.Fatalf("DefaultPenStyle().BaseWidth = %v (DefaultPenWidth=%v), want 3.5", pen.BaseWidth, DefaultPenWidth)
+	}
+	if DefaultPenThinning != 0.25 || pen.Thinning != DefaultPenThinning {
+		t.Fatalf("DefaultPenStyle().Thinning = %v (DefaultPenThinning=%v), want 0.25", pen.Thinning, DefaultPenThinning)
+	}
+
+	laser := DefaultLaserStyle()
+	if laser.BaseWidth < 3.5 || laser.BaseWidth > 4.5 {
+		t.Fatalf("DefaultLaserStyle().BaseWidth = %v, want balanced ~4.0", laser.BaseWidth)
+	}
+	if laser.Thinning > 0.35 {
+		t.Fatalf("DefaultLaserStyle().Thinning = %v, want gentle <= 0.35", laser.Thinning)
+	}
+
+	hl := DefaultHighlighterStyle()
+	if hl.Thinning != 0 || hl.BaseWidth < 16 || hl.BaseWidth > 24 {
+		t.Fatalf("unexpected DefaultHighlighterStyle(): %+v", hl)
+	}
+
+	if got := ClampThinning(-0.5); got != MinThinning {
+		t.Fatalf("ClampThinning(-0.5) = %v, want %v", got, MinThinning)
+	}
+	if got := ClampThinning(0.25); got != 0.25 {
+		t.Fatalf("ClampThinning(0.25) = %v, want 0.25", got)
+	}
+	if got := ClampThinning(1.5); got != MaxThinning {
+		t.Fatalf("ClampThinning(1.5) = %v, want %v", got, MaxThinning)
+	}
+	if got := ClampThinning(math.NaN()); got != MinThinning {
+		t.Fatalf("ClampThinning(NaN) = %v, want %v", got, MinThinning)
+	}
+	if got := ClampThinning(math.Inf(1)); got != MaxThinning {
+		t.Fatalf("ClampThinning(+Inf) = %v, want %v", got, MaxThinning)
+	}
+}
+
 func TestDocumentConcurrency(t *testing.T) {
 	doc := NewDocument()
 	t0 := time.Now()
