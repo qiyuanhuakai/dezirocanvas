@@ -1,0 +1,354 @@
+package canvas
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+)
+
+func writeZoomStroke(z *ZoomBox, x0, y0, x1, y1 float64, t0 time.Time) time.Time {
+	t := t0
+	z.HandlePointerAt(ui.PointerPress, x0, y0, 0, t)
+	const steps = 8
+	for i := 1; i <= steps; i++ {
+		t = t.Add(15 * time.Millisecond)
+		frac := float64(i) / float64(steps)
+		z.HandlePointerAt(ui.PointerMove, x0+(x1-x0)*frac, y0+(y1-y0)*frac, 0, t)
+	}
+	t = t.Add(15 * time.Millisecond)
+	z.HandlePointerAt(ui.PointerRelease, x1, y1, 0, t)
+	return t
+}
+
+func TestZoomBoxCoordinateTransformsAndScaling(t *testing.T) {
+	z := NewZoomBox(ZoomBoxConfig{
+		Scale:     2.5,
+		PadWidth:  500,
+		PadHeight: 200,
+	})
+	z.SetViewportSize(1920, 1080)
+	z.SetAnchor(200, 300)
+
+	ar := z.AnchorRect()
+	if math.Abs(ar.MinX-200) > 1e-6 || math.Abs(ar.MinY-300) > 1e-6 {
+		t.Fatalf("unexpected AnchorRect origin: %+v", ar)
+	}
+	if math.Abs(ar.Width()-200) > 1e-6 || math.Abs(ar.Height()-80) > 1e-6 {
+		t.Fatalf("expected AnchorRect size 200x80 (500/2.5 x 200/2.5), got %.2fx%.2f", ar.Width(), ar.Height())
+	}
+
+	// Local (250, 100) at 2.5x must map to canvas (200 + 100, 300 + 40) = (300, 340).
+	canvasPt := z.LocalToCanvas(250, 100)
+	if math.Abs(canvasPt.X-300) > 1e-6 || math.Abs(canvasPt.Y-340) > 1e-6 {
+		t.Fatalf("LocalToCanvas(250, 100) = (%.2f, %.2f), want (300, 340)", canvasPt.X, canvasPt.Y)
+	}
+
+	// Round-trip back to local coordinates.
+	localPt := z.CanvasToLocal(canvasPt.X, canvasPt.Y)
+	if math.Abs(localPt.X-250) > 1e-6 || math.Abs(localPt.Y-100) > 1e-6 {
+		t.Fatalf("CanvasToLocal round-trip = (%.2f, %.2f), want (250, 100)", localPt.X, localPt.Y)
+	}
+
+	// ZoomStyle magnifies BaseWidth by 2.5x, and ScaleStrokeToCanvas restores original width.
+	base := ink.DefaultPenStyle()
+	base.BaseWidth = 5.0
+	zoomed := z.ZoomStyle(base)
+	if math.Abs(zoomed.BaseWidth-12.5) > 1e-6 {
+		t.Fatalf("expected ZoomStyle BaseWidth 12.5, got %v", zoomed.BaseWidth)
+	}
+
+	t0 := time.Date(2026, 12, 19, 11, 0, 0, 0, time.UTC)
+	localStroke := ink.BuildStroke([]ink.RawPoint{
+		{X: 25, Y: 50, T: t0},
+		{X: 125, Y: 100, T: t0.Add(50 * time.Millisecond)},
+	}, zoomed, nil)
+	mapped := z.ScaleStrokeToCanvas(localStroke)
+	if mapped == nil {
+		t.Fatalf("expected non-nil mapped stroke")
+	}
+	if math.Abs(mapped.Style.BaseWidth-5.0) > 1e-6 {
+		t.Fatalf("expected restored BaseWidth 5.0, got %v", mapped.Style.BaseWidth)
+	}
+	// First point (25, 50) -> (200 + 10, 300 + 20) = (210, 320).
+	if math.Abs(mapped.Points[0].X-210) > 1e-6 || math.Abs(mapped.Points[0].Y-320) > 1e-6 {
+		t.Fatalf("mapped start point = (%.2f, %.2f), want (210, 320)", mapped.Points[0].X, mapped.Points[0].Y)
+	}
+	// Last point (125, 100) -> (200 + 50, 300 + 40) = (250, 340).
+	last := mapped.Points[len(mapped.Points)-1]
+	if math.Abs(last.X-250) > 1e-6 || math.Abs(last.Y-340) > 1e-6 {
+		t.Fatalf("mapped end point = (%.2f, %.2f), want (250, 340)", last.X, last.Y)
+	}
+}
+
+func TestZoomBoxDwellCommitMultiStrokeAndAnchorAdvance(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:              ink.ToolPen,
+		BaseWidth:         4.0,
+		ZoomScale:         2.5,
+		ZoomDwellDuration: 600 * time.Millisecond,
+		ZoomPadWidth:      500,
+		ZoomPadHeight:     150,
+		MouseFallback:     boolPtr(true),
+	})
+	ctrl.SetDisplaySize(1280, 720, 1.0)
+	ctrl.SetZoomBoxOpen(true)
+	clearStaticDirtyForTest(ctrl)
+
+	z := ctrl.ZoomBox()
+	z.SetAnchor(100, 120)
+
+	t0 := time.Date(2026, 12, 19, 11, 5, 0, 0, time.UTC)
+
+	// Stroke 1 of a multi-stroke character (horizontal stroke inside box).
+	t1 := writeZoomStroke(z, 25, 40, 175, 40, t0)
+	if z.PendingCount() != 1 || !z.DwellPending() {
+		t.Fatalf("expected 1 pending stroke with dwell armed, count=%d dwell=%v", z.PendingCount(), z.DwellPending())
+	}
+
+	// Before 600ms dwell elapses -> must NOT auto-commit yet (lets user write next stroke).
+	if committed := z.CheckDwellCommit(t1.Add(350 * time.Millisecond)); len(committed) != 0 {
+		t.Fatalf("should not commit before 600ms dwell, got %d strokes", len(committed))
+	}
+
+	// Stroke 2 starts at +400ms (cancels dwell timer and adds second stroke to same character).
+	t2 := writeZoomStroke(z, 100, 20, 100, 120, t1.Add(400*time.Millisecond))
+	if z.PendingCount() != 2 {
+		t.Fatalf("expected 2 pending strokes in ZoomBox, got %d", z.PendingCount())
+	}
+
+	// Live ghost preview should reflect both uncommitted strokes at 1/2.5 scale.
+	if previews := z.PreviewCanvasStrokes(); len(previews) != 2 {
+		t.Fatalf("expected 2 live ghost preview strokes, got %d", len(previews))
+	}
+
+	// Still not committed 500ms after stroke 2.
+	if committed := z.CheckDwellCommit(t2.Add(500 * time.Millisecond)); len(committed) != 0 {
+		t.Fatalf("should not commit 500ms after second stroke")
+	}
+
+	// At +600ms after stroke 2: auto-commits BOTH strokes atomically!
+	committed := z.CheckDwellCommit(t2.Add(600 * time.Millisecond))
+	if len(committed) != 2 {
+		t.Fatalf("expected 2 committed strokes after 600ms dwell, got %d", len(committed))
+	}
+	if z.PendingCount() != 0 || z.DwellPending() {
+		t.Fatalf("expected ZoomBox cleared after commit, pending=%d dwell=%v", z.PendingCount(), z.DwellPending())
+	}
+	if ctrl.Document().Count() != 2 {
+		t.Fatalf("expected 2 strokes pushed into main Document, got %d", ctrl.Document().Count())
+	}
+	if !ctrl.StaticDirty() || ctrl.LastBakeReason() != BakeZoomCommit {
+		t.Fatalf("expected Static Layer dirty with BakeZoomCommit, got dirty=%v reason=%v",
+			ctrl.StaticDirty(), ctrl.LastBakeReason())
+	}
+
+	// Anchor must have advanced rightward on the same line.
+	newAnchor := z.Anchor()
+	if newAnchor.X <= 100 {
+		t.Fatalf("expected anchor X to advance rightward from 100, got %.2f", newAnchor.X)
+	}
+	if math.Abs(newAnchor.Y-120) > 1e-6 {
+		t.Fatalf("expected anchor Y to remain at 120 on same line, got %.2f", newAnchor.Y)
+	}
+
+	// Single Undo should revert the entire committed multi-stroke batch atomically!
+	if !ctrl.Undo() {
+		t.Fatalf("expected Undo after ZoomBox batch commit to succeed")
+	}
+	if ctrl.Document().Count() != 0 {
+		t.Fatalf("expected single Undo to revert full ZoomBox batch, remaining=%d", ctrl.Document().Count())
+	}
+}
+
+func TestZoomBoxAnchorLineWrapAndManualRelocation(t *testing.T) {
+	z := NewZoomBox(ZoomBoxConfig{
+		Scale:       2.5,
+		PadWidth:    500, // 200px wide on main canvas
+		PadHeight:   150, // 60px tall on main canvas
+		Margin:      30,
+		AdvanceGap:  10,
+		LineSpacing: 15,
+	})
+	z.SetViewportSize(600, 500)
+	z.SetOpen(true)
+	z.SetAnchor(100, 100) // lineStartX = 100; right edge wrap threshold: nextX + 200 > 570 -> nextX > 370
+
+	t0 := time.Date(2026, 12, 19, 11, 10, 0, 0, time.UTC)
+
+	// Commit 1: wide stroke across box (0..450 local -> 180px on main canvas) -> anchor moves ~100 + 180 + 10 = 290.
+	t1 := writeZoomStroke(z, 10, 75, 450, 75, t0)
+	z.Commit(t1.Add(10 * time.Millisecond))
+	a1 := z.Anchor()
+	if a1.X <= 250 || math.Abs(a1.Y-100) > 1e-6 {
+		t.Fatalf("expected commit 1 to advance rightward on line 1, got (%.2f, %.2f)", a1.X, a1.Y)
+	}
+
+	// Commit 2: another wide stroke -> nextX + 200 > 570 -> MUST wrap to next line at X=lineStartX (100), Y=100+60+15=175!
+	t2 := writeZoomStroke(z, 10, 75, 450, 75, t1.Add(50*time.Millisecond))
+	z.Commit(t2.Add(10 * time.Millisecond))
+	a2 := z.Anchor()
+	if math.Abs(a2.X-100) > 1e-6 {
+		t.Fatalf("expected line wrap to restore lineStartX=100, got %.2f", a2.X)
+	}
+	if math.Abs(a2.Y-175) > 1e-6 {
+		t.Fatalf("expected line wrap Y=175 (100 + 60 + 15), got %.2f", a2.Y)
+	}
+}
+
+func TestZoomBoxEnterEscAndMainCanvasAnchorClick(t *testing.T) {
+	var openEvents []bool
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		ZoomScale:     2.5,
+		ZoomPadWidth:  500,
+		ZoomPadHeight: 150,
+		MouseFallback: boolPtr(true),
+		OnZoomBoxChanged: func(open bool) {
+			openEvents = append(openEvents, open)
+		},
+	})
+	ctrl.SetDisplaySize(1920, 1080, 1.0)
+	ctrl.ToggleZoomBox()
+	if !ctrl.ZoomBoxOpen() {
+		t.Fatalf("expected ToggleZoomBox to open ZoomBox")
+	}
+
+	t0 := time.Date(2026, 12, 19, 11, 20, 0, 0, time.UTC)
+
+	// Clicking on main canvas while ZoomBox is open relocates the anchor without drawing stray dots.
+	ctrl.HandlePointerAt(ui.PointerPress, 640, 360, 0, t0)
+	anchor := ctrl.ZoomBox().Anchor()
+	// AnchorRect height is 150/2.5 = 60, centered Y -> 360 - 30 = 330.
+	if math.Abs(anchor.X-640) > 1e-6 || math.Abs(anchor.Y-330) > 1e-6 {
+		t.Fatalf("expected main-canvas click to relocate anchor to (640, 330), got (%.2f, %.2f)", anchor.X, anchor.Y)
+	}
+	if ctrl.Document().Count() != 0 {
+		t.Fatalf("anchor relocation click must not draw a stroke on main canvas")
+	}
+
+	// Write a stroke inside ZoomBox and press Enter -> commits immediately, ZoomBox stays open.
+	t1 := writeZoomStroke(ctrl.ZoomBox(), 20, 50, 200, 50, t0.Add(20*time.Millisecond))
+	if !ctrl.HandleKeyDownAt(ui.KeyEnter, false, t1.Add(20*time.Millisecond)) {
+		t.Fatalf("expected Enter to be handled by open ZoomBox")
+	}
+	if ctrl.Document().Count() != 1 || !ctrl.ZoomBoxOpen() {
+		t.Fatalf("expected Enter to commit stroke and keep ZoomBox open, count=%d open=%v",
+			ctrl.Document().Count(), ctrl.ZoomBoxOpen())
+	}
+
+	// Write another uncommitted stroke, then press Esc -> discards pending stroke and closes ZoomBox!
+	t2 := writeZoomStroke(ctrl.ZoomBox(), 20, 80, 200, 80, t1.Add(60*time.Millisecond))
+	if ctrl.ZoomBox().PendingCount() != 1 {
+		t.Fatalf("expected 1 pending stroke before Esc")
+	}
+	if !ctrl.HandleKeyDownAt(ui.KeyEscape, false, t2.Add(20*time.Millisecond)) {
+		t.Fatalf("expected Esc to be handled by open ZoomBox")
+	}
+	if ctrl.ZoomBoxOpen() {
+		t.Fatalf("expected Esc to close ZoomBox")
+	}
+	if ctrl.ZoomBox().PendingCount() != 0 {
+		t.Fatalf("expected Esc to clear pending strokes")
+	}
+	if ctrl.Document().Count() != 1 {
+		t.Fatalf("Esc must NOT commit discarded strokes, expected count=1 got %d", ctrl.Document().Count())
+	}
+	if len(openEvents) != 2 || !openEvents[0] || openEvents[1] {
+		t.Fatalf("expected OnZoomBoxChanged [true, false], got %v", openEvents)
+	}
+}
+
+func TestZoomBoxHoldToDrawKeyRouting(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		HoldToDraw:    true,
+		HoldKey:       ink.HoldKeySpace,
+		MouseFallback: boolPtr(true),
+	})
+	ctrl.SetDisplaySize(1920, 1080, 1.0)
+	ctrl.SetZoomBoxOpen(true)
+
+	t0 := time.Date(2026, 12, 19, 11, 25, 0, 0, time.UTC)
+
+	// Simulate pointer hovering inside ZoomBox writing pad.
+	ctrl.setPointerInPad(true)
+	ctrl.ZoomBox().HandlePointerAt(ui.PointerMove, 40, 60, 0, t0)
+
+	// Hold Space -> starts stroke inside ZoomBox (not main canvas).
+	if !ctrl.HandleKeyDownAt(ui.KeySpace, false, t0.Add(10*time.Millisecond)) {
+		t.Fatalf("expected Space keydown routed to ZoomBox")
+	}
+	if !ctrl.ZoomBox().IsDrawing() {
+		t.Fatalf("expected ZoomBox to be drawing while Space is held")
+	}
+
+	ctrl.ZoomBox().HandlePointerAt(ui.PointerMove, 220, 80, 0, t0.Add(30*time.Millisecond))
+
+	// Release Space -> finishes stroke inside ZoomBox even if pointer leaves pad.
+	ctrl.setPointerInPad(false)
+	if !ctrl.HandleKeyUpAt(ui.KeySpace, t0.Add(50*time.Millisecond)) {
+		t.Fatalf("expected Space keyup routed to ZoomBox")
+	}
+	if ctrl.ZoomBox().IsDrawing() || ctrl.ZoomBox().PendingCount() != 1 {
+		t.Fatalf("expected 1 pending ZoomBox stroke after Space release, drawing=%v pending=%d",
+			ctrl.ZoomBox().IsDrawing(), ctrl.ZoomBox().PendingCount())
+	}
+
+	// ToggleZoomBox closes ZoomBox AND commits the pending stroke so nothing is lost.
+	ctrl.ToggleZoomBox()
+	if ctrl.ZoomBoxOpen() {
+		t.Fatalf("expected ZoomBox closed after ToggleZoomBox")
+	}
+	if ctrl.Document().Count() != 1 {
+		t.Fatalf("expected ToggleZoomBox to commit pending stroke before closing, got count=%d", ctrl.Document().Count())
+	}
+}
+
+func TestZoomBoxDwellTimerCancellationAndLaserCommit(t *testing.T) {
+	var scheduledDur time.Duration
+	cancelled := 0
+
+	ctrl := NewController(Config{
+		Mode:              ink.ToolLaser,
+		ZoomScale:         2.5,
+		ZoomDwellDuration: 600 * time.Millisecond,
+		MouseFallback:     boolPtr(true),
+	})
+	ctrl.SetDisplaySize(1920, 1080, 1.0)
+	ctrl.ZoomBox().afterFunc = func(d time.Duration, fn func()) func() {
+		scheduledDur = d
+		return func() { cancelled++ }
+	}
+
+	ctrl.SetZoomBoxOpen(true)
+	clearStaticDirtyForTest(ctrl)
+
+	t0 := time.Date(2026, 12, 19, 11, 30, 0, 0, time.UTC)
+	t1 := writeZoomStroke(ctrl.ZoomBox(), 30, 50, 180, 50, t0)
+	if scheduledDur != 600*time.Millisecond {
+		t.Fatalf("expected 600ms dwell timer scheduled on pen-up, got %v", scheduledDur)
+	}
+
+	// Starting a second stroke cancels the previous dwell timer.
+	t2 := writeZoomStroke(ctrl.ZoomBox(), 40, 100, 190, 100, t1.Add(200*time.Millisecond))
+	if cancelled == 0 {
+		t.Fatalf("expected previous dwell timer to be cancelled when second stroke started")
+	}
+
+	// Committing in Laser mode routes scaled strokes to active lasers without dirtying Static Layer.
+	committed := ctrl.ZoomBox().Commit(t2.Add(50 * time.Millisecond))
+	if len(committed) != 2 {
+		t.Fatalf("expected 2 committed laser strokes, got %d", len(committed))
+	}
+	if ctrl.StaticDirty() {
+		t.Fatalf("laser commits from ZoomBox must not dirty Static Layer")
+	}
+	active, repaint := ctrl.TickLasers(t2.Add(100 * time.Millisecond))
+	if active != 2 || !repaint {
+		t.Fatalf("expected 2 active lasers after ZoomBox laser commit, got active=%d repaint=%v", active, repaint)
+	}
+}
+

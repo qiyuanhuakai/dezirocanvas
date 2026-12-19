@@ -1,0 +1,1577 @@
+package canvas
+
+import (
+	"math"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+)
+
+const (
+	// DefaultEraserRadius is the default whole-stroke eraser hit-test radius in logical DIPs.
+	DefaultEraserRadius = 14.0
+	// DefaultBaseWidth is the default pen stroke width in logical DIPs.
+	DefaultBaseWidth = 5.0
+	// DefaultSmoothing is the default One Euro Filter smoothing factor in [0, 1].
+	DefaultSmoothing = 0.5
+)
+
+// BakeReason records why the offscreen Static Layer was marked dirty for rebaking.
+type BakeReason int
+
+const (
+	BakeNone BakeReason = iota
+	BakeInitial
+	BakePenUp
+	BakeUndo
+	BakeRedo
+	BakeClear
+	BakeErase
+	BakeResize
+	BakeZoomCommit
+)
+
+// String returns a readable label for the bake reason.
+func (r BakeReason) String() string {
+	switch r {
+	case BakeNone:
+		return "None"
+	case BakeInitial:
+		return "Initial"
+	case BakePenUp:
+		return "PenUp"
+	case BakeUndo:
+		return "Undo"
+	case BakeRedo:
+		return "Redo"
+	case BakeClear:
+		return "Clear"
+	case BakeErase:
+		return "Erase"
+	case BakeResize:
+		return "Resize"
+	case BakeZoomCommit:
+		return "ZoomCommit"
+	default:
+		return "Unknown"
+	}
+}
+
+// Config configures a dual-layer canvas Controller and its integrated 2.5x ZoomBox.
+type Config struct {
+	// Document stores persistent vector strokes and transient laser strokes.
+	// If nil, NewController creates a fresh ink.Document.
+	Document *ink.Document
+
+	// Initial tool & pen configuration.
+	Mode              ink.ToolMode
+	Color             uint32 // packed 0xRRGGBBAA
+	BaseWidth         float64
+	Smoothing         float64
+	HoldToDraw        bool
+	HoldKey           ink.HoldKey
+	MouseFallback     *bool // nil defaults to true
+	ShapeSnapping     bool
+	SnapDwellDuration time.Duration // <= 0 defaults to ink.DefaultDwellDuration (300ms)
+	EraserRadius      float64       // <= 0 defaults to DefaultEraserRadius
+
+	// ZoomBox configuration.
+	ZoomScale         float64       // <= 0 defaults to DefaultZoomScale (2.5)
+	ZoomDwellDuration time.Duration // <= 0 defaults to DefaultZoomDwellDuration (600ms)
+	ZoomPadWidth      float64       // <= 0 defaults to DefaultZoomBoxWidth
+	ZoomPadHeight     float64       // <= 0 defaults to DefaultZoomBoxHeight
+
+	// IsDark optionally reports whether dark theme is active for deziro-ui ZoomBox styling.
+	IsDark func() bool
+
+	// Callbacks for synchronizing UI toolbar and host window state.
+	OnDrawingChanged func(drawing bool)
+	OnHistoryChanged func(canUndo, canRedo bool)
+	OnZoomBoxChanged func(open bool)
+	OnModeChanged    func(mode ink.ToolMode)
+}
+
+// Controller manages the dual-layer GPU rendering pipeline (Static Layer offscreen
+// ui.Canvas + Active Layer live ui.Box().Draw), input decoupling, 300ms dwell shape
+// snapping, 1.5s laser auto-fade, whole-stroke erasing, visual nib crosshair, and
+// the integrated 2.5x Local Zoom Box.
+type Controller struct {
+	mu sync.Mutex
+
+	doc   *ink.Document
+	input *ink.InputController
+	zoom  *ZoomBox
+
+	// Tool & style settings.
+	mode          ink.ToolMode
+	color         uint32
+	baseWidth     float64
+	smoothing     float64
+	shapeSnapping bool
+	snapCfg       ink.SnapConfig
+	eraserRadius  float64
+
+	// Live in-progress stroke state (Active Layer only; never touches Static Layer until pen-up).
+	activeOutline  [][2]float64
+	activeContours [][][2]float64
+	activeSnapped  *ink.SnappedShape
+	activeStyle    ink.StrokeStyle
+	pointerInPad   bool
+
+	// Static Layer offscreen GPU cache state.
+	staticCanvas   *ui.Canvas
+	staticDirty    bool
+	staticPhysW    int
+	staticPhysH    int
+	logicalW       float64
+	logicalH       float64
+	dpiScale       float64
+	rebakeCount    uint64
+	lastBakeReason BakeReason
+
+	// Mounted MyGo UI references & timers.
+	sigMu           sync.Mutex
+	uiCtx           *ui.Context
+	staticBox       ui.Element
+	activeBox       ui.Element
+	zoomBoxOpenSig  *ui.Signal[bool]
+	drawModeSig     *ui.Signal[bool]
+	snapTimerCancel func()
+	snapTimerGen    uint64
+	afterFunc       func(d time.Duration, fn func()) func()
+
+	// Theme & callbacks.
+	isDark           func() bool
+	onDrawingChanged func(bool)
+	onHistoryChanged func(bool, bool)
+	onZoomBoxChanged func(bool)
+	onModeChanged    func(ink.ToolMode)
+}
+
+// NewController creates a new dual-layer canvas Controller with its integrated ZoomBox.
+func NewController(cfg Config) *Controller {
+	doc := cfg.Document
+	if doc == nil {
+		doc = ink.NewDocument()
+	}
+
+	color := cfg.Color
+	if color == 0 {
+		color = ink.DefaultPenStyle().Color
+	}
+	baseWidth := cfg.BaseWidth
+	if baseWidth <= 0 {
+		baseWidth = DefaultBaseWidth
+	}
+	smoothing := cfg.Smoothing
+	if smoothing < 0 || smoothing > 1 {
+		smoothing = DefaultSmoothing
+	}
+	holdKey := cfg.HoldKey
+	if holdKey == "" {
+		holdKey = ink.HoldKeySpace
+	}
+	mouseFallback := true
+	if cfg.MouseFallback != nil {
+		mouseFallback = *cfg.MouseFallback
+	}
+	eraserRadius := cfg.EraserRadius
+	if eraserRadius <= 0 {
+		eraserRadius = DefaultEraserRadius
+	}
+
+	snapCfg := ink.DefaultSnapConfig()
+	if cfg.SnapDwellDuration > 0 {
+		snapCfg.DwellDuration = cfg.SnapDwellDuration
+	}
+
+	inputCfg := ink.InputConfig{
+		HoldToDrawEnabled:    cfg.HoldToDraw,
+		TriggerKey:           holdKey,
+		MouseFallbackEnabled: mouseFallback,
+		Smoothing:            smoothing,
+		DwellRadius:          snapCfg.DwellRadius,
+	}
+	inputCtrl := ink.NewInputController(inputCfg)
+	if cfg.Mode != ink.ToolPassThrough {
+		inputCtrl.SetMode(cfg.Mode, time.Now())
+	}
+
+	c := &Controller{
+		doc:              doc,
+		input:            inputCtrl,
+		mode:             cfg.Mode,
+		color:            color,
+		baseWidth:        baseWidth,
+		smoothing:        smoothing,
+		shapeSnapping:    cfg.ShapeSnapping,
+		snapCfg:          snapCfg,
+		eraserRadius:     eraserRadius,
+		staticDirty:      true,
+		dpiScale:         1.0,
+		lastBakeReason:   BakeInitial,
+		zoomBoxOpenSig:   ui.NewSignal(false),
+		drawModeSig:      ui.NewSignal(cfg.Mode != ink.ToolPassThrough),
+		isDark:           cfg.IsDark,
+		onDrawingChanged: cfg.OnDrawingChanged,
+		onHistoryChanged: cfg.OnHistoryChanged,
+		onZoomBoxChanged: cfg.OnZoomBoxChanged,
+		onModeChanged:    cfg.OnModeChanged,
+	}
+
+	c.zoom = NewZoomBox(ZoomBoxConfig{
+		Scale:         cfg.ZoomScale,
+		DwellDuration: cfg.ZoomDwellDuration,
+		PadWidth:      cfg.ZoomPadWidth,
+		PadHeight:     cfg.ZoomPadHeight,
+		InputConfig:   inputCfg,
+		StyleProvider: c.zoomBaseStyle,
+		IsDark:        c.isDark,
+		OnCommit:      c.commitZoomStrokes,
+		OnStateChange: c.handleZoomStateChange,
+		OnHoverPad:    c.setPointerInPad,
+		OnClose:       c.handleZoomClosed,
+	})
+
+	return c
+}
+
+// Document returns the backing ink.Document.
+func (c *Controller) Document() *ink.Document {
+	return c.doc
+}
+
+// ZoomBox returns the integrated 2.5x Local Zoom Box controller.
+func (c *Controller) ZoomBox() *ZoomBox {
+	return c.zoom
+}
+
+// Mode returns the current active tool mode.
+func (c *Controller) Mode() ink.ToolMode {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mode
+}
+
+// SetMode switches the active tool mode. Any active in-progress stroke is cleanly
+// finalized and baked before switching.
+func (c *Controller) SetMode(mode ink.ToolMode) {
+	c.setModeAt(mode, time.Now())
+}
+
+func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
+	c.mu.Lock()
+	if c.mode == mode {
+		c.mu.Unlock()
+		return
+	}
+	wasDrawing := c.input.IsDrawing()
+	res := c.input.SetMode(mode, now)
+	c.mode = mode
+
+	var bakedStatic bool
+	var histChanged bool
+	if res.Action == ink.ActionStrokeEnd {
+		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
+	} else {
+		c.clearActivePreviewLocked()
+	}
+	c.cancelSnapTimerLocked()
+
+	onDraw := c.onDrawingChanged
+	onHist := c.onHistoryChanged
+	onMode := c.onModeChanged
+	c.mu.Unlock()
+
+	c.setDrawModeSignal(mode != ink.ToolPassThrough)
+	c.zoom.SyncToolMode(mode)
+	if mode == ink.ToolPassThrough && c.zoom.Open() {
+		c.SetZoomBoxOpen(false)
+	}
+
+	if wasDrawing && onDraw != nil {
+		onDraw(false)
+	}
+	if histChanged && onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+	if onMode != nil {
+		onMode(mode)
+	}
+	c.requestRepaint(bakedStatic, true)
+}
+
+// Color returns the current stroke color packed as 0xRRGGBBAA.
+func (c *Controller) Color() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.color
+}
+
+// SetColor updates the current stroke color (0xRRGGBBAA).
+func (c *Controller) SetColor(rgba uint32) {
+	c.mu.Lock()
+	c.color = rgba
+	c.mu.Unlock()
+	c.requestRepaint(false, true)
+	c.zoom.Repaint()
+}
+
+// BaseWidth returns the nominal pen stroke width in logical DIPs.
+func (c *Controller) BaseWidth() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.baseWidth
+}
+
+// SetBaseWidth updates the nominal pen stroke width in logical DIPs.
+func (c *Controller) SetBaseWidth(width float64) {
+	if width <= 0.5 {
+		width = 0.5
+	}
+	c.mu.Lock()
+	c.baseWidth = width
+	c.mu.Unlock()
+	c.requestRepaint(false, true)
+	c.zoom.Repaint()
+}
+
+// Smoothing returns the One Euro Filter smoothing factor in [0, 1].
+func (c *Controller) Smoothing() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.smoothing
+}
+
+// SetSmoothing updates the One Euro Filter smoothing strength in [0, 1].
+func (c *Controller) SetSmoothing(smoothing float64) {
+	smoothing = clampFloat(smoothing, 0, 1)
+	c.mu.Lock()
+	c.smoothing = smoothing
+	c.input.SetSmoothing(smoothing)
+	c.mu.Unlock()
+	c.zoom.SetSmoothing(smoothing)
+}
+
+// HoldToDraw reports whether keyboard Hold-to-Draw mode is enabled.
+func (c *Controller) HoldToDraw() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.input.Config().HoldToDrawEnabled
+}
+
+// SetHoldToDraw enables or disables keyboard Hold-to-Draw mode.
+func (c *Controller) SetHoldToDraw(enabled bool) {
+	c.mu.Lock()
+	c.input.SetHoldToDraw(enabled)
+	c.mu.Unlock()
+	c.zoom.SetHoldToDraw(enabled)
+}
+
+// HoldKey returns the configured Hold-to-Draw keyboard trigger key.
+func (c *Controller) HoldKey() ink.HoldKey {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.input.Config().TriggerKey
+}
+
+// SetHoldKey updates the Hold-to-Draw trigger key (e.g. ink.HoldKeySpace or ink.HoldKeyZ).
+func (c *Controller) SetHoldKey(key ink.HoldKey) {
+	c.mu.Lock()
+	c.input.SetTriggerKey(key)
+	c.mu.Unlock()
+	c.zoom.SetHoldKey(key)
+}
+
+// ShapeSnapping reports whether 300ms dwell shape snapping is enabled.
+func (c *Controller) ShapeSnapping() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.shapeSnapping
+}
+
+// SetShapeSnapping enables or disables 300ms dwell geometry snapping.
+func (c *Controller) SetShapeSnapping(enabled bool) {
+	c.mu.Lock()
+	c.shapeSnapping = enabled
+	if !enabled {
+		c.activeSnapped = nil
+		c.cancelSnapTimerLocked()
+	}
+	c.mu.Unlock()
+	c.requestRepaint(false, true)
+}
+
+// EraserRadius returns the whole-stroke eraser hit-test radius in logical DIPs.
+func (c *Controller) EraserRadius() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.eraserRadius
+}
+
+// SetEraserRadius updates the whole-stroke eraser hit-test radius in logical DIPs.
+func (c *Controller) SetEraserRadius(radius float64) {
+	if radius < 4 {
+		radius = 4
+	}
+	c.mu.Lock()
+	c.eraserRadius = radius
+	c.mu.Unlock()
+	c.requestRepaint(false, true)
+}
+
+// IsDrawing reports whether a stroke is currently being drawn on either the main canvas
+// or inside the ZoomBox.
+func (c *Controller) IsDrawing() bool {
+	c.mu.Lock()
+	mainDrawing := c.input.IsDrawing()
+	c.mu.Unlock()
+	return mainDrawing || c.zoom.IsDrawing()
+}
+
+// CanUndo reports whether the document has strokes that can be undone.
+func (c *Controller) CanUndo() bool {
+	return c.doc.CanUndo()
+}
+
+// CanRedo reports whether undone document edits can be redone.
+func (c *Controller) CanRedo() bool {
+	return c.doc.CanRedo()
+}
+
+// NibPosition returns the One-Euro-filtered cursor/nib position on the main canvas.
+func (c *Controller) NibPosition() (ink.Vec2, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.input.NibPosition()
+}
+
+// ActiveSnappedShape returns the currently previewed snapped shape during live dwell, if any.
+func (c *Controller) ActiveSnappedShape() *ink.SnappedShape {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeSnapped.Clone()
+}
+
+// StaticDirty reports whether the offscreen Static Layer requires a rebake on the next paint.
+func (c *Controller) StaticDirty() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.staticDirty
+}
+
+// RebakeCount returns how many times the Static Layer offscreen canvas has been baked.
+func (c *Controller) RebakeCount() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rebakeCount
+}
+
+// LastBakeReason returns the most recent reason the Static Layer was marked dirty.
+func (c *Controller) LastBakeReason() BakeReason {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastBakeReason
+}
+
+// MarkStaticDirty flags the offscreen Static Layer to rebake from ink.Document on next paint.
+func (c *Controller) MarkStaticDirty(reason BakeReason) {
+	c.mu.Lock()
+	c.staticDirty = true
+	c.lastBakeReason = reason
+	c.mu.Unlock()
+	c.requestRepaint(true, true)
+}
+
+// PhysicalSize computes the DPI-scaled physical pixel dimensions for an offscreen ui.Canvas.
+func PhysicalSize(logicalW, logicalH, dpiScale float64) (int, int) {
+	if dpiScale <= 0 {
+		dpiScale = 1.0
+	}
+	pw := int(math.Round(logicalW * dpiScale))
+	ph := int(math.Round(logicalH * dpiScale))
+	if pw < 1 {
+		pw = 1
+	}
+	if ph < 1 {
+		ph = 1
+	}
+	return pw, ph
+}
+
+// SetDisplaySize updates the logical viewport dimensions and DPI scale factor,
+// triggering a Static Layer resize & rebake when physical dimensions or scale change.
+func (c *Controller) SetDisplaySize(w, h int, scale float64) {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	fw := float64(w)
+	fh := float64(h)
+	pw, ph := PhysicalSize(fw, fh, scale)
+
+	c.mu.Lock()
+	changed := pw != c.staticPhysW || ph != c.staticPhysH || math.Abs(scale-c.dpiScale) > 1e-4
+	c.logicalW = fw
+	c.logicalH = fh
+	c.dpiScale = scale
+	if changed {
+		c.staticPhysW = pw
+		c.staticPhysH = ph
+		c.staticDirty = true
+		c.lastBakeReason = BakeResize
+	}
+	c.mu.Unlock()
+
+	c.zoom.SetViewportSize(fw, fh)
+	if changed {
+		c.requestRepaint(true, true)
+	}
+}
+
+// Undo reverts the last persistent document operation and triggers a Static Layer rebake.
+func (c *Controller) Undo() bool {
+	if !c.doc.Undo() {
+		return false
+	}
+	c.MarkStaticDirty(BakeUndo)
+	c.notifyHistoryChanged()
+	return true
+}
+
+// Redo reapplies the last undone document operation and triggers a Static Layer rebake.
+func (c *Controller) Redo() bool {
+	if !c.doc.Redo() {
+		return false
+	}
+	c.MarkStaticDirty(BakeRedo)
+	c.notifyHistoryChanged()
+	return true
+}
+
+// Clear clears all persistent and transient laser strokes and triggers a Static Layer rebake.
+func (c *Controller) Clear() bool {
+	c.mu.Lock()
+	c.input.Cancel()
+	c.clearActivePreviewLocked()
+	c.cancelSnapTimerLocked()
+	c.mu.Unlock()
+
+	c.zoom.ClearPending()
+	c.doc.ClearLasers()
+	cleared := c.doc.Clear()
+	if cleared {
+		c.MarkStaticDirty(BakeClear)
+		c.notifyHistoryChanged()
+	} else {
+		c.requestRepaint(false, true)
+	}
+	return cleared
+}
+
+// ToggleZoomBox toggles the 2.5x Local Zoom Box open or closed.
+// When closing via ToggleZoomBox, any pending ZoomBox strokes are committed first
+// so the presenter never loses their last word.
+func (c *Controller) ToggleZoomBox() {
+	if c.zoom.Open() {
+		c.zoom.Commit(time.Now())
+		c.SetZoomBoxOpen(false)
+		return
+	}
+	c.SetZoomBoxOpen(true)
+}
+
+// SetZoomBoxOpen opens or closes the 2.5x Local Zoom Box.
+func (c *Controller) SetZoomBoxOpen(open bool) {
+	if open && c.Mode() == ink.ToolPassThrough {
+		c.SetMode(ink.ToolPen)
+	}
+	changed := c.zoom.SetOpen(open)
+	if !changed {
+		return
+	}
+	c.setZoomBoxOpenSignal(open)
+	c.mu.Lock()
+	onZoom := c.onZoomBoxChanged
+	c.mu.Unlock()
+	if onZoom != nil {
+		onZoom(open)
+	}
+	c.requestRepaint(false, true)
+}
+
+// ZoomBoxOpen reports whether the 2.5x Local Zoom Box is currently open.
+func (c *Controller) ZoomBoxOpen() bool {
+	return c.zoom.Open()
+}
+
+// HandleFocusLost safely releases latched key/mouse state when the window loses focus.
+func (c *Controller) HandleFocusLost() {
+	now := time.Now()
+	c.mu.Lock()
+	wasDrawing := c.input.IsDrawing()
+	res := c.input.OnFocusLost(now)
+	var bakedStatic, histChanged bool
+	if res.Action == ink.ActionStrokeEnd {
+		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
+	} else {
+		c.clearActivePreviewLocked()
+	}
+	c.cancelSnapTimerLocked()
+	onDraw := c.onDrawingChanged
+	onHist := c.onHistoryChanged
+	c.mu.Unlock()
+
+	c.zoom.HandleFocusLost(now)
+	if wasDrawing && onDraw != nil {
+		onDraw(false)
+	}
+	if histChanged && onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+	c.requestRepaint(bakedStatic, true)
+}
+
+// HandleKeyDown handles key presses for Hold-to-Draw and ZoomBox shortcuts (`Enter`, `Esc`).
+func (c *Controller) HandleKeyDown(e ui.KeyEvent) bool {
+	if hasShortcutModifiers(e.Mods) {
+		return false
+	}
+	key := resolveKey(e)
+	return c.HandleKeyDownAt(key, e.Repeat, time.Now())
+}
+
+// HandleKeyUp handles key releases for Hold-to-Draw pen-up.
+func (c *Controller) HandleKeyUp(e ui.KeyEvent) bool {
+	key := resolveKey(e)
+	return c.HandleKeyUpAt(key, time.Now())
+}
+
+// HandleKeyDownAt is the deterministic timestamped key-down entry point used by both
+// live MyGo UI events and headless unit tests.
+func (c *Controller) HandleKeyDownAt(key ui.Key, repeat bool, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	// ZoomBox keyboard controls take priority when ZoomBox is open.
+	if c.zoom.Open() {
+		switch key {
+		case ui.KeyEnter:
+			if !repeat {
+				c.zoom.Commit(now)
+			}
+			return true
+		case ui.KeyEscape:
+			if !repeat {
+				c.zoom.CloseAndClear()
+			}
+			return true
+		}
+
+		if keyName := mapHoldKeyName(key); keyName != "" {
+			c.mu.Lock()
+			inPad := c.pointerInPad
+			c.mu.Unlock()
+			if inPad || c.zoom.IsDrawing() {
+				if handled := c.zoom.HandleKeyDownAt(keyName, now); handled {
+					return true
+				}
+			}
+		}
+	}
+
+	keyName := mapHoldKeyName(key)
+	if keyName == "" {
+		return false
+	}
+
+	c.mu.Lock()
+	wasDrawing := c.input.IsDrawing()
+	res, handled := c.input.OnKeyDown(keyName, now)
+	if !handled {
+		c.mu.Unlock()
+		return false
+	}
+	bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer := c.applyInputResultLocked(res, wasDrawing, now)
+	onDraw := c.onDrawingChanged
+	onHist := c.onHistoryChanged
+	c.mu.Unlock()
+
+	if needSnapTimer {
+		c.scheduleSnapTimer()
+	}
+	if drawChanged && onDraw != nil {
+		onDraw(isNowDrawing)
+	}
+	if histChanged && onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+	c.requestRepaint(bakedStatic, true)
+	return true
+}
+
+// HandleKeyUpAt is the deterministic timestamped key-up entry point used by both
+// live MyGo UI events and headless unit tests.
+func (c *Controller) HandleKeyUpAt(key ui.Key, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	keyName := mapHoldKeyName(key)
+	if keyName == "" {
+		return false
+	}
+
+	// If ZoomBox owns an active Hold-to-Draw stroke, always release it there first.
+	if c.zoom.Open() && (c.zoom.IsPenDown() || c.zoom.IsDrawing()) {
+		if handled := c.zoom.HandleKeyUpAt(keyName, now); handled {
+			return true
+		}
+	}
+
+	c.mu.Lock()
+	wasDrawing := c.input.IsDrawing()
+	res, handled := c.input.OnKeyUp(keyName, now)
+	if !handled {
+		c.mu.Unlock()
+		return false
+	}
+	bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer := c.applyInputResultLocked(res, wasDrawing, now)
+	onDraw := c.onDrawingChanged
+	onHist := c.onHistoryChanged
+	c.mu.Unlock()
+
+	if needSnapTimer {
+		c.scheduleSnapTimer()
+	}
+	if drawChanged && onDraw != nil {
+		onDraw(isNowDrawing)
+	}
+	if histChanged && onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+	c.requestRepaint(bakedStatic, true)
+	return true
+}
+
+// HandlePointerAt processes a main-canvas pointer event at an explicit timestamp.
+// This pure entry point powers both live MyGo pointer events and headless tests.
+func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, button int, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	// While ZoomBox is open, clicking on the main canvas relocates the target anchor
+	// box directly to the clicked position so the presenter can jump anywhere on the slide.
+	if c.zoom.Open() && kind == ui.PointerPress && button == 0 {
+		c.zoom.SetAnchorCenteredY(x, y)
+		c.requestRepaint(false, true)
+		return
+	}
+
+	c.mu.Lock()
+	if c.mode == ink.ToolPassThrough {
+		c.mu.Unlock()
+		return
+	}
+
+	wasDrawing := c.input.IsDrawing()
+	var bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer bool
+
+	switch kind {
+	case ui.PointerMove:
+		res := c.input.OnPointerMove(x, y, now)
+		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+
+	case ui.PointerPress:
+		if button == 0 {
+			// Ensure cursor position is seeded at exact press coordinate before engaging.
+			_ = c.input.OnPointerMove(x, y, now)
+			res := c.input.OnMouseDown(now)
+			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+		}
+
+	case ui.PointerRelease:
+		if button == 0 {
+			if c.input.IsDrawing() {
+				moveRes := c.input.OnPointerMove(x, y, now)
+				if moveRes.Action == ink.ActionStrokeUpdate {
+					c.updateActivePreviewLocked()
+				}
+			}
+			res := c.input.OnMouseUp(now)
+			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+		}
+
+	case ui.PointerCancel:
+		res := c.input.OnFocusLost(now)
+		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+	}
+
+	onDraw := c.onDrawingChanged
+	onHist := c.onHistoryChanged
+	c.mu.Unlock()
+
+	if needSnapTimer {
+		c.scheduleSnapTimer()
+	}
+	if drawChanged && onDraw != nil {
+		onDraw(isNowDrawing)
+	}
+	if histChanged && onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+	c.requestRepaint(bakedStatic, true)
+}
+
+// EvaluateSnapDwell checks whether the current active stroke has dwelled >= 300ms
+// and, if shape snapping is enabled, snaps the live preview to a standard primitive.
+// Returns true if a geometric shape was snapped.
+func (c *Controller) EvaluateSnapDwell(now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	c.mu.Lock()
+	if !c.shapeSnapping || !c.input.IsDrawing() {
+		c.mu.Unlock()
+		return false
+	}
+	if c.input.DwellDuration(now) < c.snapCfg.DwellDuration {
+		c.mu.Unlock()
+		return false
+	}
+	pts := c.input.ActivePoints()
+	if len(pts) < 2 {
+		c.mu.Unlock()
+		return false
+	}
+	shape, ok := ink.DetectShape(pts, c.snapCfg)
+	if !ok || shape == nil {
+		c.mu.Unlock()
+		return false
+	}
+	outline, contours := ink.GenerateShapeOutline(shape, c.activeStyle)
+	c.activeSnapped = shape
+	c.activeOutline = outline
+	c.activeContours = contours
+	c.mu.Unlock()
+
+	c.requestRepaint(false, true)
+	return true
+}
+
+// TickLasers evaluates active fading laser strokes at timestamp now, pruning expired
+// strokes and reporting how many remain active and whether another animation frame is needed.
+func (c *Controller) TickLasers(now time.Time) (activeCount int, needsRepaint bool) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	lasers := c.doc.ActiveLasers(now)
+	return len(lasers), len(lasers) > 0
+}
+
+// Mount builds and returns the MyGo Native UI element tree containing:
+//   - Static Layer: offscreen ui.Canvas blitted every frame, rebaked only when dirty.
+//   - Active Layer: live ui.Box().Draw rendering the in-progress stroke, fading laser
+//     strokes, ZoomBox anchor indicator + ghost preview, and minimalist nib crosshair.
+//   - ZoomBox Overlay: 2.5x Local Zoom Box card built with deziro-ui widgets at bottom.
+func (c *Controller) Mount(ctx *ui.Context) ui.Element {
+	c.mu.Lock()
+	c.uiCtx = ctx
+	c.mu.Unlock()
+
+	c.zoom.AttachContext(ctx)
+
+	ui.OnCleanup(func() {
+		c.mu.Lock()
+		c.cancelSnapTimerLocked()
+		c.mu.Unlock()
+		c.zoom.CancelDwellTimer()
+	})
+
+	root := ui.ZStack().Style(style.Size(style.Fill, style.Fill)).Children(func() {
+		// Layer 1: Static Layer (offscreen GPU ui.Canvas, blitted each frame).
+		staticBox := ui.Box().
+			Style(style.Size(style.Fill, style.Fill)).
+			PassThrough(true).
+			Draw(c.drawStaticLayer)
+
+		// Layer 2: Active Layer (live stroke, laser fade, anchor indicator, nib crosshair).
+		activeBox := ui.Box().
+			Style(
+				style.Size(style.Fill, style.Fill),
+				style.Dynamic(func() style.Attr {
+					if c.drawModeSig.Get() {
+						return style.Cursor(style.CursorNone)
+					}
+					return style.Cursor(style.CursorDefault)
+				}),
+			).
+			PassThrough(func() bool {
+				return !c.drawModeSig.Get()
+			}).
+			Draw(c.drawActiveLayer).
+			OnPointerMove(func(x, y float32) {
+				c.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, time.Now())
+			}).
+			OnPointer(func(e ui.PointerEvent) {
+				c.HandlePointerAt(e.Kind, float64(e.X), float64(e.Y), e.Button, time.Now())
+			})
+
+		c.mu.Lock()
+		c.staticBox = staticBox
+		c.activeBox = activeBox
+		c.mu.Unlock()
+
+		// Layer 3: 2.5x Local Zoom Box overlay card positioned at bottom of screen.
+		ui.Show(c.zoomBoxOpenSig, func() {
+			c.zoom.MountOverlay(ctx)
+		})
+	})
+
+	return root
+}
+
+// drawStaticLayer paints Layer 1: maintains the DPI-scaled offscreen ui.Canvas,
+// rebaking persistent vector strokes from ink.Document ONLY when staticDirty is true,
+// and blitting the cached GPU texture every frame.
+func (c *Controller) drawStaticLayer(p *ui.Painter, r ui.Rect) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	scale := float64(p.Scale())
+	if scale <= 0 {
+		scale = 1.0
+	}
+	pw, ph := PhysicalSize(float64(r.W), float64(r.H), scale)
+
+	c.mu.Lock()
+	viewportChanged := c.logicalW != float64(r.W) || c.logicalH != float64(r.H)
+	if viewportChanged {
+		c.logicalW = float64(r.W)
+		c.logicalH = float64(r.H)
+	}
+	lw, lh := c.logicalW, c.logicalH
+	c.dpiScale = scale
+
+	if c.staticCanvas == nil {
+		c.staticCanvas = ui.NewCanvas(pw, ph)
+		c.staticPhysW = pw
+		c.staticPhysH = ph
+		c.staticDirty = true
+		c.lastBakeReason = BakeInitial
+	} else {
+		cw, ch := c.staticCanvas.Size()
+		if cw != pw || ch != ph {
+			c.staticCanvas = ui.NewCanvas(pw, ph)
+			c.staticPhysW = pw
+			c.staticPhysH = ph
+			c.staticDirty = true
+			c.lastBakeReason = BakeResize
+		}
+	}
+
+	needBake := c.staticDirty
+	cv := c.staticCanvas
+	if needBake {
+		c.staticDirty = false
+		c.rebakeCount++
+	}
+	c.mu.Unlock()
+
+	if viewportChanged {
+		c.zoom.SetViewportSize(lw, lh)
+	}
+
+	if needBake {
+		strokes := c.doc.Strokes()
+		scale32 := float32(scale)
+		cv.Draw(p, func(cp *ui.Painter) {
+			cp.Transform(ui.Scaling(scale32, scale32), func() {
+				for _, st := range strokes {
+					drawStrokeOnPainter(cp, st, 1.0)
+				}
+			})
+		})
+	}
+
+	p.Image(cv.Bitmap(), r, ui.FillBox)
+}
+
+// drawActiveLayer paints Layer 2:
+//  1. Active fading laser strokes (with 1.5s smooth auto-fade & animation frame tick).
+//  2. Live in-progress stroke outline (freehand or live 300ms snapped shape).
+//  3. ZoomBox target anchor box indicator + real-time 1/2.5 ghost preview when open.
+//  4. Minimalist nib crosshair at the One-Euro-filtered cursor position in Draw Mode.
+func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
+	now := p.Now()
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	paintOverlay := func() {
+		// 1. Transient auto-fading laser strokes (Spec Section 6.3).
+		lasers := c.doc.ActiveLasers(now)
+		for _, ls := range lasers {
+			drawLaserOnPainter(p, ls.Stroke, ls.Alpha)
+		}
+		if len(lasers) > 0 {
+			// Smooth ~60fps fade animation; automatically stops once all lasers expire.
+			p.RepaintNext()
+		}
+
+		// Snapshot active state under lock so painting never holds the mutex.
+		c.mu.Lock()
+		mode := c.mode
+		color := c.color
+		baseWidth := c.baseWidth
+		eraserRadius := c.eraserRadius
+		isDrawing := c.input.IsDrawing()
+		isPenDown := c.input.IsPenDown()
+		nib, hasCursor := c.input.NibPosition()
+		inPad := c.pointerInPad
+		activeStyle := c.activeStyle
+		activeOutline := cloneOutline(c.activeOutline)
+		activeContours := cloneContours(c.activeContours)
+		c.mu.Unlock()
+
+		// 2. Live in-progress stroke.
+		if isDrawing && (len(activeOutline) >= 3 || len(activeContours) > 0) {
+			subpaths := activeContours
+			if len(subpaths) == 0 {
+				subpaths = [][][2]float64{activeOutline}
+			}
+			if activeStyle.Mode == ink.ToolLaser {
+				drawLaserSubpaths(p, subpaths, activeStyle, 1.0)
+			} else {
+				if path := BuildUIPath(subpaths); path != nil {
+					p.FillPath(path, inkColorToStyle(activeStyle.EffectiveColor(), 1.0))
+				}
+			}
+		}
+
+		// 3. ZoomBox target anchor box indicator & live 1/2.5 ghost preview.
+		if c.zoom.Open() {
+			c.drawZoomAnchorOverlay(p)
+		}
+
+		// 4. Visual nib crosshair in Draw Mode (hidden while cursor is inside ZoomBox pad).
+		if mode != ink.ToolPassThrough && hasCursor && !inPad {
+			drawNibCrosshair(p, nib, mode, color, baseWidth, eraserRadius, isPenDown)
+		}
+	}
+
+	if r.X != 0 || r.Y != 0 {
+		p.Clip(r, 0, func() {
+			p.Transform(ui.Translation(r.X, r.Y), paintOverlay)
+		})
+	} else {
+		paintOverlay()
+	}
+}
+
+func (c *Controller) drawZoomAnchorOverlay(p *ui.Painter) {
+	ar := c.zoom.AnchorRect()
+	rect := ui.Rect{
+		X: float32(ar.MinX),
+		Y: float32(ar.MinY),
+		W: float32(ar.Width()),
+		H: float32(ar.Height()),
+	}
+	if rect.W <= 0 || rect.H <= 0 {
+		return
+	}
+
+	accent := style.RGB(0x25, 0x63, 0xEB)
+	if th := p.Theme(); th != nil && th.Accent.IsSet() {
+		accent = th.Accent
+	}
+
+	// Subtle anchor target box on the main canvas.
+	p.Fill(rect, accent.Alpha(0.07), 4)
+	p.StrokeDashed(rect, accent.Alpha(0.75), 4, 1.5)
+
+	// Corner ticks for crisp visual alignment on busy PPT slides.
+	const tickLen float32 = 8
+	tickColor := accent.Alpha(0.9)
+	p.Line(rect.X, rect.Y, rect.X+tickLen, rect.Y, 2, tickColor)
+	p.Line(rect.X, rect.Y, rect.X, rect.Y+tickLen, 2, tickColor)
+	p.Line(rect.X+rect.W-tickLen, rect.Y, rect.X+rect.W, rect.Y, 2, tickColor)
+	p.Line(rect.X+rect.W, rect.Y, rect.X+rect.W, rect.Y+tickLen, 2, tickColor)
+
+	// Real-time 1/2.5 ghost preview of uncommitted ZoomBox strokes.
+	previews := c.zoom.PreviewCanvasStrokes()
+	for _, st := range previews {
+		drawStrokeOnPainter(p, st, 0.55)
+	}
+}
+
+// applyInputResultLocked processes an InputResult while holding c.mu.
+func (c *Controller) applyInputResultLocked(res ink.InputResult, wasDrawing bool, now time.Time) (bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer bool) {
+	switch res.Action {
+	case ink.ActionStrokeStart:
+		c.activeStyle = c.currentStrokeStyleLocked()
+		c.activeSnapped = nil
+		c.updateActivePreviewLocked()
+		if c.shapeSnapping && c.activeStyle.Mode.IsDrawingTool() {
+			needSnapTimer = true
+		}
+
+	case ink.ActionStrokeUpdate:
+		// If the user moved out of dwell radius after a live snap, return to freehand.
+		if c.activeSnapped != nil && c.input.DwellDuration(now) < c.snapCfg.DwellDuration {
+			c.activeSnapped = nil
+		}
+		if c.activeSnapped == nil {
+			c.updateActivePreviewLocked()
+		}
+		if c.shapeSnapping && c.activeStyle.Mode.IsDrawingTool() {
+			needSnapTimer = true
+		}
+
+	case ink.ActionStrokeEnd:
+		c.cancelSnapTimerLocked()
+		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
+
+	case ink.ActionErase:
+		erased := c.doc.EraseAt(res.Point.X, res.Point.Y, c.eraserRadius)
+		if len(erased) > 0 {
+			c.staticDirty = true
+			c.lastBakeReason = BakeErase
+			bakedStatic = true
+			histChanged = true
+		}
+	}
+
+	isNowDrawing = c.input.IsDrawing()
+	drawChanged = isNowDrawing != wasDrawing
+	return bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer
+}
+
+// finalizeStrokeLocked builds the completed stroke, applies dwell snapping if active,
+// pushes it to Document (baking persistent strokes to Static Layer, routing lasers to
+// transient fade overlay), and clears active preview state. Caller must hold c.mu.
+func (c *Controller) finalizeStrokeLocked(points []ink.RawPoint, now time.Time) (bakedStatic, histChanged bool) {
+	if len(points) == 0 {
+		c.clearActivePreviewLocked()
+		return false, false
+	}
+
+	stStyle := c.activeStyle
+	if !stStyle.Mode.IsDrawingTool() {
+		stStyle = c.currentStrokeStyleLocked()
+	}
+
+	snapped := c.activeSnapped
+	if snapped == nil && c.shapeSnapping && stStyle.Mode.IsDrawingTool() {
+		if detected, ok := ink.DetectShapeWithDwell(points, c.snapCfg); ok && detected != nil {
+			snapped = detected
+		}
+	}
+
+	stroke := ink.BuildStroke(points, stStyle, snapped)
+	if stroke == nil {
+		c.clearActivePreviewLocked()
+		return false, false
+	}
+	if !now.IsZero() {
+		stroke.FinishedAt = now
+		if stroke.CreatedAt.IsZero() {
+			stroke.CreatedAt = now
+		}
+	}
+
+	c.clearActivePreviewLocked()
+	c.doc.Push(stroke)
+
+	// Laser strokes live exclusively on the Active Layer and fade over 1.5s;
+	// Pen & Highlighter strokes bake onto the Static Layer and push Undo history.
+	if stroke.Style.Mode == ink.ToolLaser {
+		return false, false
+	}
+
+	c.staticDirty = true
+	c.lastBakeReason = BakePenUp
+	return true, true
+}
+
+func (c *Controller) updateActivePreviewLocked() {
+	pts := c.input.ActivePoints()
+	if len(pts) == 0 {
+		c.activeOutline = nil
+		c.activeContours = nil
+		return
+	}
+	c.activeOutline = ink.GenerateStrokeOutlineWithOptions(pts, c.activeStyle, false)
+	c.activeContours = nil
+}
+
+func (c *Controller) clearActivePreviewLocked() {
+	c.activeOutline = nil
+	c.activeContours = nil
+	c.activeSnapped = nil
+}
+
+func (c *Controller) currentStrokeStyleLocked() ink.StrokeStyle {
+	switch c.mode {
+	case ink.ToolHighlighter:
+		st := ink.DefaultHighlighterStyle()
+		st.Color = c.color
+		st.BaseWidth = math.Min(math.Max(c.baseWidth*2.2, 14.0), 48.0)
+		st.Smoothing = c.smoothing
+		return st
+	case ink.ToolLaser:
+		st := ink.DefaultLaserStyle()
+		st.Color = c.color
+		st.BaseWidth = math.Max(c.baseWidth, 4.0)
+		st.Smoothing = c.smoothing
+		return st
+	default:
+		st := ink.DefaultPenStyle()
+		st.Color = c.color
+		st.BaseWidth = c.baseWidth
+		st.Smoothing = c.smoothing
+		st.Mode = ink.ToolPen
+		return st
+	}
+}
+
+func (c *Controller) zoomBaseStyle() ink.StrokeStyle {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mode.IsDrawingTool() {
+		return c.currentStrokeStyleLocked()
+	}
+	st := ink.DefaultPenStyle()
+	st.Color = c.color
+	st.BaseWidth = c.baseWidth
+	st.Smoothing = c.smoothing
+	return st
+}
+
+func (c *Controller) commitZoomStrokes(strokes []*ink.Stroke) {
+	if len(strokes) == 0 {
+		return
+	}
+
+	var persistent []*ink.Stroke
+	var lasers []*ink.Stroke
+	for _, st := range strokes {
+		if st == nil {
+			continue
+		}
+		if st.Style.Mode == ink.ToolLaser {
+			lasers = append(lasers, st)
+		} else {
+			persistent = append(persistent, st)
+		}
+	}
+
+	for _, ls := range lasers {
+		c.doc.AddLaser(ls)
+	}
+	if len(persistent) > 0 {
+		c.doc.PushBatch(persistent...)
+		c.MarkStaticDirty(BakeZoomCommit)
+		c.notifyHistoryChanged()
+	} else {
+		c.requestRepaint(false, true)
+	}
+}
+
+func (c *Controller) handleZoomStateChange() {
+	c.requestRepaint(false, true)
+}
+
+func (c *Controller) handleZoomClosed() {
+	c.setZoomBoxOpenSignal(false)
+	c.mu.Lock()
+	onZoom := c.onZoomBoxChanged
+	c.mu.Unlock()
+	if onZoom != nil {
+		onZoom(false)
+	}
+	c.requestRepaint(false, true)
+}
+
+func (c *Controller) setDrawModeSignal(v bool) {
+	c.sigMu.Lock()
+	if c.drawModeSig != nil {
+		c.drawModeSig.Set(v)
+	}
+	c.sigMu.Unlock()
+}
+
+func (c *Controller) setZoomBoxOpenSignal(v bool) {
+	c.sigMu.Lock()
+	if c.zoomBoxOpenSig != nil {
+		c.zoomBoxOpenSig.Set(v)
+	}
+	c.sigMu.Unlock()
+}
+
+func (c *Controller) setPointerInPad(in bool) {
+	c.mu.Lock()
+	changed := c.pointerInPad != in
+	c.pointerInPad = in
+	c.mu.Unlock()
+	if changed {
+		c.requestRepaint(false, true)
+	}
+}
+
+func (c *Controller) scheduleSnapTimer() {
+	c.mu.Lock()
+	c.cancelSnapTimerLocked()
+	if !c.shapeSnapping || !c.input.IsDrawing() {
+		c.mu.Unlock()
+		return
+	}
+	c.snapTimerGen++
+	gen := c.snapTimerGen
+	dur := c.snapCfg.DwellDuration
+	ctx := c.uiCtx
+	customAfter := c.afterFunc
+	c.mu.Unlock()
+
+	fire := func() {
+		c.mu.Lock()
+		if gen != c.snapTimerGen {
+			c.mu.Unlock()
+			return
+		}
+		c.snapTimerCancel = nil
+		c.mu.Unlock()
+		c.EvaluateSnapDwell(time.Now())
+	}
+
+	var cancel func()
+	if customAfter != nil {
+		cancel = customAfter(dur, fire)
+	} else if ctx != nil {
+		cancel = ctx.After(dur, fire)
+	} else {
+		return
+	}
+
+	c.mu.Lock()
+	if gen == c.snapTimerGen {
+		c.snapTimerCancel = cancel
+	} else if cancel != nil {
+		cancel()
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) cancelSnapTimerLocked() {
+	c.snapTimerGen++
+	if c.snapTimerCancel != nil {
+		c.snapTimerCancel()
+		c.snapTimerCancel = nil
+	}
+}
+
+func (c *Controller) notifyHistoryChanged() {
+	c.mu.Lock()
+	onHist := c.onHistoryChanged
+	c.mu.Unlock()
+	if onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+}
+
+func (c *Controller) requestRepaint(staticLayer, activeLayer bool) {
+	c.mu.Lock()
+	sb := c.staticBox
+	ab := c.activeBox
+	c.mu.Unlock()
+
+	if staticLayer && sb.Valid() {
+		sb.Repaint()
+	}
+	if activeLayer && ab.Valid() {
+		ab.Repaint()
+	}
+}
+
+// BuildUIPath converts one or more closed outline contours into a MyGo GPU ui.Path.
+// Hollow snapped shapes (Rect, Ellipse) have multiple contours and use ui.EvenOdd
+// fill rule so interior cutouts render crisply without seam artifacts.
+func BuildUIPath(subpaths [][][2]float64) *ui.Path {
+	if len(subpaths) == 0 {
+		return nil
+	}
+	path := &ui.Path{}
+	if len(subpaths) > 1 {
+		path.FillRule(ui.EvenOdd)
+	}
+	added := false
+	for _, pts := range subpaths {
+		if len(pts) < 3 {
+			continue
+		}
+		path.MoveTo(float32(pts[0][0]), float32(pts[0][1]))
+		for i := 1; i < len(pts); i++ {
+			path.LineTo(float32(pts[i][0]), float32(pts[i][1]))
+		}
+		path.Close()
+		added = true
+	}
+	if !added {
+		return nil
+	}
+	return path
+}
+
+func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul float64) {
+	if st == nil || alphaMul <= 0 {
+		return
+	}
+	subpaths := st.Subpaths()
+	if len(subpaths) == 0 {
+		return
+	}
+	path := BuildUIPath(subpaths)
+	if path == nil {
+		return
+	}
+	col := inkColorToStyle(st.Style.EffectiveColor(), alphaMul)
+	p.FillPath(path, col)
+}
+
+func drawLaserOnPainter(p *ui.Painter, st *ink.Stroke, alpha float64) {
+	if st == nil || alpha <= 0 {
+		return
+	}
+	drawLaserSubpaths(p, st.Subpaths(), st.Style, alpha)
+}
+
+func drawLaserSubpaths(p *ui.Painter, subpaths [][][2]float64, stStyle ink.StrokeStyle, alpha float64) {
+	if len(subpaths) == 0 || alpha <= 0 {
+		return
+	}
+	path := BuildUIPath(subpaths)
+	if path == nil {
+		return
+	}
+	// Outer soft glow ring + vivid inner laser core.
+	glowWidth := float32(math.Max(stStyle.BaseWidth*0.8, 4.0))
+	glowCol := inkColorToStyle(stStyle.Color, alpha*0.30)
+	p.StrokePath(path, glowWidth, glowCol)
+
+	coreCol := inkColorToStyle(stStyle.EffectiveColor(), alpha)
+	p.FillPath(path, coreCol)
+}
+
+// drawNibCrosshair renders the minimalist dot/ring nib indicator at the filtered
+// cursor position in Draw Mode (Spec Section 4.1).
+func drawNibCrosshair(p *ui.Painter, pos ink.Vec2, mode ink.ToolMode, color uint32, baseWidth, eraserRadius float64, penDown bool) {
+	cx := float32(pos.X)
+	cy := float32(pos.Y)
+
+	if mode == ink.ToolEraser {
+		r := float32(math.Max(eraserRadius, 6.0))
+		ring := (&ui.Path{}).Circle(cx, cy, r)
+		// Dual-contrast halo so eraser ring stays visible on both light & dark slides.
+		p.StrokePath(ring, 2.5, style.RGBA(0, 0, 0, 0.45))
+		p.StrokePath(ring, 1.4, style.RGBA(255, 255, 255, 0.92))
+		// Minimal center cross.
+		p.Line(cx-3.5, cy, cx+3.5, cy, 1.2, style.RGBA(255, 255, 255, 0.9))
+		p.Line(cx, cy-3.5, cx, cy+3.5, 1.2, style.RGBA(255, 255, 255, 0.9))
+		return
+	}
+
+	var radius float32
+	switch mode {
+	case ink.ToolHighlighter:
+		radius = float32(math.Min(math.Max(baseWidth*1.1, 7.0), 24.0))
+	case ink.ToolLaser:
+		radius = float32(math.Max(baseWidth*0.65, 4.5))
+	default:
+		radius = float32(math.Max(baseWidth*0.5, 3.0))
+	}
+
+	ring := (&ui.Path{}).Circle(cx, cy, radius)
+	strokeCol := inkColorToStyle(color, 0.95)
+
+	if mode == ink.ToolHighlighter {
+		p.FillPath(ring, inkColorToStyle(color, 0.25))
+		p.StrokePath(ring, 1.5, strokeCol)
+	} else {
+		// Subtle contrast halo around outer ring for visibility on any slide background.
+		p.StrokePath(ring, 2.4, style.RGBA(255, 255, 255, 0.72))
+		p.StrokePath(ring, 1.4, strokeCol)
+		if penDown {
+			p.FillPath(ring, inkColorToStyle(color, 0.28))
+		}
+	}
+
+	// Crisp center dot marking exact nib contact point.
+	dotR := float32(1.8)
+	if mode == ink.ToolLaser {
+		dotR = 2.6
+	}
+	dot := (&ui.Path{}).Circle(cx, cy, dotR)
+	p.FillPath(dot, strokeCol)
+}
+
+func inkColorToStyle(rgba uint32, alphaMul float64) style.Color {
+	r, g, b, a := ink.UnpackRGBA(rgba)
+	alpha := (float64(a) / 255.0) * clampFloat(alphaMul, 0, 1)
+	return style.RGBA(r, g, b, float32(alpha))
+}
+
+func resolveKey(e ui.KeyEvent) ui.Key {
+	if e.Key != ui.KeyUnknown {
+		return e.Key
+	}
+	return e.Physical
+}
+
+func hasShortcutModifiers(mods ui.Modifiers) bool {
+	return mods&(ui.Ctrl|ui.Alt|ui.Super|ui.Cmd) != 0
+}
+
+func mapHoldKeyName(k ui.Key) string {
+	switch k {
+	case ui.KeySpace:
+		return string(ink.HoldKeySpace)
+	case ui.KeyZ:
+		return string(ink.HoldKeyZ)
+	default:
+		return ""
+	}
+}
+
+func cloneOutline(in [][2]float64) [][2]float64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([][2]float64, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneContours(in [][][2]float64) [][][2]float64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([][][2]float64, len(in))
+	for i, c := range in {
+		out[i] = cloneOutline(c)
+	}
+	return out
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
