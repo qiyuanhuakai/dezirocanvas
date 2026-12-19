@@ -91,11 +91,19 @@ type Strings struct {
 	ModeLaserTooltip       string
 	ModeEraserLabel        string
 	ModeEraserTooltip      string
+	ModeHandwriteTextLabel   string
+	ModeHandwriteTextTooltip string
 
 	// Status badge fragments
-	StatusInking  string
-	StatusHoldFmt string // fmt: modeLabel, keyLabel
-	StatusDrawFmt string // fmt: modeLabel
+	StatusInking        string
+	StatusHoldFmt       string // fmt: modeLabel, keyLabel
+	StatusDrawFmt       string // fmt: modeLabel
+	StatusHandwriteText string
+
+	// Inline handwritten text quick-type overlay
+	HandwriteInputLabel       string
+	HandwriteInputPlaceholder string
+	HandwriteInputHint        string
 
 	// Toolbar actions
 	ZoomBoxLabel      string
@@ -157,6 +165,15 @@ type Strings struct {
 	KeyZLabel                string
 	ShapeSnappingLabel       string
 	AutoDimLabel             string
+	HandwriteFontSizeLabel       string
+	HandwriteFontSizeSliderLabel string
+	TouchpadEnabledLabel         string
+	TouchpadUnavailableBadge     string
+	TouchpadActiveBadge          string
+	TouchpadTargetLabel          string
+	TouchpadTargetZoomBoxLabel   string
+	TouchpadTargetCanvasLabel    string
+	TouchpadSuppressLabel        string
 	ThemeSectionLabel        string
 	ThemeSystemLabel         string
 	ThemeLightLabel          string
@@ -290,12 +307,19 @@ var catalogZhCN = Strings{
 	ModeHighlighterTooltip: "半透明荧光笔",
 	ModeLaserLabel:         "激光笔",
 	ModeLaserTooltip:       "演示激光笔（1.5秒自动消散）",
-	ModeEraserLabel:        "橡皮擦",
-	ModeEraserTooltip:      "整笔橡皮擦",
+	ModeEraserLabel:          "橡皮擦",
+	ModeEraserTooltip:        "整笔橡皮擦",
+	ModeHandwriteTextLabel:   "手写速打",
+	ModeHandwriteTextTooltip: "手写体速打 (T)",
 
-	StatusInking:  "书写中",
-	StatusHoldFmt: "%s · 按住 %s",
-	StatusDrawFmt: "%s · 绘图",
+	StatusInking:        "书写中",
+	StatusHoldFmt:       "%s · 按住 %s",
+	StatusDrawFmt:       "%s · 绘图",
+	StatusHandwriteText: "手写速打 · 点击屏幕输入",
+
+	HandwriteInputLabel:       "手写速打输入框",
+	HandwriteInputPlaceholder: "输入文字，Enter 落笔 / Esc 取消",
+	HandwriteInputHint:        "Enter 落笔 · Shift+Enter 换行 · Esc 取消",
 
 	ZoomBoxLabel:      "放大书写盒",
 	ZoomBoxTooltipFmt: "切换 %.1f× 放大书写盒 (Tab)",
@@ -369,8 +393,17 @@ var catalogZhCN = Strings{
 	KeySpaceLabel:          "空格",
 	KeyZLabel:              "Z",
 	ShapeSnappingLabel:     "停顿图形规整",
-	AutoDimLabel:           "书写时自动淡出工具栏",
-	ThemeSectionLabel:      "主题",
+	AutoDimLabel:                 "书写时自动淡出工具栏",
+	HandwriteFontSizeLabel:       "手写字号",
+	HandwriteFontSizeSliderLabel: "手写字号滑块",
+	TouchpadEnabledLabel:         "触控板数位板",
+	TouchpadUnavailableBadge:     "未检测到精密触控板",
+	TouchpadActiveBadge:          "已连接",
+	TouchpadTargetLabel:          "触控板映射",
+	TouchpadTargetZoomBoxLabel:   "缩放书写盒",
+	TouchpadTargetCanvasLabel:    "整屏画布",
+	TouchpadSuppressLabel:        "落笔拦截鼠标",
+	ThemeSectionLabel:            "主题",
 	ThemeSystemLabel:       "系统",
 	ThemeLightLabel:        "浅色",
 	ThemeDarkLabel:         "深色",
@@ -409,12 +442,19 @@ var catalogEn = Strings{
 	ModeHighlighterTooltip: "Highlighter (Translucent)",
 	ModeLaserLabel:         "Laser",
 	ModeLaserTooltip:       "Presentation Laser (1.5s Auto-Fade)",
-	ModeEraserLabel:        "Eraser",
-	ModeEraserTooltip:      "Whole-Stroke Eraser",
+	ModeEraserLabel:          "Eraser",
+	ModeEraserTooltip:        "Whole-Stroke Eraser",
+	ModeHandwriteTextLabel:   "Handwrite",
+	ModeHandwriteTextTooltip: "Handwrite Type (T)",
 
-	StatusInking:  "Inking",
-	StatusHoldFmt: "%s · Hold %s",
-	StatusDrawFmt: "%s · Draw",
+	StatusInking:        "Inking",
+	StatusHoldFmt:       "%s · Hold %s",
+	StatusDrawFmt:       "%s · Draw",
+	StatusHandwriteText: "Handwrite · Click canvas to type",
+
+	HandwriteInputLabel:       "Handwrite Text Input",
+	HandwriteInputPlaceholder: "Type text, Enter to commit / Esc to cancel",
+	HandwriteInputHint:        "Enter to commit · Shift+Enter newline · Esc cancel",
 
 	ZoomBoxLabel:      "Zoom Box",
 	ZoomBoxTooltipFmt: "Toggle %.1fx Zoom Box (Tab)",
@@ -488,8 +528,17 @@ var catalogEn = Strings{
 	KeySpaceLabel:          "Space",
 	KeyZLabel:              "Z",
 	ShapeSnappingLabel:     "Dwell Shape Snapping",
-	AutoDimLabel:           "Auto-Dim While Writing",
-	ThemeSectionLabel:      "Theme",
+	AutoDimLabel:                 "Auto-Dim While Writing",
+	HandwriteFontSizeLabel:       "Handwrite Size",
+	HandwriteFontSizeSliderLabel: "Handwrite Size Slider",
+	TouchpadEnabledLabel:         "Touchpad Tablet",
+	TouchpadUnavailableBadge:     "No precision touchpad",
+	TouchpadActiveBadge:          "Active",
+	TouchpadTargetLabel:          "Touchpad Map",
+	TouchpadTargetZoomBoxLabel:   "Zoom Box",
+	TouchpadTargetCanvasLabel:    "Full Canvas",
+	TouchpadSuppressLabel:        "Lock Cursor on Touch",
+	ThemeSectionLabel:            "Theme",
 	ThemeSystemLabel:       "System",
 	ThemeLightLabel:        "Light",
 	ThemeDarkLabel:         "Dark",
@@ -528,12 +577,19 @@ var catalogEo = Strings{
 	ModeHighlighterTooltip: "Travidebla markilo",
 	ModeLaserLabel:         "Lasero",
 	ModeLaserTooltip:       "Prezentada lasero (1.5s memmalapero)",
-	ModeEraserLabel:        "Skrapgumo",
-	ModeEraserTooltip:      "Plenstreka skrapgumo",
+	ModeEraserLabel:          "Skrapgumo",
+	ModeEraserTooltip:        "Plenstreka skrapgumo",
+	ModeHandwriteTextLabel:   "Manskribo",
+	ModeHandwriteTextTooltip: "Manskriba tajpo (T)",
 
-	StatusInking:  "Skribanta",
-	StatusHoldFmt: "%s · Tenu %s",
-	StatusDrawFmt: "%s · Desegni",
+	StatusInking:        "Skribanta",
+	StatusHoldFmt:       "%s · Tenu %s",
+	StatusDrawFmt:       "%s · Desegni",
+	StatusHandwriteText: "Manskribo · Alklaku por tajpi",
+
+	HandwriteInputLabel:       "Manskriba tekstenigo",
+	HandwriteInputPlaceholder: "Tajpu tekston, Enter por skribi / Esc por nuligi",
+	HandwriteInputHint:        "Enter por skribi · Shift+Enter novlinio · Esc nuligi",
 
 	ZoomBoxLabel:      "Zoma skribujo",
 	ZoomBoxTooltipFmt: "Ŝalti %.1f× zoman skribujon (Tab)",
@@ -607,8 +663,17 @@ var catalogEo = Strings{
 	KeySpaceLabel:          "Spaceto",
 	KeyZLabel:              "Z",
 	ShapeSnappingLabel:     "Haltiga formorektigo",
-	AutoDimLabel:           "Memdiafanigi dum skribado",
-	ThemeSectionLabel:      "Etoso",
+	AutoDimLabel:                 "Memdiafanigi dum skribado",
+	HandwriteFontSizeLabel:       "Manskriba grando",
+	HandwriteFontSizeSliderLabel: "Ŝovilo de manskriba grando",
+	TouchpadEnabledLabel:         "Tuŝplata tabuleto",
+	TouchpadUnavailableBadge:     "Neniu preciza tuŝplato",
+	TouchpadActiveBadge:          "Aktiva",
+	TouchpadTargetLabel:          "Tuŝplata mapo",
+	TouchpadTargetZoomBoxLabel:   "Zoma skatolo",
+	TouchpadTargetCanvasLabel:    "Plena kanvaso",
+	TouchpadSuppressLabel:        "Bloki kursoron dum tuŝo",
+	ThemeSectionLabel:            "Etoso",
 	ThemeSystemLabel:       "Sistemo",
 	ThemeLightLabel:        "Hela",
 	ThemeDarkLabel:         "Malhela",

@@ -171,6 +171,9 @@ func TestSettingsClampingFormattingAndSmoothing(t *testing.T) {
 	if DefaultZoomDwellMs != 1500 {
 		t.Fatalf("DefaultZoomDwellMs = %v, want 1500", DefaultZoomDwellMs)
 	}
+	if DefaultHandwriteFontSize != 32.0 {
+		t.Fatalf("DefaultHandwriteFontSize = %v, want 32.0", DefaultHandwriteFontSize)
+	}
 
 	// Verify Spring-Mass-Damper smoothing mapping matches ink.SpringConfigFromSmoothing.
 	springLow := SmoothingToSpring(0.0)
@@ -239,6 +242,12 @@ func TestSettingsClampingFormattingAndSmoothing(t *testing.T) {
 	if ClampZoomDwellMs(100) != MinZoomDwellMs || ClampZoomDwellMs(9000) != MaxZoomDwellMs || ClampZoomDwellMs(math.NaN()) != DefaultZoomDwellMs {
 		t.Fatal("ClampZoomDwellMs failed edge cases")
 	}
+	if ClampHandwriteFontSize(4) != MinHandwriteFontSize || ClampHandwriteFontSize(200) != MaxHandwriteFontSize || ClampHandwriteFontSize(math.NaN()) != DefaultHandwriteFontSize {
+		t.Fatal("ClampHandwriteFontSize failed edge cases")
+	}
+	if NormalizeTouchpadTarget("CANVAS") != TouchpadTargetCanvas || NormalizeTouchpadTarget("zoombox") != TouchpadTargetZoomBox || NormalizeTouchpadTarget("unknown") != TouchpadTargetZoomBox {
+		t.Fatal("NormalizeTouchpadTarget failed")
+	}
 
 	if got := FormatStrokeWidth(3.5); got != "3.5 px" {
 		t.Fatalf("FormatStrokeWidth(3.5) = %q, want %q", got, "3.5 px")
@@ -254,6 +263,9 @@ func TestSettingsClampingFormattingAndSmoothing(t *testing.T) {
 	}
 	if got := FormatZoomDwellMs(1500); got != "1.5 s" {
 		t.Fatalf("FormatZoomDwellMs(1500) = %q, want %q", got, "1.5 s")
+	}
+	if got := FormatHandwriteFontSize(32.0); got != "32 px" {
+		t.Fatalf("FormatHandwriteFontSize(32.0) = %q, want %q", got, "32 px")
 	}
 	summary := FormatSmoothingSummary(0.5)
 	if !strings.Contains(summary, "50%") || !strings.Contains(summary, "k=") || !strings.Contains(summary, "d=") {
@@ -279,6 +291,26 @@ func TestToolbarStateDefaultsI18nOpacityStatusAndEdgeDocking(t *testing.T) {
 		t.Fatalf("unexpected handwriting-feel defaults: sniper=%v scale=%v beautify=%v predict=%v",
 			st.SniperSlowdown.Peek(), st.PrecisionScale.Peek(), st.BeautifyEnabled.Peek(), st.PredictionEnabled.Peek())
 	}
+	if st.HandwriteFontSize.Peek() != 32.0 || st.TouchpadEnabled.Peek() || st.TouchpadAvailable.Peek() ||
+		st.TouchpadTarget.Peek() != TouchpadTargetZoomBox || !st.TouchpadSuppressMouse.Peek() {
+		t.Fatalf("unexpected handwrite/touchpad defaults: fontSize=%v tpEnabled=%v tpAvail=%v tpTarget=%q tpSuppress=%v",
+			st.HandwriteFontSize.Peek(), st.TouchpadEnabled.Peek(), st.TouchpadAvailable.Peek(), st.TouchpadTarget.Peek(), st.TouchpadSuppressMouse.Peek())
+	}
+	st.SetHandwriteFontSize(99)
+	if st.HandwriteFontSize.Peek() != MaxHandwriteFontSize {
+		t.Fatalf("SetHandwriteFontSize(99) = %v, want %v", st.HandwriteFontSize.Peek(), MaxHandwriteFontSize)
+	}
+	st.SetHandwriteFontSize(DefaultHandwriteFontSize)
+	st.SetTouchpadTarget("canvas")
+	if st.TouchpadTarget.Peek() != TouchpadTargetCanvas {
+		t.Fatalf("SetTouchpadTarget(canvas) = %q, want %q", st.TouchpadTarget.Peek(), TouchpadTargetCanvas)
+	}
+	st.SetTouchpadTarget("zoombox")
+	st.SetTouchpadSuppressMouse(false)
+	if st.TouchpadSuppressMouse.Peek() {
+		t.Fatal("SetTouchpadSuppressMouse(false) did not update signal")
+	}
+	st.SetTouchpadSuppressMouse(true)
 	if st.SpringConfig() != SmoothingToSpring(DefaultSmoothing) {
 		t.Fatalf("SpringConfig() mismatch: got %+v", st.SpringConfig())
 	}
@@ -326,6 +358,33 @@ func TestToolbarStateDefaultsI18nOpacityStatusAndEdgeDocking(t *testing.T) {
 	st.SetDrawing(true)
 	if !strings.Contains(st.StatusText(), "Skribanta") {
 		t.Fatalf("expected Esperanto Inking status while drawing, got %q", st.StatusText())
+	}
+	st.SetDrawing(false)
+
+	// HandwriteText mode status badge across all 3 locales & TogglePassThrough roundtrip.
+	st.SetMode(ink.ToolText)
+	if !st.StatusActive() {
+		t.Fatal("expected StatusActive=true in ToolText mode")
+	}
+	if st.StatusText() != i18n.For(i18n.LocaleEo).StatusHandwriteText {
+		t.Fatalf("eo ToolText StatusText = %q, want %q", st.StatusText(), i18n.For(i18n.LocaleEo).StatusHandwriteText)
+	}
+	st.SetLocale(i18n.LocaleZhCN)
+	if st.StatusText() != i18n.For(i18n.LocaleZhCN).StatusHandwriteText {
+		t.Fatalf("zh-CN ToolText StatusText = %q, want %q", st.StatusText(), i18n.For(i18n.LocaleZhCN).StatusHandwriteText)
+	}
+	st.SetLocale(i18n.LocaleEn)
+	if st.StatusText() != i18n.For(i18n.LocaleEn).StatusHandwriteText {
+		t.Fatalf("en ToolText StatusText = %q, want %q", st.StatusText(), i18n.For(i18n.LocaleEn).StatusHandwriteText)
+	}
+	if next := st.TogglePassThrough(); next != ink.ToolPassThrough {
+		t.Fatalf("expected ToolPassThrough from ToolText, got %v", next)
+	}
+	if next := st.TogglePassThrough(); next != ink.ToolText {
+		t.Fatalf("expected remembered ToolText on restore, got %v", next)
+	}
+	if modes := ToolModes(); len(modes) != 6 || modes[5].Mode != ink.ToolText || toolIcon(modes[5].IconName) == nil {
+		t.Fatalf("unexpected ToolModes() for ToolText: %+v", modes)
 	}
 
 	// RGB bidirectional sync on ToolbarState.
@@ -392,6 +451,10 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		holdToDrawVals   []bool
 		holdKeyVals      []ink.HoldKey
 		snapVals         []bool
+		fontSizeChanges  []float64
+		tpEnabledVals    []bool
+		tpTargetVals     []string
+		tpSuppressVals   []bool
 		themeChanges     []ThemeMode
 		zoomToggles      int
 		undoClicks       int
@@ -419,8 +482,12 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		OnZoomDwellChange:     func(d time.Duration) { zoomDwellChanges = append(zoomDwellChanges, d) },
 		OnHoldToDrawChange:    func(v bool) { holdToDrawVals = append(holdToDrawVals, v) },
 		OnHoldKeyChange:       func(k ink.HoldKey) { holdKeyVals = append(holdKeyVals, k) },
-		OnShapeSnappingChange: func(v bool) { snapVals = append(snapVals, v) },
-		OnThemeChange:         func(m ThemeMode, _ bool) { themeChanges = append(themeChanges, m) },
+		OnShapeSnappingChange:         func(v bool) { snapVals = append(snapVals, v) },
+		OnHandwriteFontSizeChange:     func(sz float64) { fontSizeChanges = append(fontSizeChanges, sz) },
+		OnTouchpadEnabledChange:       func(v bool) { tpEnabledVals = append(tpEnabledVals, v) },
+		OnTouchpadTargetChange:        func(target string) { tpTargetVals = append(tpTargetVals, target) },
+		OnTouchpadSuppressMouseChange: func(v bool) { tpSuppressVals = append(tpSuppressVals, v) },
+		OnThemeChange:                 func(m ThemeMode, _ bool) { themeChanges = append(themeChanges, m) },
 		OnToggleZoomBox:       func() { zoomToggles++ },
 		OnUndo:                func() { undoClicks++ },
 		OnRedo:                func() { redoClicks++ },
@@ -443,6 +510,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		{"荧光笔", ink.ToolHighlighter},
 		{"激光笔", ink.ToolLaser},
 		{"橡皮擦", ink.ToolEraser},
+		{"手写速打", ink.ToolText},
 		{"穿透", ink.ToolPassThrough},
 		{"画笔", ink.ToolPen},
 	} {
@@ -453,8 +521,8 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 			t.Fatalf("after clicking %q, mode = %v, want %v", tc.label, st.Mode.Peek(), tc.want)
 		}
 	}
-	if len(modeChanges) != 5 {
-		t.Fatalf("expected 5 mode callbacks, got %v", modeChanges)
+	if len(modeChanges) != 6 {
+		t.Fatalf("expected 6 mode callbacks, got %v", modeChanges)
 	}
 
 	// 2. Quick color swatch click (localized zh-CN label) syncs RGB signals.
@@ -550,7 +618,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		view.Scroll(center, 0, dy)
 	}
 
-	scrollSettings(400)
+	scrollSettings(900)
 	if err := view.Click("English"); err != nil {
 		t.Fatalf("Click(English) in Settings: %v", err)
 	}
@@ -562,7 +630,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// 6. Scroll back to top and interact with ALL sliders & new handwriting-feel controls in English.
-	scrollSettings(-600)
+	scrollSettings(-1200)
 	if err := view.Focus("Stroke Width Slider"); err != nil {
 		t.Fatalf("Focus(Stroke Width Slider): %v", err)
 	}
@@ -636,7 +704,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("Zoom Dwell slider did not step up: val=%v cb=%v", st.ZoomDwellMs.Peek(), zoomDwellChanges)
 	}
 
-	// 7. Scroll down for Trigger Key, Hold-to-Draw, Dwell Shape Snapping, Theme, and Language in English.
+	// 7. Scroll down for Trigger Key, Hold-to-Draw, Dwell Shape Snapping, Handwrite Size, Touchpad Tablet, Theme, and Language in English.
 	scrollSettings(500)
 	if err := view.Click("Z"); err != nil {
 		t.Fatalf("Click(Z): %v", err)
@@ -659,6 +727,47 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("ShapeSnapping = %v (cb=%v), want false", st.ShapeSnapping.Peek(), snapVals)
 	}
 
+	// Handwrite Size slider ([16..72] px) & Precision Touchpad Tablet controls.
+	scrollSettings(400)
+	if err := view.Focus("Handwrite Size Slider"); err != nil {
+		t.Fatalf("Focus(Handwrite Size Slider): %v", err)
+	}
+	view.Key(0, mygoui.KeyRight)
+	if st.HandwriteFontSize.Peek() <= DefaultHandwriteFontSize || len(fontSizeChanges) == 0 {
+		t.Fatalf("Handwrite Size slider did not step up: val=%v cb=%v", st.HandwriteFontSize.Peek(), fontSizeChanges)
+	}
+
+	// Initially TouchpadAvailable=false: clicking Touchpad Tablet should be disabled.
+	_ = view.Click("Touchpad Tablet")
+	if st.TouchpadEnabled.Peek() || len(tpEnabledVals) != 0 {
+		t.Fatalf("TouchpadEnabled should remain false when TouchpadAvailable=false, got enabled=%v cb=%v", st.TouchpadEnabled.Peek(), tpEnabledVals)
+	}
+
+	// Simulate Precision Touchpad hardware detected -> toggle, map target, lock cursor become interactive!
+	st.SetTouchpadAvailable(true)
+	view.Frame()
+	if err := view.Click("Touchpad Tablet"); err != nil {
+		t.Fatalf("Click(Touchpad Tablet) after available=true: %v", err)
+	}
+	if !st.TouchpadEnabled.Peek() || len(tpEnabledVals) != 1 || !tpEnabledVals[0] {
+		t.Fatalf("TouchpadEnabled = %v (cb=%v), want true", st.TouchpadEnabled.Peek(), tpEnabledVals)
+	}
+
+	if err := view.Click("Full Canvas"); err != nil {
+		t.Fatalf("Click(Full Canvas): %v", err)
+	}
+	if st.TouchpadTarget.Peek() != TouchpadTargetCanvas || len(tpTargetVals) != 1 || tpTargetVals[0] != TouchpadTargetCanvas {
+		t.Fatalf("TouchpadTarget = %q (cb=%v), want %q", st.TouchpadTarget.Peek(), tpTargetVals, TouchpadTargetCanvas)
+	}
+
+	if err := view.Click("Lock Cursor on Touch"); err != nil {
+		t.Fatalf("Click(Lock Cursor on Touch): %v", err)
+	}
+	if st.TouchpadSuppressMouse.Peek() || len(tpSuppressVals) != 1 || tpSuppressVals[0] {
+		t.Fatalf("TouchpadSuppressMouse = %v (cb=%v), want false", st.TouchpadSuppressMouse.Peek(), tpSuppressVals)
+	}
+
+	scrollSettings(300)
 	if err := view.Click("Light"); err != nil {
 		t.Fatalf("Click(Light): %v", err)
 	}
@@ -675,8 +784,17 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("locale switch to eo failed: locale=%q cb=%v", st.Locale.Peek(), localeChanges)
 	}
 
-	// Verify Esperanto handwriting-feel switch label is live inside Settings.
-	scrollSettings(-400)
+	// Verify Esperanto Touchpad & handwriting-feel switch labels are live inside Settings.
+	// Scroll smoothly up just enough from the bottom Language row to reveal Touchpad Lock Cursor.
+	scrollSettings(-100)
+	if err := view.Click("Bloki kursoron dum tuŝo"); err != nil {
+		t.Fatalf("Click(Bloki kursoron dum tuŝo) in Esperanto: %v", err)
+	}
+	if !st.TouchpadSuppressMouse.Peek() || len(tpSuppressVals) != 2 || !tpSuppressVals[1] {
+		t.Fatalf("TouchpadSuppressMouse after Esperanto click = %v (cb=%v), want true", st.TouchpadSuppressMouse.Peek(), tpSuppressVals)
+	}
+
+	scrollSettings(-800)
 	if err := view.Click("Post-streka beligo"); err != nil {
 		t.Fatalf("Click(Post-streka beligo) in Esperanto: %v", err)
 	}
@@ -696,6 +814,12 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 	if st.Mode.Peek() != ink.ToolHighlighter {
 		t.Fatalf("after clicking Markilo, mode = %v, want Highlighter", st.Mode.Peek())
+	}
+	if err := view.Click("Manskribo"); err != nil {
+		t.Fatalf("Click(Manskribo) in Esperanto: %v", err)
+	}
+	if st.Mode.Peek() != ink.ToolText {
+		t.Fatalf("after clicking Manskribo, mode = %v, want ToolText", st.Mode.Peek())
 	}
 
 	// Open Palette in Esperanto and verify Red slider label exists.

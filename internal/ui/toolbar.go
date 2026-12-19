@@ -65,6 +65,7 @@ func ToolModesFor(loc i18n.Locale) []ToolModeItem {
 		{Mode: ink.ToolHighlighter, ID: "highlighter", Label: str.ModeHighlighterLabel, Tooltip: str.ModeHighlighterTooltip, IconName: "highlighter"},
 		{Mode: ink.ToolLaser, ID: "laser", Label: str.ModeLaserLabel, Tooltip: str.ModeLaserTooltip, IconName: "laser"},
 		{Mode: ink.ToolEraser, ID: "eraser", Label: str.ModeEraserLabel, Tooltip: str.ModeEraserTooltip, IconName: "eraser"},
+		{Mode: ink.ToolText, ID: "text", Label: str.ModeHandwriteTextLabel, Tooltip: str.ModeHandwriteTextTooltip, IconName: "text"},
 	}
 }
 
@@ -81,6 +82,8 @@ func localizedModeLabel(loc i18n.Locale, mode ink.ToolMode) string {
 		return str.ModeLaserLabel
 	case ink.ToolEraser:
 		return str.ModeEraserLabel
+	case ink.ToolText:
+		return str.ModeHandwriteTextLabel
 	default:
 		return mode.String()
 	}
@@ -107,8 +110,13 @@ type ToolbarState struct {
 	ZoomDwellMs         *mygoui.Signal[float64]
 	HoldToDraw          *mygoui.Signal[bool]
 	HoldKey             *mygoui.Signal[ink.HoldKey]
-	ShapeSnapping       *mygoui.Signal[bool]
-	AutoDimWhileDrawing *mygoui.Signal[bool]
+	ShapeSnapping         *mygoui.Signal[bool]
+	AutoDimWhileDrawing   *mygoui.Signal[bool]
+	HandwriteFontSize     *mygoui.Signal[float64]
+	TouchpadEnabled       *mygoui.Signal[bool]
+	TouchpadAvailable     *mygoui.Signal[bool]
+	TouchpadTarget        *mygoui.Signal[string]
+	TouchpadSuppressMouse *mygoui.Signal[bool]
 
 	IsDrawing    *mygoui.Signal[bool]
 	Hovered      *mygoui.Signal[bool]
@@ -149,8 +157,13 @@ func NewToolbarState() *ToolbarState {
 		ZoomDwellMs:         mygoui.NewSignal(DefaultZoomDwellMs),
 		HoldToDraw:          mygoui.NewSignal(true),
 		HoldKey:             mygoui.NewSignal(ink.HoldKeySpace),
-		ShapeSnapping:       mygoui.NewSignal(true),
-		AutoDimWhileDrawing: mygoui.NewSignal(true),
+		ShapeSnapping:         mygoui.NewSignal(true),
+		AutoDimWhileDrawing:   mygoui.NewSignal(true),
+		HandwriteFontSize:     mygoui.NewSignal(DefaultHandwriteFontSize),
+		TouchpadEnabled:       mygoui.NewSignal(false),
+		TouchpadAvailable:     mygoui.NewSignal(false),
+		TouchpadTarget:        mygoui.NewSignal(TouchpadTargetZoomBox),
+		TouchpadSuppressMouse: mygoui.NewSignal(true),
 		IsDrawing:           mygoui.NewSignal(false),
 		Hovered:             mygoui.NewSignal(false),
 		ZoomBoxOpen:         mygoui.NewSignal(false),
@@ -305,6 +318,32 @@ func (s *ToolbarState) SetAutoDimWhileDrawing(enabled bool) {
 	s.AutoDimWhileDrawing.Set(enabled)
 }
 
+// SetHandwriteFontSize updates the Handwrite Quick-Type font size clamped to
+// [MinHandwriteFontSize, MaxHandwriteFontSize].
+func (s *ToolbarState) SetHandwriteFontSize(size float64) {
+	s.HandwriteFontSize.Set(ClampHandwriteFontSize(size))
+}
+
+// SetTouchpadEnabled toggles Precision Touchpad Absolute Tablet Mode.
+func (s *ToolbarState) SetTouchpadEnabled(enabled bool) {
+	s.TouchpadEnabled.Set(enabled)
+}
+
+// SetTouchpadAvailable updates whether a Precision Touchpad HID device was detected.
+func (s *ToolbarState) SetTouchpadAvailable(available bool) {
+	s.TouchpadAvailable.Set(available)
+}
+
+// SetTouchpadTarget sets the Precision Touchpad mapping target ("zoombox" or "canvas").
+func (s *ToolbarState) SetTouchpadTarget(target string) {
+	s.TouchpadTarget.Set(NormalizeTouchpadTarget(target))
+}
+
+// SetTouchpadSuppressMouse toggles suppressing OS mouse cursor movement during touchpad contact.
+func (s *ToolbarState) SetTouchpadSuppressMouse(suppress bool) {
+	s.TouchpadSuppressMouse.Set(suppress)
+}
+
 // SetDrawing notifies the toolbar whether a stroke is actively being drawn.
 func (s *ToolbarState) SetDrawing(active bool) {
 	s.IsDrawing.Set(active)
@@ -327,6 +366,9 @@ func (s *ToolbarState) StatusText() string {
 	}
 	if mode == ink.ToolEraser {
 		return str.ModeEraserLabel
+	}
+	if mode == ink.ToolText {
+		return str.StatusHandwriteText
 	}
 	base := localizedModeLabel(loc, mode)
 	if s.IsDrawing.Get() {
@@ -451,8 +493,12 @@ type ToolbarCallbacks struct {
 	OnZoomDwellChange     func(dwell time.Duration)
 	OnHoldToDrawChange    func(enabled bool)
 	OnHoldKeyChange       func(key ink.HoldKey)
-	OnShapeSnappingChange func(enabled bool)
-	OnThemeChange         func(mode ThemeMode, dark bool)
+	OnShapeSnappingChange         func(enabled bool)
+	OnHandwriteFontSizeChange     func(size float64)
+	OnTouchpadEnabledChange       func(enabled bool)
+	OnTouchpadTargetChange        func(target string)
+	OnTouchpadSuppressMouseChange func(suppress bool)
+	OnThemeChange                 func(mode ThemeMode, dark bool)
 	OnToggleZoomBox       func()
 	OnUndo                func()
 	OnRedo                func()
@@ -512,7 +558,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			style.PaddingTop(DefaultDockMargin),
 		)
 
-	const approxToolbarW float32 = 800
+	const approxToolbarW float32 = 840
 	const approxToolbarH float32 = 48
 
 	host.Children(func() {
@@ -1090,6 +1136,8 @@ var (
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="M2 12h3"/><path d="M19 12h3"/><path d="M4.93 4.93l2.12 2.12"/><path d="M16.95 16.95l2.12 2.12"/><path d="M19.07 4.93l-2.12 2.12"/><path d="M7.05 16.95l-2.12 2.12"/></svg>`))
 	svgEraser = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 21h13"/><path d="M5.5 16.5L15 7a2.12 2.12 0 0 1 3 3l-8.5 8.5a2 2 0 0 1-2.83 0l-1.17-1.17a2 2 0 0 1 0-2.83z"/></svg>`))
+	svgHandwriteText = mygoui.MustParseSVG([]byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/></svg>`))
 	svgRedo = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>`))
 	svgPalette = mygoui.MustParseSVG([]byte(
@@ -1108,6 +1156,8 @@ func toolIcon(name string) *mygoui.SVG {
 		return svgLaser
 	case "eraser":
 		return svgEraser
+	case "text":
+		return svgHandwriteText
 	case "redo":
 		return svgRedo
 	case "palette":

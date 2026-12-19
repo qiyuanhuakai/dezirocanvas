@@ -126,4 +126,19 @@ func TestAllCatalogFieldsPopulatedAndDistinct(t *testing.T) {
 		zh.PredictionEnabledLabel == en.PredictionEnabledLabel || en.PredictionEnabledLabel == eo.PredictionEnabledLabel {
 		t.Fatalf("handwriting-feel labels not distinct across locales")
 	}
+	if zh.ModeHandwriteTextLabel == en.ModeHandwriteTextLabel || en.ModeHandwriteTextLabel == eo.ModeHandwriteTextLabel ||
+		zh.StatusHandwriteText == en.StatusHandwriteText || en.StatusHandwriteText == eo.StatusHandwriteText ||
+		zh.HandwriteInputPlaceholder == en.HandwriteInputPlaceholder || en.HandwriteInputPlaceholder == eo.HandwriteInputPlaceholder ||
+		zh.HandwriteFontSizeLabel == en.HandwriteFontSizeLabel || en.HandwriteFontSizeLabel == eo.HandwriteFontSizeLabel ||
+		zh.TouchpadEnabledLabel == en.TouchpadEnabledLabel || en.TouchpadEnabledLabel == eo.TouchpadEnabledLabel ||
+		zh.TouchpadTargetLabel == en.TouchpadTargetLabel || en.TouchpadTargetLabel == eo.TouchpadTargetLabel ||
+		zh.TouchpadSuppressLabel == en.TouchpadSuppressLabel || en.TouchpadSuppressLabel == eo.TouchpadSuppressLabel {
+		t.Fatalf("handwrite-text and touchpad labels not distinct across locales")
+	}
+	if !strings.Contains(eo.TouchpadEnabledLabel, "ŝ") ||
+		!strings.Contains(eo.TouchpadSuppressLabel, "ŝ") ||
+		!strings.Contains(eo.HandwriteFontSizeSliderLabel, "Ŝ") {
+		t.Fatalf("Esperanto new feature strings missing expected diacritics: %q %q %q",
+			eo.TouchpadEnabledLabel, eo.TouchpadSuppressLabel, eo.HandwriteFontSizeSliderLabel)
+	}
 }

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/style"
@@ -43,6 +44,14 @@ const (
 	MaxZoomDwellMs     float64 = 3000
 	ZoomDwellStepMs    float64 = 100
 	DefaultZoomDwellMs float64 = 1500
+
+	MinHandwriteFontSize     float64 = 16.0
+	MaxHandwriteFontSize     float64 = 72.0
+	HandwriteFontSizeStep    float64 = 2.0
+	DefaultHandwriteFontSize float64 = 32.0
+
+	TouchpadTargetZoomBox string = "zoombox"
+	TouchpadTargetCanvas  string = "canvas"
 )
 
 // ClampStrokeWidth clamps a stroke width into [MinStrokeWidth, MaxStrokeWidth].
@@ -125,6 +134,32 @@ func ClampZoomDwellMs(ms float64) float64 {
 	return math.Round(ms)
 }
 
+// ClampHandwriteFontSize clamps the Handwrite Quick-Type font size into
+// [MinHandwriteFontSize, MaxHandwriteFontSize] ([16..72] px).
+func ClampHandwriteFontSize(size float64) float64 {
+	if math.IsNaN(size) || math.IsInf(size, 0) {
+		return DefaultHandwriteFontSize
+	}
+	if size < MinHandwriteFontSize {
+		return MinHandwriteFontSize
+	}
+	if size > MaxHandwriteFontSize {
+		return MaxHandwriteFontSize
+	}
+	return math.Round(size)
+}
+
+// NormalizeTouchpadTarget normalizes a touchpad mapping target string to
+// either TouchpadTargetZoomBox ("zoombox") or TouchpadTargetCanvas ("canvas").
+func NormalizeTouchpadTarget(target string) string {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case TouchpadTargetCanvas:
+		return TouchpadTargetCanvas
+	default:
+		return TouchpadTargetZoomBox
+	}
+}
+
 // SmoothingToSpring maps the UI smoothing / anti-shake slider value in [0, 1]
 // to calibrated Spring-Mass-Damper parameters via ink.SpringConfigFromSmoothing.
 func SmoothingToSpring(smoothing float64) ink.SpringConfig {
@@ -173,6 +208,11 @@ func FormatZoomScale(scale float64) string {
 // FormatZoomDwellMs formats the Zoom Box auto-commit dwell delay (e.g. "1.5 s").
 func FormatZoomDwellMs(ms float64) string {
 	return fmt.Sprintf("%.1f s", ClampZoomDwellMs(ms)/1000.0)
+}
+
+// FormatHandwriteFontSize formats the Handwrite Quick-Type font size readout (e.g. "32 px").
+func FormatHandwriteFontSize(size float64) string {
+	return fmt.Sprintf("%.0f px", ClampHandwriteFontSize(size))
 }
 
 // SettingsPopover renders the Pen & Feel configuration popover using 100%
@@ -436,7 +476,81 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 				// 13. Auto-Dim Toolbar while actively drawing toggle (deziro-ui Switch).
 				form.Toggle(c, sp.state.AutoDimWhileDrawing, str.AutoDimLabel)
 
-				// 14. Theme Mode selector (System / Light / Dark) using deziro-ui segmented choices.
+				// 14. Handwrite Text font size slider ([16..72] px, default 32 px).
+				form.Row(c, patterns.FormRowOptions{Stacked: true}).Children(func() {
+					mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+						form.Label(c, str.HandwriteFontSizeLabel)
+						mygoui.Text(func() string {
+							return FormatHandwriteFontSize(sp.state.HandwriteFontSize.Get())
+						}).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+					})
+					inputs.Slider(sp.state.HandwriteFontSize, MinHandwriteFontSize, MaxHandwriteFontSize, HandwriteFontSizeStep, str.HandwriteFontSizeSliderLabel).
+						Style(style.Width(style.Fill)).
+						OnChange(func() {
+							sz := ClampHandwriteFontSize(sp.state.HandwriteFontSize.Peek())
+							sp.state.HandwriteFontSize.Set(sz)
+							if sp.cb.OnHandwriteFontSizeChange != nil {
+								sp.cb.OnHandwriteFontSizeChange(sz)
+							}
+						})
+				})
+
+				// 15. Precision Touchpad Absolute Tablet Mode toggle + live hardware badge.
+				form.Toggle(c, sp.state.TouchpadEnabled, str.TouchpadEnabledLabel).
+					Disabled(func() bool { return !sp.state.TouchpadAvailable.Get() }).
+					OnChange(func() {
+						enabled := sp.state.TouchpadEnabled.Peek()
+						if sp.cb.OnTouchpadEnabledChange != nil {
+							sp.cb.OnTouchpadEnabledChange(enabled)
+						}
+					})
+				mygoui.Row().
+					Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.Start), style.PaddingBottom(4)).
+					Children(func() {
+						mygoui.Dynamic(func() {
+							_ = sp.theme.DarkSignal().Get()
+							if sp.state.TouchpadAvailable.Get() {
+								patterns.StatusBadge(str.TouchpadActiveBadge, true)
+							} else {
+								patterns.StatusBadge(str.TouchpadUnavailableBadge, false)
+							}
+						})
+					})
+
+				// 16. Touchpad Mapping Target selector (Zoom Box / Full Canvas).
+				form.Row(c, patterns.FormRowOptions{}).Children(func() {
+					form.Label(c, str.TouchpadTargetLabel)
+					form.Choices(
+						c,
+						str.TouchpadTargetLabel,
+						func() string { return NormalizeTouchpadTarget(sp.state.TouchpadTarget.Get()) },
+						[]controls.RadioOption{
+							{Value: TouchpadTargetZoomBox, Label: str.TouchpadTargetZoomBoxLabel},
+							{Value: TouchpadTargetCanvas, Label: str.TouchpadTargetCanvasLabel},
+						},
+						true,
+						func() bool { return !sp.state.TouchpadAvailable.Get() || !sp.state.TouchpadEnabled.Get() },
+						func(val string) {
+							target := NormalizeTouchpadTarget(val)
+							sp.state.TouchpadTarget.Set(target)
+							if sp.cb.OnTouchpadTargetChange != nil {
+								sp.cb.OnTouchpadTargetChange(target)
+							}
+						},
+					)
+				})
+
+				// 17. Touchpad Lock Cursor on Touch toggle (deziro-ui Switch).
+				form.Toggle(c, sp.state.TouchpadSuppressMouse, str.TouchpadSuppressLabel).
+					Disabled(func() bool { return !sp.state.TouchpadAvailable.Get() || !sp.state.TouchpadEnabled.Get() }).
+					OnChange(func() {
+						suppress := sp.state.TouchpadSuppressMouse.Peek()
+						if sp.cb.OnTouchpadSuppressMouseChange != nil {
+							sp.cb.OnTouchpadSuppressMouseChange(suppress)
+						}
+					})
+
+				// 18. Theme Mode selector (System / Light / Dark) using deziro-ui segmented choices.
 				form.Row(c, patterns.FormRowOptions{}).Children(func() {
 					form.Label(c, str.ThemeSectionLabel)
 					form.Choices(
