@@ -12,19 +12,27 @@ import (
 )
 
 type cliOptions struct {
-	showVersion bool
-	startDraw   bool
+	showVersion      bool
+	startDraw        bool
+	startPassThrough bool
 }
 
 func parseFlags(args []string) (cliOptions, error) {
 	var opts cliOptions
 	fs := flag.NewFlagSet("deziro-canvas", flag.ContinueOnError)
 	fs.BoolVar(&opts.showVersion, "version", false, "print DeziroCanvas version and exit")
-	fs.BoolVar(&opts.startDraw, "draw", false, "start immediately in Pen Draw Mode instead of Pass-through Mode")
+	fs.BoolVar(&opts.startDraw, "draw", false, "start in Pen Draw Mode (default; kept for backwards compatibility)")
+	fs.BoolVar(&opts.startPassThrough, "passthrough", false, "start in Pass-through Mode (mouse events pass through) instead of Draw Mode")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
 	return opts, nil
+}
+
+// startInPassThrough returns true when CLI flags explicitly request starting in
+// Pass-through Mode (default startup is Draw Mode; --draw takes precedence if both are passed).
+func (o cliOptions) startInPassThrough() bool {
+	return o.startPassThrough && !o.startDraw
 }
 
 // mygoHost adapts the live MyGo Native runtime to overlayHost.
@@ -136,7 +144,11 @@ func main() {
 		appCtrl = NewAppController(host)
 		initialDisp := appCtrl.resolveCursorDisplay()
 
-		win := mygo.NewWindow(BuildWindowOptions(initialDisp, appCtrl.View()))
+		winOpts := BuildWindowOptions(initialDisp, appCtrl.View())
+		if opts.startInPassThrough() {
+			winOpts.IgnoreMouseEvents = true
+		}
+		win := mygo.NewWindow(winOpts)
 		host.setWindow(win)
 		appCtrl.canvasCtrl.SetDisplaySize(initialDisp.Bounds.Width, initialDisp.Bounds.Height, initialDisp.ScaleFactor)
 
@@ -164,10 +176,11 @@ func main() {
 			log.Printf("deziro-canvas: warning: %v", err)
 		}
 
-		if opts.startDraw {
-			appCtrl.SetMode(ink.ToolPen)
-		} else {
+		if opts.startInPassThrough() {
+			appCtrl.SetMode(ink.ToolPassThrough)
 			win.ShowInactive()
+		} else {
+			appCtrl.SetMode(ink.ToolPen)
 		}
 	})
 

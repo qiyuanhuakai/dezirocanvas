@@ -8,6 +8,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	uipkg "github.com/qiyuanhuakai/dezirocanvas/internal/ui"
 )
@@ -45,7 +47,7 @@ func newFakeHost() *fakeOverlayHost {
 	return &fakeOverlayHost{
 		primary:       primary,
 		nearest:       primary,
-		ignoreMouse:   true,
+		ignoreMouse:   false,
 		shortcuts:     make(map[string]func()),
 		failShortcuts: make(map[string]error),
 	}
@@ -159,8 +161,8 @@ func TestBuildWindowOptionsSpecCompliance(t *testing.T) {
 	if !opts.Panel {
 		t.Fatal("expected Panel=true (non-activating tool panel)")
 	}
-	if !opts.IgnoreMouseEvents {
-		t.Fatal("expected IgnoreMouseEvents=true by default")
+	if opts.IgnoreMouseEvents {
+		t.Fatal("expected IgnoreMouseEvents=false by default (Draw Mode startup)")
 	}
 	if opts.BackgroundColor != "transparent" {
 		t.Fatalf("expected transparent background, got %q", opts.BackgroundColor)
@@ -185,6 +187,14 @@ func TestGlobalShortcutMultiScreenToggle(t *testing.T) {
 		t.Fatalf("unexpected registered shortcuts: %v", registered)
 	}
 
+	// Default startup is Draw Mode (ToolPen).
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPen {
+		t.Fatalf("expected default startup ToolPen, got %v", got)
+	}
+	if got := app.canvasCtrl.Mode(); got != ink.ToolPen {
+		t.Fatalf("expected default canvas ToolPen, got %v", got)
+	}
+
 	// Move presenter cursor onto secondary projector screen (different origin & 2.0x DPI).
 	projector := mygo.Display{
 		ID:          2,
@@ -198,7 +208,16 @@ func TestGlobalShortcutMultiScreenToggle(t *testing.T) {
 	altD := host.shortcuts["Alt+D"]
 	host.mu.Unlock()
 
-	// Press Alt+D -> enters Draw Mode (Pen), snaps window to projector, disables pass-through.
+	// Press Alt+D from default Draw Mode -> enters Pass-through Mode.
+	altD()
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPassThrough {
+		t.Fatalf("expected ToolPassThrough after first Alt+D, got %v", got)
+	}
+	if !host.ignoreMouse {
+		t.Fatal("expected IgnoreMouseEvents=true in Pass-through Mode")
+	}
+
+	// Press Alt+D again -> re-enters Draw Mode (Pen), snaps window to projector, disables pass-through.
 	altD()
 
 	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPen {
@@ -360,18 +379,38 @@ func TestFullIntegratedViewMountHeadless(t *testing.T) {
 	}
 }
 
-func TestDrawModeInitialFocusAndEscapeRetention(t *testing.T) {
+func TestDrawModeDefaultStartupFocusAndEscapeRetention(t *testing.T) {
 	host := newFakeHost()
 	app := NewAppController(host)
 
-	// Simulate `--draw`: enter Pen Draw Mode BEFORE Mount(c) runs.
-	app.SetMode(ink.ToolPen)
+	// Default startup is already Draw Mode (ToolPen) — DO NOT call SetMode before Mount!
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPen {
+		t.Fatalf("expected default ToolPen before Mount, got %v", got)
+	}
+	if got := app.canvasCtrl.Mode(); got != ink.ToolPen {
+		t.Fatalf("expected canvas ToolPen before Mount, got %v", got)
+	}
 
 	tester := ui.NewTester(func() {
 		app.Mount(ui.Current())
 	}, 1280, 720)
 	defer tester.Close()
 	tester.Frame()
+
+	// 0. Hold-to-Draw via Space works IMMEDIATELY from frame 1 without extra clicks!
+	tester.MoveTo(ui.Point{X: 220, Y: 240})
+	tester.Frame()
+	tester.KeyPress(0, ui.KeySpace)
+	tester.Advance(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 300, Y: 260})
+	tester.Advance(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 390, Y: 290})
+	tester.Advance(16 * time.Millisecond)
+	tester.KeyRelease(0, ui.KeySpace)
+	tester.Frame()
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected frame-1 Space Hold-to-Draw stroke on default startup, got %d", app.doc.Count())
+	}
 
 	// 1. Open Settings popover and verify Escape closes it while preserving root focus.
 	app.toolbarState.SettingsOpen.Set(true)
@@ -387,20 +426,20 @@ func TestDrawModeInitialFocusAndEscapeRetention(t *testing.T) {
 	tester.Key(0, ui.KeyEscape)
 	tester.Frame()
 
-	// 3. Hold-to-Draw via Space + hover MoveTo (zero mouse press!) must commit a stroke.
-	tester.MoveTo(ui.Point{X: 260, Y: 280})
+	// 3. Hold-to-Draw via Space + hover MoveTo (zero mouse press!) must commit a second stroke.
+	tester.MoveTo(ui.Point{X: 260, Y: 330})
 	tester.Frame()
 	tester.KeyPress(0, ui.KeySpace)
 	tester.Advance(16 * time.Millisecond)
-	tester.MoveTo(ui.Point{X: 340, Y: 310})
+	tester.MoveTo(ui.Point{X: 340, Y: 360})
 	tester.Advance(16 * time.Millisecond)
-	tester.MoveTo(ui.Point{X: 430, Y: 340})
+	tester.MoveTo(ui.Point{X: 430, Y: 390})
 	tester.Advance(16 * time.Millisecond)
 	tester.KeyRelease(0, ui.KeySpace)
 	tester.Frame()
 
-	if app.doc.Count() != 1 {
-		t.Fatalf("expected Space Hold-to-Draw stroke after Escape to commit 1 stroke, got %d", app.doc.Count())
+	if app.doc.Count() != 2 {
+		t.Fatalf("expected Space Hold-to-Draw stroke after Escape to commit 2nd stroke, got %d", app.doc.Count())
 	}
 
 	// 4. Tab must still open ZoomBox, and Escape closes ZoomBox without breaking focus.
@@ -416,12 +455,295 @@ func TestDrawModeInitialFocusAndEscapeRetention(t *testing.T) {
 	}
 }
 
+func TestDefaultsI18nThinningZoomRGBAndHandwritingFeelWiring(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+
+	// 1. Verify tuned defaults match across ToolbarState and Canvas Controller.
+	if got := app.canvasCtrl.BaseWidth(); got != ink.DefaultPenWidth {
+		t.Fatalf("expected default BaseWidth=%v, got %v", ink.DefaultPenWidth, got)
+	}
+	if got := app.canvasCtrl.Thinning(); got != ink.DefaultPenThinning {
+		t.Fatalf("expected default Thinning=%v, got %v", ink.DefaultPenThinning, got)
+	}
+	if got := app.canvasCtrl.ZoomScale(); got != canvas.DefaultZoomScale {
+		t.Fatalf("expected default ZoomScale=%v, got %v", canvas.DefaultZoomScale, got)
+	}
+	if got := app.canvasCtrl.ZoomDwellDuration(); got != canvas.DefaultZoomDwellDuration {
+		t.Fatalf("expected default ZoomDwellDuration=%v, got %v", canvas.DefaultZoomDwellDuration, got)
+	}
+	if !app.canvasCtrl.SniperSlowdown() {
+		t.Fatal("expected SniperSlowdown=true by default")
+	}
+	if got := app.canvasCtrl.PrecisionScale(); got != ink.DefaultPrecisionScale {
+		t.Fatalf("expected default PrecisionScale=%v, got %v", ink.DefaultPrecisionScale, got)
+	}
+	if !app.canvasCtrl.BeautifyEnabled() {
+		t.Fatal("expected BeautifyEnabled=true by default")
+	}
+	if !app.canvasCtrl.PredictionEnabled() {
+		t.Fatal("expected PredictionEnabled=true by default")
+	}
+
+	// 2. Verify shared reactive i18n locale signal between Toolbar/Settings and ZoomBox.
+	if app.toolbarState.Locale != app.canvasCtrl.LocaleSignal() {
+		t.Fatal("expected ToolbarState.Locale and canvasCtrl.LocaleSignal to share the same reactive signal")
+	}
+	if got := app.canvasCtrl.Locale(); got != i18n.LocaleZhCN {
+		t.Fatalf("expected default locale zh-CN, got %v", got)
+	}
+	app.SetLocale(i18n.LocaleEn)
+	if got := app.toolbarState.Locale.Peek(); got != i18n.LocaleEn {
+		t.Fatalf("expected toolbar locale en, got %v", got)
+	}
+	if got := app.canvasCtrl.Locale(); got != i18n.LocaleEn {
+		t.Fatalf("expected canvas locale en, got %v", got)
+	}
+	if got := app.canvasCtrl.ZoomBox().Locale(); got != i18n.LocaleEn {
+		t.Fatalf("expected ZoomBox locale en, got %v", got)
+	}
+	app.SetLocale(i18n.LocaleEo)
+	if got := app.canvasCtrl.ZoomBox().Locale(); got != i18n.LocaleEo {
+		t.Fatalf("expected ZoomBox locale eo, got %v", got)
+	}
+
+	// 3. Verify RGB custom color picker state & OnColorChange sync.
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+
+	// Open Settings and exercise callbacks wired to canvasCtrl.
+	app.toolbarState.SettingsOpen.Set(true)
+	tester.Frame()
+
+	// Exercise ZoomBox bidirectional scale sync (ZoomBox -> ToolbarState and Toolbar -> ZoomBox).
+	app.canvasCtrl.SetZoomScale(3.5)
+	if got := app.toolbarState.ZoomScale.Peek(); got != 3.5 {
+		t.Fatalf("expected ZoomBox scale change to sync to ToolbarState (3.5), got %v", got)
+	}
+	app.canvasCtrl.SetZoomDwellDuration(2200 * time.Millisecond)
+	if got := app.toolbarState.ZoomDwellMs.Peek(); got != 2200 {
+		t.Fatalf("expected ZoomBox dwell change to sync to ToolbarState (2200ms), got %v", got)
+	}
+
+	// Exercise ToolbarSettings callbacks directly through UI controls in mounted view:
+	// open Palette popover and verify RGB custom color sliders update active ink color.
+	app.toolbarState.SettingsOpen.Set(false)
+	app.toolbarState.PaletteOpen.Set(true)
+	tester.Frame()
+
+	customRGBA := app.toolbarState.SetRGB(0x12, 0xAB, 0xEF)
+	app.canvasCtrl.SetColor(customRGBA)
+	if got := app.canvasCtrl.Color(); got != 0x12ABEFff {
+		t.Fatalf("expected canvas RGB color 0x12ABEFFF, got 0x%08X", got)
+	}
+	if app.toolbarState.ColorR.Peek() != 0x12 || app.toolbarState.ColorG.Peek() != 0xAB || app.toolbarState.ColorB.Peek() != 0xEF {
+		t.Fatalf("expected RGB signals (18,171,239), got (%v,%v,%v)",
+			app.toolbarState.ColorR.Peek(), app.toolbarState.ColorG.Peek(), app.toolbarState.ColorB.Peek())
+	}
+
+	// Verify live handwriting-feel & thinning setters propagate through Controller and ZoomBox.
+	app.canvasCtrl.SetThinning(0.45)
+	if got := app.canvasCtrl.Thinning(); got != 0.45 {
+		t.Fatalf("expected Thinning=0.45, got %v", got)
+	}
+	app.canvasCtrl.SetSniperSlowdown(false)
+	if app.canvasCtrl.SniperSlowdown() {
+		t.Fatal("expected SniperSlowdown=false")
+	}
+	app.canvasCtrl.SetPrecisionScale(0.65)
+	if got := app.canvasCtrl.PrecisionScale(); got != 0.65 {
+		t.Fatalf("expected PrecisionScale=0.65, got %v", got)
+	}
+	app.canvasCtrl.SetBeautifyEnabled(false)
+	if app.canvasCtrl.BeautifyEnabled() {
+		t.Fatal("expected BeautifyEnabled=false")
+	}
+	app.canvasCtrl.SetPredictionEnabled(false)
+	if app.canvasCtrl.PredictionEnabled() {
+		t.Fatal("expected PredictionEnabled=false")
+	}
+
+	// Verify ZoomBox renders cleanly across all 3 locales in mounted view.
+	app.toolbarState.PaletteOpen.Set(false)
+	app.ToggleZoomBox()
+	for _, loc := range i18n.SupportedLocales() {
+		app.SetLocale(loc)
+		tester.Frame()
+	}
+	if img := tester.Image(); img == nil || img.Bounds().Dx() != 1280 || img.Bounds().Dy() != 720 {
+		t.Fatalf("unexpected rendered frame bounds across locales: %v", img)
+	}
+}
+
+func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+
+	// Open Settings via toolbar click (verifying toolbar is immediately clickable on default Draw Mode startup).
+	if err := tester.Click(i18n.For(i18n.LocaleZhCN).SettingsLabel); err != nil {
+		t.Fatalf("Click(Settings) on default Draw Mode startup: %v", err)
+	}
+	if !app.toolbarState.SettingsOpen.Peek() {
+		t.Fatal("expected Settings popover open after toolbar click")
+	}
+
+	scrollSettings := func(dy float32) {
+		rect, ok := tester.Find(i18n.For(app.toolbarState.Locale.Peek()).SettingsTitle)
+		if !ok {
+			t.Fatal("SettingsPopover header not found for scrolling")
+		}
+		center := ui.Point{
+			X: rect.X + rect.W/2,
+			Y: rect.Y + rect.H + 120,
+		}
+		tester.Scroll(center, 0, dy)
+	}
+
+	// Scroll to Language selector and click English & Esperanto -> verifies OnLocaleChange -> canvasCtrl + ZoomBox.
+	scrollSettings(400)
+	if err := tester.Click("English"); err != nil {
+		t.Fatalf("Click(English) in Settings: %v", err)
+	}
+	if got := app.canvasCtrl.Locale(); got != i18n.LocaleEn {
+		t.Fatalf("expected clicking English to propagate to canvasCtrl, got %v", got)
+	}
+	if got := app.canvasCtrl.ZoomBox().Locale(); got != i18n.LocaleEn {
+		t.Fatalf("expected clicking English to propagate to ZoomBox, got %v", got)
+	}
+
+	if err := tester.Click("Esperanto"); err != nil {
+		t.Fatalf("Click(Esperanto) in Settings: %v", err)
+	}
+	if got := app.canvasCtrl.Locale(); got != i18n.LocaleEo {
+		t.Fatalf("expected clicking Esperanto to propagate to canvasCtrl, got %v", got)
+	}
+	if got := app.canvasCtrl.ZoomBox().Locale(); got != i18n.LocaleEo {
+		t.Fatalf("expected clicking Esperanto to propagate to ZoomBox, got %v", got)
+	}
+
+	// Switch back to English and test sliders + handwriting-feel switches end-to-end into canvasCtrl.
+	scrollSettings(200)
+	if err := tester.Click("English"); err != nil {
+		t.Fatalf("Click(English) second time: %v", err)
+	}
+	scrollSettings(-600)
+
+	// Pressure Thinning slider -> OnThinningChange -> canvasCtrl.Thinning()
+	if err := tester.Focus("Pressure Thinning Slider"); err != nil {
+		t.Fatalf("Focus(Pressure Thinning Slider): %v", err)
+	}
+	tester.Key(0, ui.KeyRight)
+	if got := app.canvasCtrl.Thinning(); got <= ink.DefaultPenThinning {
+		t.Fatalf("expected Thinning slider step to update canvasCtrl.Thinning() > %v, got %v", ink.DefaultPenThinning, got)
+	}
+
+	// Slowdown Ratio slider -> OnPrecisionScaleChange -> canvasCtrl.PrecisionScale()
+	if err := tester.Focus("Slowdown Ratio Slider"); err != nil {
+		t.Fatalf("Focus(Slowdown Ratio Slider): %v", err)
+	}
+	tester.Key(0, ui.KeyRight)
+	if got := app.canvasCtrl.PrecisionScale(); got <= ink.DefaultPrecisionScale {
+		t.Fatalf("expected Slowdown Ratio slider step to update canvasCtrl.PrecisionScale() > %v, got %v", ink.DefaultPrecisionScale, got)
+	}
+
+	// Precision Slowdown / Post-Stroke Beautify / 1-Frame Prediction switches -> canvasCtrl
+	if err := tester.Click("Precision Slowdown"); err != nil {
+		t.Fatalf("Click(Precision Slowdown): %v", err)
+	}
+	if app.canvasCtrl.SniperSlowdown() {
+		t.Fatal("expected clicking Precision Slowdown switch to disable canvasCtrl.SniperSlowdown")
+	}
+
+	if err := tester.Click("Post-Stroke Beautify"); err != nil {
+		t.Fatalf("Click(Post-Stroke Beautify): %v", err)
+	}
+	if app.canvasCtrl.BeautifyEnabled() {
+		t.Fatal("expected clicking Post-Stroke Beautify switch to disable canvasCtrl.BeautifyEnabled")
+	}
+
+	if err := tester.Click("1-Frame Prediction"); err != nil {
+		t.Fatalf("Click(1-Frame Prediction): %v", err)
+	}
+	if app.canvasCtrl.PredictionEnabled() {
+		t.Fatal("expected clicking 1-Frame Prediction switch to disable canvasCtrl.PredictionEnabled")
+	}
+
+	// Zoom Box Scale & Dwell sliders -> OnZoomScaleChange / OnZoomDwellChange -> canvasCtrl
+	if err := tester.Focus("Zoom Box Scale Slider"); err != nil {
+		t.Fatalf("Focus(Zoom Box Scale Slider): %v", err)
+	}
+	tester.Key(0, ui.KeyRight)
+	if got := app.canvasCtrl.ZoomScale(); got <= canvas.DefaultZoomScale {
+		t.Fatalf("expected Zoom Scale slider step to update canvasCtrl.ZoomScale() > %v, got %v", canvas.DefaultZoomScale, got)
+	}
+
+	if err := tester.Focus("Zoom Box Dwell Delay Slider"); err != nil {
+		t.Fatalf("Focus(Zoom Box Dwell Delay Slider): %v", err)
+	}
+	tester.Key(0, ui.KeyRight)
+	if got := app.canvasCtrl.ZoomDwellDuration(); got <= canvas.DefaultZoomDwellDuration {
+		t.Fatalf("expected Zoom Dwell slider step to update canvasCtrl.ZoomDwellDuration() > %v, got %v", canvas.DefaultZoomDwellDuration, got)
+	}
+
+	// Close Settings, open Color Palette, and adjust Red RGB slider -> OnColorChange -> canvasCtrl.Color()
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if err := tester.Click(i18n.For(i18n.LocaleEn).MoreColorsLabel); err != nil {
+		t.Fatalf("Click(More Colors): %v", err)
+	}
+	beforeColor := app.canvasCtrl.Color()
+	if err := tester.Focus(i18n.For(i18n.LocaleEn).ChannelRedSlider); err != nil {
+		t.Fatalf("Focus(ChannelRedSlider): %v", err)
+	}
+	tester.Key(0, ui.KeyLeft)
+	if got := app.canvasCtrl.Color(); got == beforeColor {
+		t.Fatalf("expected RGB Red slider change to update canvasCtrl.Color() from 0x%08X", beforeColor)
+	}
+}
+
 func TestParseFlags(t *testing.T) {
+	// Default: Draw Mode (startInPassThrough == false).
+	def, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(nil) failed: %v", err)
+	}
+	if def.showVersion || def.startDraw || def.startPassThrough || def.startInPassThrough() {
+		t.Fatalf("unexpected default flags: %+v", def)
+	}
+
+	// --passthrough: start in Pass-through Mode.
+	pt, err := parseFlags([]string{"--passthrough"})
+	if err != nil {
+		t.Fatalf("parseFlags(--passthrough) failed: %v", err)
+	}
+	if !pt.startPassThrough || !pt.startInPassThrough() {
+		t.Fatalf("expected startInPassThrough=true, got %+v", pt)
+	}
+
+	// Backwards-compatible --draw + --version.
 	opts, err := parseFlags([]string{"--version", "--draw"})
 	if err != nil {
 		t.Fatalf("parseFlags failed: %v", err)
 	}
-	if !opts.showVersion || !opts.startDraw {
+	if !opts.showVersion || !opts.startDraw || opts.startInPassThrough() {
 		t.Fatalf("unexpected flags: %+v", opts)
+	}
+
+	// Both --passthrough and --draw: --draw takes precedence.
+	both, err := parseFlags([]string{"--passthrough", "--draw"})
+	if err != nil {
+		t.Fatalf("parseFlags(--passthrough --draw) failed: %v", err)
+	}
+	if both.startInPassThrough() {
+		t.Fatalf("expected --draw to override --passthrough, got %+v", both)
 	}
 }

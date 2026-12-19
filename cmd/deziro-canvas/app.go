@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	uipkg "github.com/qiyuanhuakai/dezirocanvas/internal/ui"
 )
@@ -77,9 +79,10 @@ func NormalizeDisplay(d, fallback mygo.Display) mygo.Display {
 	return d
 }
 
-// BuildWindowOptions constructs the MyGo Native WindowOptions matching Spec §3.1:
+// BuildWindowOptions constructs the MyGo Native WindowOptions for the overlay:
 // full-screen, frameless, transparent, always-on-top, skip-taskbar, non-activating
-// Panel, and initially mouse-pass-through so PPT presentations remain uninterrupted.
+// Panel, and defaulting to Draw Mode (IgnoreMouseEvents: false) so first-time users
+// can immediately click the toolbar and draw.
 func BuildWindowOptions(disp mygo.Display, content mygo.Content) mygo.WindowOptions {
 	disp = NormalizeDisplay(disp, mygo.Display{})
 	pos := mygo.Point{X: disp.Bounds.X, Y: disp.Bounds.Y}
@@ -93,7 +96,7 @@ func BuildWindowOptions(disp mygo.Display, content mygo.Content) mygo.WindowOpti
 		AlwaysOnTop:       true,
 		SkipTaskbar:       true,
 		Panel:             true,
-		IgnoreMouseEvents: true,
+		IgnoreMouseEvents: false,
 		DisableShadow:     true,
 		DisableResize:     true,
 		DisableMove:       true,
@@ -121,17 +124,28 @@ func NewAppController(host overlayHost) *AppController {
 	}
 
 	mouseFallback := true
+	sniperSlowdown := toolbarState.SniperSlowdown.Peek()
+	beautifyEnabled := toolbarState.BeautifyEnabled.Peek()
+	predictionEnabled := toolbarState.PredictionEnabled.Peek()
 	a.canvasCtrl = canvas.NewController(canvas.Config{
-		Document:      doc,
-		Mode:          toolbarState.Mode.Peek(),
-		Color:         toolbarState.Color.Peek(),
-		BaseWidth:     toolbarState.StrokeWidth.Peek(),
-		Smoothing:     toolbarState.Smoothing.Peek(),
-		HoldToDraw:    toolbarState.HoldToDraw.Peek(),
-		HoldKey:       toolbarState.HoldKey.Peek(),
-		MouseFallback: &mouseFallback,
-		ShapeSnapping: toolbarState.ShapeSnapping.Peek(),
-		IsDark:        themeMgr.IsDark,
+		Document:          doc,
+		Mode:              toolbarState.Mode.Peek(),
+		Color:             toolbarState.Color.Peek(),
+		BaseWidth:         toolbarState.StrokeWidth.Peek(),
+		Thinning:          toolbarState.Thinning.Peek(),
+		Smoothing:         toolbarState.Smoothing.Peek(),
+		HoldToDraw:        toolbarState.HoldToDraw.Peek(),
+		HoldKey:           toolbarState.HoldKey.Peek(),
+		MouseFallback:     &mouseFallback,
+		SniperSlowdown:    &sniperSlowdown,
+		PrecisionScale:    toolbarState.PrecisionScale.Peek(),
+		BeautifyEnabled:   &beautifyEnabled,
+		PredictionEnabled: &predictionEnabled,
+		ShapeSnapping:     toolbarState.ShapeSnapping.Peek(),
+		ZoomScale:         toolbarState.ZoomScale.Peek(),
+		ZoomDwellDuration: toolbarState.ZoomDwellDuration(),
+		Locale:            toolbarState.Locale,
+		IsDark:            themeMgr.IsDark,
 		OnDrawingChanged: func(drawing bool) {
 			toolbarState.SetDrawing(drawing)
 		},
@@ -141,12 +155,23 @@ func NewAppController(host overlayHost) *AppController {
 		OnZoomBoxChanged: func(open bool) {
 			toolbarState.ZoomBoxOpen.Set(open)
 		},
+		OnZoomScaleChanged: func(scale float64) {
+			toolbarState.SetZoomScale(scale)
+		},
+		OnZoomDwellChanged: func(d time.Duration) {
+			if d > 0 {
+				toolbarState.SetZoomDwellMs(float64(d / time.Millisecond))
+			}
+		},
 		OnModeChanged: func(mode ink.ToolMode) {
 			a.applyModeFromCanvas(mode)
 		},
 	})
 
 	a.toolbar = uipkg.NewToolbar(themeMgr, toolbarState, uipkg.ToolbarCallbacks{
+		OnLocaleChange: func(locale i18n.Locale) {
+			a.canvasCtrl.SetLocale(locale)
+		},
 		OnModeChange: func(mode ink.ToolMode) {
 			a.SetMode(mode)
 		},
@@ -159,8 +184,29 @@ func NewAppController(host overlayHost) *AppController {
 		OnStrokeWidthChange: func(width float64) {
 			a.canvasCtrl.SetBaseWidth(width)
 		},
+		OnThinningChange: func(thinning float64) {
+			a.canvasCtrl.SetThinning(thinning)
+		},
 		OnSmoothingChange: func(smoothing float64, _ ink.OneEuroConfig) {
 			a.canvasCtrl.SetSmoothing(smoothing)
+		},
+		OnSniperSlowdownChange: func(enabled bool) {
+			a.canvasCtrl.SetSniperSlowdown(enabled)
+		},
+		OnPrecisionScaleChange: func(scale float64) {
+			a.canvasCtrl.SetPrecisionScale(scale)
+		},
+		OnBeautifyChange: func(enabled bool) {
+			a.canvasCtrl.SetBeautifyEnabled(enabled)
+		},
+		OnPredictionChange: func(enabled bool) {
+			a.canvasCtrl.SetPredictionEnabled(enabled)
+		},
+		OnZoomScaleChange: func(scale float64) {
+			a.canvasCtrl.SetZoomScale(scale)
+		},
+		OnZoomDwellChange: func(dwell time.Duration) {
+			a.canvasCtrl.SetZoomDwellDuration(dwell)
 		},
 		OnHoldToDrawChange: func(enabled bool) {
 			a.canvasCtrl.SetHoldToDraw(enabled)
@@ -343,6 +389,13 @@ func (a *AppController) ToggleZoomBox() {
 	if a.canvasCtrl.ZoomBoxOpen() {
 		a.focusRoot()
 	}
+}
+
+// SetLocale switches the shared UI language across Toolbar, Settings, and ZoomBox.
+func (a *AppController) SetLocale(locale i18n.Locale) {
+	norm := i18n.ParseLocale(string(locale))
+	a.toolbarState.SetLocale(norm)
+	a.canvasCtrl.SetLocale(norm)
 }
 
 // OnSystemThemeUpdated refreshes deziro-ui theme tokens whenever the OS switches
@@ -557,8 +610,8 @@ func (a *AppController) Mount(c *ui.Context) ui.Element {
 	a.rootEl = root
 	a.mu.Unlock()
 
-	// If Draw Mode was already enabled before Mount (e.g. --draw flag), focus the
-	// root element immediately so Hold-to-Draw (Space/Z) and Tab work from frame 1.
+	// In Draw Mode (default startup), focus the root element immediately so
+	// Hold-to-Draw (Space/Z) and Tab work from frame 1.
 	if a.toolbarState.Mode.Peek() != ink.ToolPassThrough {
 		root.Focus()
 		if c != nil {
