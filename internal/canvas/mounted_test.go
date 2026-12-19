@@ -47,6 +47,11 @@ func TestMountedHoverOnPointerMoveAndHoldToDraw(t *testing.T) {
 		MouseFallback: boolPtr(true),
 	})
 
+	// Use a deterministic 60Hz synthetic clock so One Euro Filter response is
+	// identical across fast Linux CI runners, macOS, and Windows.
+	clock := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	ctrl.nowFunc = func() time.Time { return clock }
+
 	tester := ui.NewTester(func() {
 		ctrl.Mount(ui.Current())
 	}, 800, 600)
@@ -65,18 +70,20 @@ func TestMountedHoverOnPointerMoveAndHoldToDraw(t *testing.T) {
 	}
 
 	// 2. Hold-to-Draw (Space held, zero mouse press): MoveTo drives live stroke through OnPointerMove.
-	t0 := time.Now()
-	if !ctrl.HandleKeyDownAt(ui.KeySpace, false, t0) {
+	clock = clock.Add(16 * time.Millisecond)
+	if !ctrl.HandleKeyDownAt(ui.KeySpace, false, clock) {
 		t.Fatalf("expected Space Hold-to-Draw keydown to engage")
 	}
 	for i := 1; i <= 8; i++ {
+		clock = clock.Add(16 * time.Millisecond)
 		tester.MoveTo(ui.Point{X: float32(120 + i*20), Y: 180})
 		tester.Frame()
 	}
 	if !ctrl.IsDrawing() {
 		t.Fatalf("expected controller to be drawing while Space held during hover moves")
 	}
-	if !ctrl.HandleKeyUpAt(ui.KeySpace, time.Now().Add(20*time.Millisecond)) {
+	clock = clock.Add(16 * time.Millisecond)
+	if !ctrl.HandleKeyUpAt(ui.KeySpace, clock) {
 		t.Fatalf("expected Space keyup to finish Hold-to-Draw stroke")
 	}
 
@@ -115,6 +122,10 @@ func TestMountedZoomBoxPadHoverAndPaintTranslation(t *testing.T) {
 		ZoomPadHeight: 160,
 		MouseFallback: boolPtr(true),
 	})
+
+	clock := time.Date(2026, 12, 19, 12, 5, 0, 0, time.UTC)
+	ctrl.nowFunc = func() time.Time { return clock }
+	ctrl.ZoomBox().nowFunc = func() time.Time { return clock }
 
 	tester := ui.NewTester(func() {
 		ctrl.Mount(ui.Current())
@@ -155,17 +166,20 @@ func TestMountedZoomBoxPadHoverAndPaintTranslation(t *testing.T) {
 	}
 
 	// Hold-to-Draw inside ZoomBox pad using Space + hover MoveTo (zero mouse button press).
-	if !ctrl.HandleKeyDownAt(ui.KeySpace, false, time.Now()) {
+	clock = clock.Add(16 * time.Millisecond)
+	if !ctrl.HandleKeyDownAt(ui.KeySpace, false, clock) {
 		t.Fatalf("expected Space keydown routed into ZoomBox pad")
 	}
 	for i := 1; i <= 8; i++ {
+		clock = clock.Add(16 * time.Millisecond)
 		tester.MoveTo(ui.Point{X: startWinX + float32(i*30), Y: startWinY})
 		tester.Frame()
 	}
 	if !ctrl.ZoomBox().IsDrawing() {
 		t.Fatalf("expected ZoomBox to be actively drawing via Hold-to-Draw hover moves")
 	}
-	if !ctrl.HandleKeyUpAt(ui.KeySpace, time.Now().Add(20*time.Millisecond)) {
+	clock = clock.Add(16 * time.Millisecond)
+	if !ctrl.HandleKeyUpAt(ui.KeySpace, clock) {
 		t.Fatalf("expected Space keyup to finish ZoomBox stroke")
 	}
 	if ctrl.ZoomBox().PendingCount() != 1 {

@@ -142,6 +142,7 @@ type Controller struct {
 	snapTimerCancel func()
 	snapTimerGen    uint64
 	afterFunc       func(d time.Duration, fn func()) func()
+	nowFunc         func() time.Time
 
 	// Theme & callbacks.
 	isDark           func() bool
@@ -915,10 +916,10 @@ func (c *Controller) Mount(ctx *ui.Context) ui.Element {
 			}).
 			Draw(c.drawActiveLayer).
 			OnPointerMove(func(x, y float32) {
-				c.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, time.Now())
+				c.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, c.now())
 			}).
 			OnPointer(func(e ui.PointerEvent) {
-				c.HandlePointerAt(e.Kind, float64(e.X), float64(e.Y), e.Button, time.Now())
+				c.HandlePointerAt(e.Kind, float64(e.X), float64(e.Y), e.Button, c.now())
 			})
 
 		c.mu.Lock()
@@ -1381,6 +1382,16 @@ func (c *Controller) notifyHistoryChanged() {
 	if onHist != nil {
 		onHist(c.doc.CanUndo(), c.doc.CanRedo())
 	}
+}
+
+func (c *Controller) now() time.Time {
+	c.mu.Lock()
+	fn := c.nowFunc
+	c.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
 }
 
 func (c *Controller) requestRepaint(staticLayer, activeLayer bool) {

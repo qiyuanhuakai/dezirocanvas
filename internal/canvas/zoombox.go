@@ -89,6 +89,7 @@ type ZoomBox struct {
 	dwellTimerCancel func()
 	dwellTimerGen    uint64
 	afterFunc        func(d time.Duration, fn func()) func()
+	nowFunc          func() time.Time
 
 	styleProvider func() ink.StrokeStyle
 	isDark        func() bool
@@ -857,10 +858,10 @@ func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 								}
 							}).
 							OnPointerMove(func(x, y float32) {
-								z.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, time.Now())
+								z.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, z.now())
 							}).
 							OnPointer(func(e ui.PointerEvent) {
-								z.HandlePointerAt(e.Kind, float64(e.X), float64(e.Y), e.Button, time.Now())
+								z.HandlePointerAt(e.Kind, float64(e.X), float64(e.Y), e.Button, z.now())
 							})
 
 						z.mu.Lock()
@@ -1105,6 +1106,16 @@ func (z *ZoomBox) cancelDwellTimerLocked() {
 		z.dwellTimerCancel()
 		z.dwellTimerCancel = nil
 	}
+}
+
+func (z *ZoomBox) now() time.Time {
+	z.mu.Lock()
+	fn := z.nowFunc
+	z.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
 }
 
 func (z *ZoomBox) setStatusText(msg string) {
