@@ -12,6 +12,7 @@ import (
 	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
 	uipkg "github.com/qiyuanhuakai/dezirocanvas/internal/ui"
 )
 
@@ -38,18 +39,37 @@ type overlayHost interface {
 	SetIgnoreMouseEvents(ignore bool)
 	ShowInactive()
 	Hide()
+	WarpCursor(canvasX, canvasY, scale float64) bool
 	Update(fn func())
 	Quit()
 }
 
+// touchpadDevice abstracts internal/touchpad.Reader so AppController can be
+// tested headlessly without hardware HID devices.
+type touchpadDevice interface {
+	Start() error
+	Stop()
+	Close() error
+	SetEnabled(bool)
+	IsEnabled() bool
+	SetSuppressMouseWhileContact(bool)
+	SetTarget(touchpad.MappingTarget)
+	SetPreserveAspect(bool)
+	SetOnSample(func(touchpad.Sample))
+	Available() bool
+	DeviceInfo() touchpad.DeviceInfo
+}
+
 // AppController coordinates the transparent system overlay window, multi-screen
 // DPI follow, global pass-through toggle, keyboard shortcuts, dual-layer GPU
-// canvas, 2.5x ZoomBox, floating deziro-ui toolbar, settings popover, and theme.
+// canvas, 2.5x ZoomBox, floating deziro-ui toolbar, settings popover, theme,
+// Precision Touchpad tablet mode, and Handwritten Text Quick-Type.
 type AppController struct {
 	mu sync.Mutex
 
-	host overlayHost
-	doc  *ink.Document
+	host     overlayHost
+	doc      *ink.Document
+	touchpad touchpadDevice
 
 	themeMgr     *uipkg.ThemeManager
 	toolbarState *uipkg.ToolbarState
@@ -144,6 +164,7 @@ func NewAppController(host overlayHost) *AppController {
 		ShapeSnapping:     toolbarState.ShapeSnapping.Peek(),
 		ZoomScale:         toolbarState.ZoomScale.Peek(),
 		ZoomDwellDuration: toolbarState.ZoomDwellDuration(),
+		HandwriteFontSize: toolbarState.HandwriteFontSize.Peek(),
 		Locale:            toolbarState.Locale,
 		IsDark:            themeMgr.IsDark,
 		OnDrawingChanged: func(drawing bool) {
@@ -165,6 +186,12 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnModeChanged: func(mode ink.ToolMode) {
 			a.applyModeFromCanvas(mode)
+		},
+		OnTextInputEnded: func() {
+			a.focusRoot()
+		},
+		OnCursorWarp: func(canvasX, canvasY float64) bool {
+			return a.warpCursor(canvasX, canvasY)
 		},
 	})
 
@@ -216,6 +243,18 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnShapeSnappingChange: func(enabled bool) {
 			a.canvasCtrl.SetShapeSnapping(enabled)
+		},
+		OnHandwriteFontSizeChange: func(size float64) {
+			a.canvasCtrl.SetHandwriteFontSize(size)
+		},
+		OnTouchpadEnabledChange: func(enabled bool) {
+			a.applyTouchpadEnabled(enabled)
+		},
+		OnTouchpadTargetChange: func(target string) {
+			a.applyTouchpadTarget(target)
+		},
+		OnTouchpadSuppressMouseChange: func(suppress bool) {
+			a.applyTouchpadSuppressMouse(suppress)
 		},
 		OnThemeChange: func(mode uipkg.ThemeMode, _ bool) {
 			a.applyThemeMode(mode)
@@ -348,7 +387,9 @@ func (a *AppController) SetMode(mode ink.ToolMode) {
 		if a.canvasCtrl.ZoomBoxOpen() {
 			a.canvasCtrl.ToggleZoomBox()
 		}
+		a.canvasCtrl.CancelTouchpad()
 		a.canvasCtrl.HandleFocusLost()
+		a.syncTouchpadCaptureState()
 		if a.host != nil {
 			a.host.SetIgnoreMouseEvents(true)
 		}
@@ -359,6 +400,10 @@ func (a *AppController) SetMode(mode ink.ToolMode) {
 	if wasPassThrough || a.isHidden() {
 		a.SyncToCursorDisplay()
 	}
+	if mode == ink.ToolText {
+		a.canvasCtrl.CancelTouchpad()
+	}
+	a.syncTouchpadCaptureState()
 	if a.host != nil {
 		a.host.SetIgnoreMouseEvents(false)
 		a.host.ShowInactive()
@@ -461,8 +506,131 @@ func (a *AppController) Minimize() {
 	}
 }
 
-// Quit unregisters global shortcuts, releases active strokes, and terminates the app.
+// AttachTouchpad connects and starts a Precision Touchpad HID reader, syncing
+// its availability and configuration with ToolbarState and routing HID samples
+// onto the UI thread into canvas.Controller.
+func (a *AppController) AttachTouchpad(dev touchpadDevice) error {
+	a.CloseTouchpad()
+	if dev == nil {
+		a.toolbarState.SetTouchpadAvailable(false)
+		return nil
+	}
+
+	dev.SetTarget(touchpad.ParseMappingTarget(a.toolbarState.TouchpadTarget.Peek()))
+	dev.SetSuppressMouseWhileContact(a.toolbarState.TouchpadSuppressMouse.Peek())
+	dev.SetPreserveAspect(true)
+	dev.SetOnSample(func(s touchpad.Sample) {
+		a.handleTouchpadSampleAsync(s)
+	})
+
+	a.mu.Lock()
+	a.touchpad = dev
+	a.mu.Unlock()
+
+	if err := dev.Start(); err != nil {
+		a.toolbarState.SetTouchpadAvailable(false)
+		a.syncTouchpadCaptureState()
+		return err
+	}
+
+	a.toolbarState.SetTouchpadAvailable(dev.Available())
+	a.syncTouchpadCaptureState()
+	return nil
+}
+
+// CloseTouchpad cleanly stops and closes any attached Precision Touchpad reader
+// (guaranteed to unhook WH_MOUSE_LL on Windows).
+func (a *AppController) CloseTouchpad() {
+	a.mu.Lock()
+	dev := a.touchpad
+	a.touchpad = nil
+	a.mu.Unlock()
+	if dev != nil {
+		dev.SetEnabled(false)
+		_ = dev.Close()
+	}
+}
+
+func (a *AppController) applyTouchpadEnabled(enabled bool) {
+	a.toolbarState.SetTouchpadEnabled(enabled)
+	if !enabled {
+		a.canvasCtrl.CancelTouchpad()
+	}
+	a.syncTouchpadCaptureState()
+}
+
+func (a *AppController) applyTouchpadTarget(target string) {
+	norm := uipkg.NormalizeTouchpadTarget(target)
+	a.toolbarState.SetTouchpadTarget(norm)
+	a.mu.Lock()
+	dev := a.touchpad
+	a.mu.Unlock()
+	if dev != nil {
+		dev.SetTarget(touchpad.ParseMappingTarget(norm))
+	}
+}
+
+func (a *AppController) applyTouchpadSuppressMouse(suppress bool) {
+	a.toolbarState.SetTouchpadSuppressMouse(suppress)
+	a.mu.Lock()
+	dev := a.touchpad
+	a.mu.Unlock()
+	if dev != nil {
+		dev.SetSuppressMouseWhileContact(suppress)
+	}
+}
+
+// syncTouchpadCaptureState keeps the Precision Touchpad reader enabled ONLY
+// when the user enabled it, a touchpad is available, and the app is in an
+// active drawing/eraser mode (auto-pausing in Pass-through and ToolText modes
+// so normal cursor navigation and text placement are never intercepted).
+func (a *AppController) syncTouchpadCaptureState() {
+	a.mu.Lock()
+	dev := a.touchpad
+	a.mu.Unlock()
+	if dev == nil {
+		return
+	}
+	mode := a.toolbarState.Mode.Peek()
+	active := a.toolbarState.TouchpadEnabled.Peek() &&
+		dev.Available() &&
+		mode != ink.ToolPassThrough &&
+		mode != ink.ToolText
+	dev.SetEnabled(active)
+}
+
+func (a *AppController) handleTouchpadSampleAsync(sample touchpad.Sample) {
+	a.mu.Lock()
+	ctx := a.uiCtx
+	dev := a.touchpad
+	a.mu.Unlock()
+	if dev == nil {
+		return
+	}
+	info := dev.DeviceInfo()
+	dispatch := func() {
+		if a.toolbarState.Mode.Peek() == ink.ToolPassThrough {
+			return
+		}
+		target := touchpad.ParseMappingTarget(a.toolbarState.TouchpadTarget.Peek())
+		a.canvasCtrl.HandleTouchpadSample(sample, info, target, true)
+	}
+	if ctx != nil {
+		ctx.Post(dispatch)
+		return
+	}
+	if a.host != nil {
+		a.host.Update(dispatch)
+		return
+	}
+	dispatch()
+}
+
+// Quit unregisters global shortcuts, closes touchpad hooks, releases active
+// strokes, and terminates the app.
 func (a *AppController) Quit() {
+	a.CloseTouchpad()
+	a.canvasCtrl.CancelTouchpad()
 	a.canvasCtrl.HandleFocusLost()
 	if a.host != nil {
 		a.host.UnregisterAllShortcuts()
@@ -474,6 +642,19 @@ func (a *AppController) isHidden() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.hidden
+}
+
+func (a *AppController) warpCursor(canvasX, canvasY float64) bool {
+	if a.host == nil {
+		return false
+	}
+	a.mu.Lock()
+	scale := a.activeDisplay.ScaleFactor
+	a.mu.Unlock()
+	if scale <= 0 {
+		scale = 1.0
+	}
+	return a.host.WarpCursor(canvasX, canvasY, scale)
 }
 
 func (a *AppController) focusRoot() {
@@ -494,10 +675,16 @@ func (a *AppController) focusRoot() {
 	root.Focus()
 }
 
-// HandleKeyDown routes in-window keyboard shortcuts (`Tab`, `Ctrl+Z`, `Ctrl+Y`,
+// HandleKeyDown routes in-window keyboard shortcuts (`T`, `Tab`, `Ctrl+Z`, `Ctrl+Y`,
 // `Ctrl+Shift+Z`, `Ctrl+Del`) and delegates Hold-to-Draw (`Space`/`Z`) and ZoomBox
-// (`Enter`/`Esc`) keys to the canvas controller.
+// (`Enter`/`Esc`) keys to the canvas controller. While inline handwritten text
+// input is active (`IsTypingText()`), all keys pass through untouched so native
+// Windows IME and text editing work cleanly without interference.
 func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
+	if a.canvasCtrl.IsTypingText() {
+		return false
+	}
+
 	key := e.Key
 	if key == ui.KeyUnknown {
 		key = e.Physical
@@ -559,11 +746,25 @@ func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
 		}
 	}
 
+	// T switches to Realistic Handwritten Text Quick-Type mode when in Draw Mode.
+	if key == ui.KeyT && mods == 0 && !e.Repeat {
+		if a.toolbarState.Mode.Peek() != ink.ToolPassThrough &&
+			!a.toolbarState.SettingsOpen.Peek() &&
+			!a.toolbarState.PaletteOpen.Peek() {
+			a.SetMode(ink.ToolText)
+			return true
+		}
+	}
+
 	return a.canvasCtrl.HandleKeyDown(e)
 }
 
-// HandleKeyUp delegates key release events for Hold-to-Draw pen-up.
+// HandleKeyUp delegates key release events for Hold-to-Draw pen-up, passing
+// through untouched while inline handwritten text input is active.
 func (a *AppController) HandleKeyUp(e ui.KeyEvent) bool {
+	if a.canvasCtrl.IsTypingText() {
+		return false
+	}
 	return a.canvasCtrl.HandleKeyUp(e)
 }
 
@@ -578,18 +779,27 @@ func (a *AppController) Mount(c *ui.Context) ui.Element {
 	a.themeMgr.ApplyContext(c)
 
 	// Window-level fallback shortcuts ensure Ctrl+Z / Ctrl+Y / Ctrl+Del still work
-	// even if focus sits outside the root element.
+	// even if focus sits outside the root element, while staying out of the way
+	// during inline handwritten text editing.
 	ui.Shortcut(ui.Cmd, ui.KeyZ, func() {
-		a.canvasCtrl.Undo()
+		if !a.canvasCtrl.IsTypingText() {
+			a.canvasCtrl.Undo()
+		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyY, func() {
-		a.canvasCtrl.Redo()
+		if !a.canvasCtrl.IsTypingText() {
+			a.canvasCtrl.Redo()
+		}
 	})
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() {
-		a.canvasCtrl.Redo()
+		if !a.canvasCtrl.IsTypingText() {
+			a.canvasCtrl.Redo()
+		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyDelete, func() {
-		a.canvasCtrl.Clear()
+		if !a.canvasCtrl.IsTypingText() {
+			a.canvasCtrl.Clear()
+		}
 	})
 
 	root := ui.ZStack().

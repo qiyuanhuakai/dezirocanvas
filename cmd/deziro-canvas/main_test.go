@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
 	uipkg "github.com/qiyuanhuakai/dezirocanvas/internal/ui"
 )
 
@@ -33,6 +35,14 @@ type fakeOverlayHost struct {
 	hideCnt         int
 	quitCnt         int
 	unregisterCnt   int
+
+	warpCursorOK bool
+	warpCalls    []warpCall
+}
+
+type warpCall struct {
+	x, y  float64
+	scale float64
 }
 
 func newFakeHost() *fakeOverlayHost {
@@ -124,6 +134,13 @@ func (f *fakeOverlayHost) Hide() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hideCnt++
+}
+
+func (f *fakeOverlayHost) WarpCursor(canvasX, canvasY, scale float64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.warpCalls = append(f.warpCalls, warpCall{x: canvasX, y: canvasY, scale: scale})
+	return f.warpCursorOK
 }
 
 func (f *fakeOverlayHost) Update(fn func()) {
@@ -608,8 +625,8 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 		tester.Scroll(center, 0, dy)
 	}
 
-	// Scroll to Language selector and click English & Esperanto -> verifies OnLocaleChange -> canvasCtrl + ZoomBox.
-	scrollSettings(400)
+	// Scroll to Language selector at bottom of Settings popover and click English & Esperanto.
+	scrollSettings(1000)
 	if err := tester.Click("English"); err != nil {
 		t.Fatalf("Click(English) in Settings: %v", err)
 	}
@@ -630,12 +647,12 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 		t.Fatalf("expected clicking Esperanto to propagate to ZoomBox, got %v", got)
 	}
 
-	// Switch back to English and test sliders + handwriting-feel switches end-to-end into canvasCtrl.
-	scrollSettings(200)
+	// Switch back to English and scroll back to top to test sliders + handwriting-feel switches.
+	scrollSettings(400)
 	if err := tester.Click("English"); err != nil {
 		t.Fatalf("Click(English) second time: %v", err)
 	}
-	scrollSettings(-600)
+	scrollSettings(-1400)
 
 	// Pressure Thinning slider -> OnThinningChange -> canvasCtrl.Thinning()
 	if err := tester.Focus("Pressure Thinning Slider"); err != nil {
@@ -746,4 +763,420 @@ func TestParseFlags(t *testing.T) {
 	if both.startInPassThrough() {
 		t.Fatalf("expected --draw to override --passthrough, got %+v", both)
 	}
+}
+
+func TestCursorWarpCoordinateMath(t *testing.T) {
+	// 1. Scale -> DPI conversion matching Windows 96 DPI base.
+	dpiCases := []struct {
+		scale float64
+		want  int
+	}{
+		{1.0, 96},
+		{1.25, 120},
+		{1.5, 144},
+		{1.75, 168},
+		{2.0, 192},
+		{2.5, 240},
+		{0, 96},
+		{-1.5, 96},
+		{math.NaN(), 96},
+		{math.Inf(1), 96},
+	}
+	for _, tc := range dpiCases {
+		if got := dpiFromScale(tc.scale); got != tc.want {
+			t.Fatalf("dpiFromScale(%v) = %d, want %d", tc.scale, got, tc.want)
+		}
+	}
+
+	// 2. Round-trip inverse check against MyGo's Windows surface.toDIP:
+	//    toDIP(px) = float64(px) * 96 / float64(dpi)
+	// Round-trip error must be <= 0.5 physical pixel (0.5 * 96 / dpi DIPs).
+	for _, dpi := range []int{96, 120, 144, 168, 192, 240} {
+		maxErrDIP := 0.5*96.0/float64(dpi) + 1e-9
+		for _, pt := range [][2]float64{{0, 0}, {150.0, 100.0}, {321.4, 217.8}, {1919.5, 1079.5}} {
+			px, py := canvasDIPToClientPixels(pt[0], pt[1], dpi)
+			gotX := float64(px) * 96.0 / float64(dpi)
+			gotY := float64(py) * 96.0 / float64(dpi)
+			if math.Abs(gotX-pt[0]) > maxErrDIP || math.Abs(gotY-pt[1]) > maxErrDIP {
+				t.Fatalf("dpi=%d pt=%v -> px=(%d,%d) -> toDIP=(%.4f,%.4f), err > %.4f",
+					dpi, pt, px, py, gotX, gotY, maxErrDIP)
+			}
+		}
+	}
+
+	// 3. Clamping inside client rect.
+	cx, cy := clampClientPixels(-10, 5000, 0, 0, 1919, 1079)
+	if cx != 0 || cy != 1079 {
+		t.Fatalf("clampClientPixels(-10, 5000) = (%d, %d), want (0, 1079)", cx, cy)
+	}
+	cx, cy = clampClientPixels(800, 400, 0, 0, 1919, 1079)
+	if cx != 800 || cy != 400 {
+		t.Fatalf("clampClientPixels(800, 400) = (%d, %d), want (800, 400)", cx, cy)
+	}
+
+	// 4. Invalid HWND / NaN / Inf safely return false without panicking.
+	if warpWindowCursor(0, 1.5, 100, 100) {
+		t.Fatal("warpWindowCursor(0, ...) must return false")
+	}
+	if warpWindowCursor(1, 1.5, math.NaN(), 100) {
+		t.Fatal("warpWindowCursor with NaN must return false")
+	}
+	if warpWindowCursor(1, 1.5, 100, math.Inf(1)) {
+		t.Fatal("warpWindowCursor with Inf must return false")
+	}
+}
+
+func TestOnCursorWarpWiringWithAndWithoutHostWarp(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	// Case 1: Host warp succeeds (e.g. Windows SetCursorPos) -> WarpCursor called with
+	// exact pen-up nib coords + display scale, and zero nib jump on Space release.
+	hostOK := newFakeHost()
+	hostOK.warpCursorOK = true
+	appOK := NewAppController(hostOK)
+	appOK.canvasCtrl.SetSmoothing(0.0)
+
+	appOK.canvasCtrl.HandlePointerAt(ui.PointerMove, 100, 100, 0, t0)
+	appOK.canvasCtrl.HandleKeyDownAt(ui.KeySpace, false, t0.Add(10*time.Millisecond))
+	for i := 1; i <= 20; i++ {
+		appOK.canvasCtrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*5.0, 100, 0, t0.Add(time.Duration(10+i*12)*time.Millisecond))
+	}
+	nibBeforeUp, ok := appOK.canvasCtrl.NibPosition()
+	if !ok {
+		t.Fatal("expected valid nib before Space key-up")
+	}
+	appOK.canvasCtrl.HandleKeyUpAt(ui.KeySpace, t0.Add(280*time.Millisecond))
+
+	nibAfterUp, ok := appOK.canvasCtrl.NibPosition()
+	if !ok || nibBeforeUp.Dist(nibAfterUp) > 1e-6 {
+		t.Fatalf("expected ZERO nib jump on Space up: before=%+v after=%+v", nibBeforeUp, nibAfterUp)
+	}
+	hostOK.mu.Lock()
+	calls := append([]warpCall(nil), hostOK.warpCalls...)
+	hostOK.mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("expected exactly 1 WarpCursor call on sniper pen-up, got %d (%+v)", len(calls), calls)
+	}
+	if math.Abs(calls[0].x-nibAfterUp.X) > 1e-6 || math.Abs(calls[0].y-nibAfterUp.Y) > 1e-6 {
+		t.Fatalf("WarpCursor target (%+v) != pinned nib (%+v)", calls[0], nibAfterUp)
+	}
+	if calls[0].scale != 1.25 {
+		t.Fatalf("expected activeDisplay ScaleFactor 1.25 forwarded to WarpCursor, got %v", calls[0].scale)
+	}
+
+	// Case 2: Host warp unavailable (returns false, e.g. Wayland/non-Windows) -> STILL zero jump!
+	hostNoWarp := newFakeHost()
+	hostNoWarp.warpCursorOK = false
+	appNoWarp := NewAppController(hostNoWarp)
+	appNoWarp.canvasCtrl.SetSmoothing(0.0)
+
+	appNoWarp.canvasCtrl.HandlePointerAt(ui.PointerMove, 100, 100, 0, t0)
+	appNoWarp.canvasCtrl.HandleKeyDownAt(ui.KeySpace, false, t0.Add(10*time.Millisecond))
+	for i := 1; i <= 20; i++ {
+		appNoWarp.canvasCtrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*5.0, 100, 0, t0.Add(time.Duration(10+i*12)*time.Millisecond))
+	}
+	nibBeforeUp2, _ := appNoWarp.canvasCtrl.NibPosition()
+	appNoWarp.canvasCtrl.HandleKeyUpAt(ui.KeySpace, t0.Add(280*time.Millisecond))
+
+	nibAfterUp2, ok := appNoWarp.canvasCtrl.NibPosition()
+	if !ok || nibBeforeUp2.Dist(nibAfterUp2) > 1e-6 {
+		t.Fatalf("non-warp path must STILL have ZERO nib jump on Space up: before=%+v after=%+v", nibBeforeUp2, nibAfterUp2)
+	}
+}
+
+type fakeTouchpadDevice struct {
+	mu             sync.Mutex
+	available      bool
+	enabled        bool
+	suppressMouse  bool
+	target         touchpad.MappingTarget
+	preserveAspect bool
+	info           touchpad.DeviceInfo
+	onSample       func(touchpad.Sample)
+	startCalls     int
+	stopCalls      int
+	closeCalls     int
+	startErr       error
+}
+
+func newFakeTouchpad(available bool) *fakeTouchpadDevice {
+	return &fakeTouchpadDevice{
+		available:      available,
+		suppressMouse:  true,
+		target:         touchpad.MapToZoomBox,
+		preserveAspect: true,
+		info: touchpad.DeviceInfo{
+			Name:           "Fake Precision Touchpad",
+			LogicalMinX:    0,
+			LogicalMaxX:    4000,
+			LogicalMinY:    0,
+			LogicalMaxY:    2500,
+			PhysicalWidth:  120,
+			PhysicalHeight: 75,
+			Available:      available,
+		},
+	}
+}
+
+func (d *fakeTouchpadDevice) Start() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.startCalls++
+	return d.startErr
+}
+
+func (d *fakeTouchpadDevice) Stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopCalls++
+	d.enabled = false
+}
+
+func (d *fakeTouchpadDevice) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closeCalls++
+	d.enabled = false
+	return nil
+}
+
+func (d *fakeTouchpadDevice) SetEnabled(v bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.enabled = v
+}
+
+func (d *fakeTouchpadDevice) IsEnabled() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.enabled
+}
+
+func (d *fakeTouchpadDevice) SetSuppressMouseWhileContact(v bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.suppressMouse = v
+}
+
+func (d *fakeTouchpadDevice) SetTarget(t touchpad.MappingTarget) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.target = t
+}
+
+func (d *fakeTouchpadDevice) SetPreserveAspect(v bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.preserveAspect = v
+}
+
+func (d *fakeTouchpadDevice) SetOnSample(fn func(touchpad.Sample)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onSample = fn
+}
+
+func (d *fakeTouchpadDevice) Available() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.available
+}
+
+func (d *fakeTouchpadDevice) DeviceInfo() touchpad.DeviceInfo {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.info
+}
+
+func (d *fakeTouchpadDevice) emit(s touchpad.Sample) {
+	d.mu.Lock()
+	fn := d.onSample
+	d.mu.Unlock()
+	if fn != nil {
+		fn(s)
+	}
+}
+
+func TestHandwriteTextShortcutIMEKeyIsolationAndFontSizeWiring(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+
+	// Default HandwriteFontSize synced across ToolbarState and Canvas Controller.
+	if got := app.canvasCtrl.HandwriteFontSize(); got != canvas.DefaultHandwriteFontSize {
+		t.Fatalf("expected default HandwriteFontSize=%v, got %v", canvas.DefaultHandwriteFontSize, got)
+	}
+
+	// Pressing 'T' in Draw Mode switches to ink.ToolText.
+	if !app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyT}) {
+		t.Fatal("expected 'T' shortcut handled in Draw Mode")
+	}
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolText {
+		t.Fatalf("expected toolbar mode ToolText after 'T', got %v", got)
+	}
+	if got := app.canvasCtrl.Mode(); got != ink.ToolText {
+		t.Fatalf("expected canvas mode ToolText after 'T', got %v", got)
+	}
+
+	// Pressing 'T' in Pass-through Mode must NOT hijack or switch mode.
+	app.SetMode(ink.ToolPassThrough)
+	if app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyT}) {
+		t.Fatal("'T' must not be consumed in PassThrough mode")
+	}
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPassThrough {
+		t.Fatalf("expected mode to remain ToolPassThrough, got %v", got)
+	}
+
+	// Return to ToolText and open inline text input to verify IME key isolation.
+	app.SetMode(ink.ToolText)
+	app.canvasCtrl.BeginTextInput(240, 180)
+	if !app.canvasCtrl.IsTypingText() {
+		t.Fatal("expected IsTypingText() == true after BeginTextInput")
+	}
+
+	// None of Space, Z, Tab, T, Esc, Ctrl+Z, Ctrl+Y, Ctrl+Del may be hijacked while typing!
+	blockedKeys := []ui.KeyEvent{
+		{Key: ui.KeySpace},
+		{Key: ui.KeyZ},
+		{Key: ui.KeyTab},
+		{Key: ui.KeyT},
+		{Key: ui.KeyEscape},
+		{Key: ui.KeyZ, Mods: ui.Ctrl},
+		{Key: ui.KeyY, Mods: ui.Ctrl},
+		{Key: ui.KeyDelete, Mods: ui.Ctrl},
+	}
+	for _, ev := range blockedKeys {
+		if app.HandleKeyDown(ev) {
+			t.Fatalf("HandleKeyDown hijacked key %+v while IsTypingText() == true", ev)
+		}
+		if app.HandleKeyUp(ev) {
+			t.Fatalf("HandleKeyUp hijacked key %+v while IsTypingText() == true", ev)
+		}
+	}
+	if app.canvasCtrl.ZoomBoxOpen() {
+		t.Fatal("Tab while typing text must not open ZoomBox")
+	}
+
+	// Commit handwritten text and verify stroke added to ink.Document.
+	app.canvasCtrl.SetTextInputContent("演示手写体")
+	if !app.canvasCtrl.CommitTextInput() {
+		t.Fatal("expected CommitTextInput() to succeed")
+	}
+	if app.canvasCtrl.IsTypingText() {
+		t.Fatal("expected IsTypingText() == false after commit")
+	}
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected 1 committed ToolText stroke, got %d", app.doc.Count())
+	}
+
+	// Verify Settings slider end-to-end updates canvasCtrl.HandwriteFontSize().
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+
+	app.SetLocale(i18n.LocaleEn)
+	app.toolbarState.SettingsOpen.Set(true)
+	tester.Frame()
+	if err := tester.Focus(i18n.For(i18n.LocaleEn).HandwriteFontSizeSliderLabel); err != nil {
+		t.Fatalf("Focus(HandwriteFontSizeSlider): %v", err)
+	}
+	tester.Key(0, ui.KeyRight)
+	if got := app.canvasCtrl.HandwriteFontSize(); got <= canvas.DefaultHandwriteFontSize {
+		t.Fatalf("expected HandwriteFontSize slider step to update canvasCtrl > %v, got %v", canvas.DefaultHandwriteFontSize, got)
+	}
+}
+
+func TestTouchpadWiringPassThroughAutoPauseAndSampleDispatch(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+	tp := newFakeTouchpad(true)
+
+	if err := app.AttachTouchpad(tp); err != nil {
+		t.Fatalf("AttachTouchpad failed: %v", err)
+	}
+	if !app.toolbarState.TouchpadAvailable.Peek() {
+		t.Fatal("expected TouchpadAvailable=true after attaching available touchpad")
+	}
+	if tp.IsEnabled() {
+		t.Fatal("expected touchpad disabled by default until user enables it")
+	}
+
+	// Enable Touchpad Tablet Mode, switch target to "canvas", toggle suppressMouse.
+	app.applyTouchpadEnabled(true)
+	if !tp.IsEnabled() {
+		t.Fatal("expected touchpad enabled in Draw Mode (ToolPen)")
+	}
+	app.applyTouchpadTarget("canvas")
+	tp.mu.Lock()
+	gotTarget := tp.target
+	tp.mu.Unlock()
+	if gotTarget != touchpad.MapToCanvas {
+		t.Fatalf("expected MapToCanvas forwarded to touchpad, got %v", gotTarget)
+	}
+	app.applyTouchpadSuppressMouse(false)
+	tp.mu.Lock()
+	gotSuppress := tp.suppressMouse
+	tp.mu.Unlock()
+	if gotSuppress {
+		t.Fatal("expected SuppressMouseWhileContact=false forwarded to touchpad")
+	}
+
+	// Switching to Pass-through Mode must auto-pause touchpad capture while keeping user preference true.
+	app.SetMode(ink.ToolPassThrough)
+	if tp.IsEnabled() {
+		t.Fatal("expected touchpad auto-paused in PassThrough mode")
+	}
+	if !app.toolbarState.TouchpadEnabled.Peek() {
+		t.Fatal("user preference TouchpadEnabled should remain true across PassThrough pause")
+	}
+
+	// Returning to Draw Mode (ToolPen) must automatically re-enable touchpad capture!
+	app.SetMode(ink.ToolPen)
+	if !tp.IsEnabled() {
+		t.Fatal("expected touchpad re-enabled upon returning to Draw Mode")
+	}
+
+	// Switching to ToolText pauses touchpad so laptop user can click canvas to place text; returning to Pen re-enables.
+	app.SetMode(ink.ToolText)
+	if tp.IsEnabled() {
+		t.Fatal("expected touchpad paused in ToolText mode")
+	}
+	app.SetMode(ink.ToolPen)
+	if !tp.IsEnabled() {
+		t.Fatal("expected touchpad re-enabled on ToolText -> ToolPen")
+	}
+
+	// Mount UI and emit Touchpad HID samples (contact down -> move -> up) -> marshaled via ctx.Post -> commits stroke!
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+
+	t0 := time.Now()
+	tp.emit(touchpad.Sample{NormX: 0.2, NormY: 0.3, Contact: true, ContactID: 1, ContactCount: 1, Timestamp: t0})
+	tp.emit(touchpad.Sample{NormX: 0.4, NormY: 0.35, Contact: true, ContactID: 1, ContactCount: 1, Timestamp: t0.Add(12 * time.Millisecond)})
+	tp.emit(touchpad.Sample{NormX: 0.6, NormY: 0.4, Contact: true, ContactID: 1, ContactCount: 1, Timestamp: t0.Add(24 * time.Millisecond)})
+	tp.emit(touchpad.Sample{NormX: 0.6, NormY: 0.4, Contact: false, ContactID: 1, ContactCount: 0, Timestamp: t0.Add(36 * time.Millisecond)})
+	tester.Frame()
+
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected Touchpad HID samples dispatched via UI thread to commit 1 stroke, got %d", app.doc.Count())
+	}
+
+	// Quit cleanly closes the touchpad reader.
+	app.Quit()
+	tp.mu.Lock()
+	closed := tp.closeCalls
+	enabledAfterQuit := tp.enabled
+	tp.mu.Unlock()
+	if closed == 0 || enabledAfterQuit {
+		t.Fatalf("expected Quit to close and disable touchpad (closeCalls=%d enabled=%v)", closed, enabledAfterQuit)
+	}
+
+	// Smoke-test real touchpad.NewReader Start/Close (must never crash with or without hardware).
+	realApp := NewAppController(newFakeHost())
+	_ = realApp.AttachTouchpad(touchpad.NewReader(touchpad.DefaultConfig()))
+	realApp.CloseTouchpad()
 }

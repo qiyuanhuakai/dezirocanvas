@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
 )
 
 type cliOptions struct {
@@ -37,13 +38,15 @@ func (o cliOptions) startInPassThrough() bool {
 
 // mygoHost adapts the live MyGo Native runtime to overlayHost.
 type mygoHost struct {
-	mu  sync.RWMutex
-	win *mygo.Window
+	mu   sync.RWMutex
+	win  *mygo.Window
+	hwnd uintptr
 }
 
 func (h *mygoHost) setWindow(w *mygo.Window) {
 	h.mu.Lock()
 	h.win = w
+	h.hwnd = 0
 	h.mu.Unlock()
 }
 
@@ -105,6 +108,24 @@ func (h *mygoHost) Hide() {
 	}
 }
 
+func (h *mygoHost) WarpCursor(canvasX, canvasY, scale float64) bool {
+	h.mu.RLock()
+	hwnd := h.hwnd
+	w := h.win
+	h.mu.RUnlock()
+	if hwnd == 0 && w != nil && !w.IsDestroyed() {
+		hwnd = w.NativeHandle()
+		if hwnd != 0 {
+			h.mu.Lock()
+			if h.win == w {
+				h.hwnd = hwnd
+			}
+			h.mu.Unlock()
+		}
+	}
+	return warpWindowCursor(hwnd, scale, canvasX, canvasY)
+}
+
 func (h *mygoHost) Update(fn func()) {
 	if w := h.window(); w != nil {
 		w.Update(fn)
@@ -156,6 +177,10 @@ func main() {
 			appCtrl.OnWindowBlur()
 		})
 		win.OnClosed(func() {
+			if appCtrl != nil {
+				appCtrl.CloseTouchpad()
+			}
+			host.setWindow(nil)
 			mygo.GlobalShortcut.UnregisterAll()
 			if offTheme != nil {
 				offTheme()
@@ -171,6 +196,14 @@ func main() {
 		offDisplays = mygo.Screen.OnDisplaysChanged(func() {
 			appCtrl.OnDisplaysChanged()
 		})
+
+		tpCfg := touchpad.DefaultConfig()
+		tpCfg.Enabled = false
+		tpCfg.Target = touchpad.ParseMappingTarget(appCtrl.toolbarState.TouchpadTarget.Peek())
+		tpCfg.SuppressMouseWhileContact = appCtrl.toolbarState.TouchpadSuppressMouse.Peek()
+		if err := appCtrl.AttachTouchpad(touchpad.NewReader(tpCfg)); err != nil {
+			log.Printf("deziro-canvas: precision touchpad unavailable: %v", err)
+		}
 
 		if _, err := appCtrl.RegisterGlobalShortcuts(); err != nil {
 			log.Printf("deziro-canvas: warning: %v", err)
@@ -191,6 +224,9 @@ func main() {
 	})
 
 	mygo.App.OnQuit(func() {
+		if appCtrl != nil {
+			appCtrl.CloseTouchpad()
+		}
 		mygo.GlobalShortcut.UnregisterAll()
 		if offTheme != nil {
 			offTheme()
