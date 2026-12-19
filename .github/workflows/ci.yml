@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  GOTOOLCHAIN: auto
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (amd64 + arm64)
+            os: windows
+            runner: windows-latest
+          - name: Linux Ubuntu 24.04 (amd64 + arm64)
+            os: linux
+            runner: ubuntu-24.04
+          - name: macOS (arm64 + amd64)
+            os: darwin
+            runner: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet -tags mygo_nowebview ./...
+
+      - name: Run unit tests with race detector (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: go test -p 2 -race -count=1 -tags mygo_nowebview ./...
+
+      - name: Run unit tests with race detector (Unix)
+        if: matrix.os != 'windows'
+        run: go test -race -count=1 -tags mygo_nowebview ./...
+
+      - name: Build Windows binaries (amd64 & arm64)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($arch in @('amd64', 'arm64')) {
+            $env:CGO_ENABLED = '0'
+            $env:GOOS = 'windows'
+            $env:GOARCH = $arch
+            go build -tags mygo_nowebview -trimpath -ldflags "-s -w -H=windowsgui" -o "dist/deziro-canvas-windows-$arch.exe" ./cmd/deziro-canvas
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Linux binaries (amd64 & arm64) and verify zero WebKitGTK linkage
+        if: matrix.os == 'linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
+              -tags mygo_nowebview -trimpath \
+              -ldflags "-s -w" \
+              -o "dist/deziro-canvas-linux-${arch}" ./cmd/deziro-canvas
+          done
+          LDD_OUT="$(ldd dist/deziro-canvas-linux-amd64 2>&1 || true)"
+          echo "${LDD_OUT}"
+          if echo "${LDD_OUT}" | grep -qiE "webkit|libwebkit"; then
+            echo "ERROR: Forbidden WebKitGTK linkage detected!"
+            exit 1
+          fi
+
+      - name: Build macOS binaries (arm64 & amd64)
+        if: matrix.os == 'darwin'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build \
+              -tags mygo_nowebview -trimpath \
+              -ldflags "-s -w" \
+              -o "dist/deziro-canvas-darwin-${arch}" ./cmd/deziro-canvas
+          done

@@ -1,0 +1,221 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (e.g. v0.0.1). Leave blank to build a dry-run artifact bundle.'
+        required: false
+        type: string
+      publish:
+        description: 'Create/update the GitHub Release when triggered manually with a v* tag'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: auto
+
+jobs:
+  build:
+    name: Test & Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (amd64 + arm64)
+            os: windows
+            runner: windows-latest
+          - name: Linux (amd64 + arm64)
+            os: linux
+            runner: ubuntu-24.04
+          - name: macOS (arm64 + amd64)
+            os: darwin
+            runner: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve release version (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.tag }}')) {
+            $tag = '${{ inputs.tag }}'
+          } else {
+            $tag = "v0.0.0-dev+$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $ver = $tag -replace '^v', ''
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Resolve release version (Unix)
+        if: matrix.os != 'windows'
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v0.0.0-dev+${GITHUB_SHA:0:7}"
+          fi
+          ver="${tag#v}"
+          echo "RELEASE_TAG=${tag}" >> "${GITHUB_ENV}"
+          echo "RELEASE_VERSION=${ver}" >> "${GITHUB_ENV}"
+
+      - name: Run go vet
+        run: go vet -tags mygo_nowebview ./...
+
+      - name: Run unit tests with race detector (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: go test -p 2 -race -count=1 -tags mygo_nowebview ./...
+
+      - name: Run unit tests with race detector (Unix)
+        if: matrix.os != 'windows'
+        run: go test -race -count=1 -tags mygo_nowebview ./...
+
+      - name: Build & package Windows archives (amd64 & arm64)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ver = $env:RELEASE_VERSION
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($arch in @('amd64', 'arm64')) {
+            $stage = "stage/deziro-canvas_${ver}_windows_${arch}"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $env:CGO_ENABLED = '0'
+            $env:GOOS = 'windows'
+            $env:GOARCH = $arch
+            go build -tags mygo_nowebview -trimpath `
+              -ldflags "-s -w -H=windowsgui -X main.Version=$ver" `
+              -o "$stage/deziro-canvas.exe" ./cmd/deziro-canvas
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item README.md "$stage/README.md"
+            if (Test-Path LICENSE) { Copy-Item LICENSE "$stage/LICENSE" }
+            Compress-Archive -Path "$stage/*" -DestinationPath "dist/deziro-canvas_${ver}_windows_${arch}.zip" -Force
+          }
+
+      - name: Build & package Linux archives (amd64 & arm64)
+        if: matrix.os == 'linux'
+        run: |
+          set -euo pipefail
+          ver="${RELEASE_VERSION}"
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            stage="stage/deziro-canvas_${ver}_linux_${arch}"
+            mkdir -p "${stage}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
+              -tags mygo_nowebview -trimpath \
+              -ldflags "-s -w -X main.Version=${ver}" \
+              -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
+            chmod 0755 "${stage}/deziro-canvas"
+            if [[ "${arch}" == "amd64" ]]; then
+              LDD_OUT="$(ldd "${stage}/deziro-canvas" 2>&1 || true)"
+              echo "${LDD_OUT}"
+              if echo "${LDD_OUT}" | grep -qiE "webkit|libwebkit"; then
+                echo "ERROR: Forbidden WebKitGTK linkage detected!"
+                exit 1
+              fi
+            fi
+            cp README.md "${stage}/README.md"
+            if [[ -f LICENSE ]]; then
+              cp LICENSE "${stage}/LICENSE"
+            fi
+            tar -C "${stage}" -czf "dist/deziro-canvas_${ver}_linux_${arch}.tar.gz" .
+          done
+
+      - name: Build & package macOS archives (arm64 & amd64)
+        if: matrix.os == 'darwin'
+        run: |
+          set -euo pipefail
+          ver="${RELEASE_VERSION}"
+          mkdir -p dist
+          for arch in arm64 amd64; do
+            stage="stage/deziro-canvas_${ver}_darwin_${arch}"
+            mkdir -p "${stage}"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build \
+              -tags mygo_nowebview -trimpath \
+              -ldflags "-s -w -X main.Version=${ver}" \
+              -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
+            chmod 0755 "${stage}/deziro-canvas"
+            cp README.md "${stage}/README.md"
+            if [[ -f LICENSE ]]; then
+              cp LICENSE "${stage}/LICENSE"
+            fi
+            tar -C "${stage}" -czf "dist/deziro-canvas_${ver}_darwin_${arch}.tar.gz" .
+          done
+
+      - name: Upload platform archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.os }}
+          path: dist/deziro-canvas_*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Checksums & GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum deziro-canvas_* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(inputs.tag, 'v'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "DeziroCanvas ${TAG}" \
+              --generate-notes
+          fi
