@@ -13,6 +13,7 @@ import (
 	recipesnative "github.com/qiyuanhuakai/deziro-ui/packages/ui-presets/recipes/native"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
 )
 
 const (
@@ -37,10 +38,12 @@ const (
 	DefaultZoomBoxHeight = 180.0
 	// DefaultZoomMargin is the safe margin from screen edges when clamping or wrapping the anchor.
 	DefaultZoomMargin = 32.0
-	// DefaultZoomAdvanceGap is the horizontal spacing added after committed strokes when advancing.
-	DefaultZoomAdvanceGap = 8.0
-	// DefaultZoomLineSpacing is the vertical gap added when wrapping to the next line.
-	DefaultZoomLineSpacing = 12.0
+	// DefaultZoomAdvanceGap is the compact horizontal spacing added after committed strokes when advancing.
+	DefaultZoomAdvanceGap = 6.0
+	// DefaultZoomMinAdvanceStep is the minimum horizontal advance for very narrow marks (e.g. dots, punctuation).
+	DefaultZoomMinAdvanceStep = 8.0
+	// DefaultZoomLineSpacing is the clean vertical gap added when wrapping to the next line.
+	DefaultZoomLineSpacing = 8.0
 )
 
 // ClampZoomScale clamps a ZoomBox magnification factor to [MinZoomScale, MaxZoomScale],
@@ -93,6 +96,8 @@ type ZoomBoxConfig struct {
 	OnDwellChange func(d time.Duration)
 	OnHoverPad    func(in bool)
 	OnClose       func()
+	OnCursorWarp  func(canvasX, canvasY float64) bool
+	SuppressMouse func(now time.Time) bool
 }
 
 // ZoomBox implements the 2.5x Local Zoom Box (Spec Section 6.1):
@@ -117,6 +122,8 @@ type ZoomBox struct {
 	anchor     ink.Vec2
 	anchorInit bool
 	lineStartX float64
+	lineMaxH   float64
+	padRect    ui.Rect
 
 	input             *ink.InputController
 	beautifyEnabled   bool
@@ -129,6 +136,10 @@ type ZoomBox struct {
 	dwellPending  bool
 	lastPenUpTime time.Time
 	commitCount   uint64
+
+	touchpadDrawing           bool
+	touchpadPrevMouseFallback bool
+	touchpadPrevSniper        bool
 
 	// Mounted MyGo UI state & dwell timer.
 	sigMu            sync.Mutex
@@ -152,6 +163,8 @@ type ZoomBox struct {
 	onDwellChange func(d time.Duration)
 	onHoverPad    func(in bool)
 	onClose       func()
+	onCursorWarp  func(canvasX, canvasY float64) bool
+	suppressMouse func(now time.Time) bool
 }
 
 // NewZoomBox creates an adjustable Local Zoom Box controller.
@@ -231,6 +244,8 @@ func NewZoomBox(cfg ZoomBoxConfig) *ZoomBox {
 		onDwellChange: cfg.OnDwellChange,
 		onHoverPad:    cfg.OnHoverPad,
 		onClose:       cfg.OnClose,
+		onCursorWarp:  cfg.OnCursorWarp,
+		suppressMouse: cfg.SuppressMouse,
 	}
 	z.setStatusText(z.formatStatusTextLocked(z.Locale()))
 	return z
@@ -401,8 +416,10 @@ func (z *ZoomBox) SetOpen(open bool) bool {
 	if !open {
 		z.cancelDwellTimerLocked()
 		z.input.Cancel()
+		z.restoreTouchpadInputConfigLocked()
 		z.activeOutline = nil
 		z.dwellPending = false
+		z.padRect = ui.Rect{}
 	}
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	z.mu.Unlock()
@@ -421,6 +438,7 @@ func (z *ZoomBox) CloseAndClear() {
 	z.activeOutline = nil
 	z.dwellPending = false
 	z.open = false
+	z.padRect = ui.Rect{}
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onHover := z.onHoverPad
 	onState := z.onStateChange
@@ -504,6 +522,7 @@ func (z *ZoomBox) SetAnchor(x, y float64) {
 	z.mu.Lock()
 	z.anchor = z.clampAnchorLocked(ink.Vec2{X: x, Y: y})
 	z.lineStartX = z.anchor.X
+	z.lineMaxH = 0
 	z.anchorInit = true
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
@@ -522,6 +541,7 @@ func (z *ZoomBox) SetAnchorCenteredY(x, y float64) {
 	boxH := z.padHeight / z.scale
 	z.anchor = z.clampAnchorLocked(ink.Vec2{X: x, Y: y - boxH*0.5})
 	z.lineStartX = z.anchor.X
+	z.lineMaxH = 0
 	z.anchorInit = true
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
@@ -690,6 +710,13 @@ func (z *ZoomBox) HandlePointerAt(kind ui.PointerEventKind, lx, ly float64, butt
 		now = time.Now()
 	}
 
+	z.mu.Lock()
+	suppress := z.suppressMouse
+	z.mu.Unlock()
+	if suppress != nil && suppress(now) {
+		return
+	}
+
 	// Resolve base style before acquiring z.mu so we never hold z.mu across styleProvider.
 	baseStyle := z.resolveBaseStyle()
 
@@ -700,6 +727,7 @@ func (z *ZoomBox) HandlePointerAt(kind ui.PointerEventKind, lx, ly float64, butt
 	}
 
 	var startDwellTimer bool
+	var warpRes ink.InputResult
 	switch kind {
 	case ui.PointerMove:
 		res := z.input.OnPointerMove(lx, ly, now)
@@ -719,6 +747,7 @@ func (z *ZoomBox) HandlePointerAt(kind ui.PointerEventKind, lx, ly float64, butt
 				z.updateActiveOutlineLocked()
 			}
 			res := z.input.OnMouseUp(now)
+			warpRes = res
 			startDwellTimer = z.applyInputResultLocked(res, baseStyle, now)
 		}
 
@@ -729,8 +758,12 @@ func (z *ZoomBox) HandlePointerAt(kind ui.PointerEventKind, lx, ly float64, butt
 
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
+	onWarp := z.onCursorWarp
+	padRect := z.padRect
+	padBox := z.padBox
 	z.mu.Unlock()
 
+	z.maybeWarpCursor(warpRes, padRect, padBox, onWarp)
 	z.setStatusText(statusMsg)
 	if startDwellTimer {
 		z.scheduleDwellTimer()
@@ -792,8 +825,12 @@ func (z *ZoomBox) HandleKeyUpAt(key string, now time.Time) bool {
 	startDwellTimer := z.applyInputResultLocked(res, baseStyle, now)
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
+	onWarp := z.onCursorWarp
+	padRect := z.padRect
+	padBox := z.padBox
 	z.mu.Unlock()
 
+	z.maybeWarpCursor(res, padRect, padBox, onWarp)
 	z.setStatusText(statusMsg)
 	if startDwellTimer {
 		z.scheduleDwellTimer()
@@ -815,6 +852,7 @@ func (z *ZoomBox) HandleFocusLost(now time.Time) {
 
 	z.mu.Lock()
 	res := z.input.OnFocusLost(now)
+	z.restoreTouchpadInputConfigLocked()
 	startDwellTimer := z.applyInputResultLocked(res, baseStyle, now)
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	z.mu.Unlock()
@@ -824,6 +862,102 @@ func (z *ZoomBox) HandleFocusLost(now time.Time) {
 		z.scheduleDwellTimer()
 	}
 	z.Repaint()
+}
+
+// handleTouchpadAction routes an absolute-coordinate Precision Touchpad sample
+// into the ZoomBox writing pad, bypassing Sniper Slowdown while preserving
+// Spring-Mass-Damper filtering, 1-frame prediction, <=1.5px beautification, and
+// pen-up dwell auto-commit.
+func (z *ZoomBox) handleTouchpadAction(action touchpad.FilterAction, lx, ly float64, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	baseStyle := z.resolveBaseStyle()
+
+	z.mu.Lock()
+	if !z.open {
+		z.restoreTouchpadInputConfigLocked()
+		z.mu.Unlock()
+		return
+	}
+
+	var startDwellTimer bool
+	switch action {
+	case touchpad.FilterDown:
+		if !z.touchpadDrawing {
+			cfg := z.input.Config()
+			z.touchpadPrevMouseFallback = cfg.MouseFallbackEnabled
+			z.touchpadPrevSniper = cfg.SniperSlowdownEnabled
+			z.touchpadDrawing = true
+		}
+		z.input.SetMouseFallback(true)
+		z.input.SetSniperSlowdown(false)
+		// Align exact absolute pad position with zero residual hover offset.
+		z.input.OnCursorWarped(lx, ly)
+		res := z.input.OnMouseDown(now)
+		startDwellTimer = z.applyInputResultLocked(res, baseStyle, now)
+
+	case touchpad.FilterMove:
+		res := z.input.OnPointerMove(lx, ly, now)
+		startDwellTimer = z.applyInputResultLocked(res, baseStyle, now)
+
+	case touchpad.FilterUp:
+		moveRes := z.input.OnPointerMove(lx, ly, now)
+		if moveRes.Action == ink.ActionStrokeUpdate {
+			z.updateActiveOutlineLocked()
+		}
+		res := z.input.OnMouseUp(now)
+		z.restoreTouchpadInputConfigLocked()
+		startDwellTimer = z.applyInputResultLocked(res, baseStyle, now)
+
+	case touchpad.FilterCancel:
+		z.input.Cancel()
+		z.restoreTouchpadInputConfigLocked()
+		z.activeOutline = nil
+	}
+
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
+	onState := z.onStateChange
+	z.mu.Unlock()
+
+	z.setStatusText(statusMsg)
+	if startDwellTimer {
+		z.scheduleDwellTimer()
+	}
+	if onState != nil {
+		onState()
+	}
+	z.Repaint()
+}
+
+// cancelTouchpadStroke aborts any active touchpad stroke inside the ZoomBox without committing ink.
+func (z *ZoomBox) cancelTouchpadStroke() {
+	z.mu.Lock()
+	if !z.touchpadDrawing {
+		z.mu.Unlock()
+		return
+	}
+	z.input.Cancel()
+	z.restoreTouchpadInputConfigLocked()
+	z.activeOutline = nil
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
+	onState := z.onStateChange
+	z.mu.Unlock()
+
+	z.setStatusText(statusMsg)
+	if onState != nil {
+		onState()
+	}
+	z.Repaint()
+}
+
+func (z *ZoomBox) restoreTouchpadInputConfigLocked() {
+	if !z.touchpadDrawing {
+		return
+	}
+	z.input.SetMouseFallback(z.touchpadPrevMouseFallback)
+	z.input.SetSniperSlowdown(z.touchpadPrevSniper)
+	z.touchpadDrawing = false
 }
 
 // CheckDwellCommit commits all pending ZoomBox strokes if auto-commit is enabled
@@ -862,8 +996,10 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 	z.dwellPending = false
 
 	// If a stroke is still active when Enter is pressed, finish it cleanly first.
+	var warpRes ink.InputResult
 	if z.input.IsDrawing() {
 		res := z.input.OnFocusLost(now)
+		warpRes = res
 		if res.Action == ink.ActionStrokeEnd && len(res.Points) > 0 {
 			pts := z.beautifyLocalPointsLocked(res.Points)
 			st := ink.BuildStroke(pts, z.activeStyle, nil)
@@ -876,7 +1012,11 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 	}
 
 	if len(z.pendingStrokes) == 0 {
+		onWarp := z.onCursorWarp
+		padRect := z.padRect
+		padBox := z.padBox
 		z.mu.Unlock()
+		z.maybeWarpCursor(warpRes, padRect, padBox, onWarp)
 		return nil
 	}
 
@@ -906,8 +1046,12 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 
 	onCommit := z.onCommit
 	onState := z.onStateChange
+	onWarp := z.onCursorWarp
+	padRect := z.padRect
+	padBox := z.padBox
 	z.mu.Unlock()
 
+	z.maybeWarpCursor(warpRes, padRect, padBox, onWarp)
 	z.setStatusText(statusMsg)
 	if len(transformed) > 0 && onCommit != nil {
 		onCommit(transformed)
@@ -1218,6 +1362,7 @@ func (z *ZoomBox) drawPad(p *ui.Painter, r ui.Rect) {
 	baseStyle := z.resolveBaseStyle()
 
 	z.mu.Lock()
+	z.padRect = r
 	pending := make([]*ink.Stroke, len(z.pendingStrokes))
 	copy(pending, z.pendingStrokes)
 	activeOutline := cloneOutline(z.activeOutline)
@@ -1319,6 +1464,27 @@ func (z *ZoomBox) updateActiveOutlineLocked() {
 	z.activeOutline = ink.GenerateStrokeOutlineWithOptions(pts, z.activeStyle, false)
 }
 
+func (z *ZoomBox) maybeWarpCursor(res ink.InputResult, padRect ui.Rect, padBox ui.Element, onWarp func(canvasX, canvasY float64) bool) {
+	if !res.NeedCursorWarp || onWarp == nil {
+		return
+	}
+	if padRect.W <= 0 || padRect.H <= 0 {
+		if padBox.Valid() {
+			padRect = padBox.Bounds()
+		}
+	}
+	if padRect.W <= 0 || padRect.H <= 0 {
+		return
+	}
+	winX := float64(padRect.X) + res.WarpPos.X
+	winY := float64(padRect.Y) + res.WarpPos.Y
+	if onWarp(winX, winY) {
+		z.mu.Lock()
+		z.input.OnCursorWarped(res.WarpPos.X, res.WarpPos.Y)
+		z.mu.Unlock()
+	}
+}
+
 func (z *ZoomBox) resolveBaseStyle() ink.StrokeStyle {
 	z.mu.Lock()
 	provider := z.styleProvider
@@ -1344,6 +1510,7 @@ func (z *ZoomBox) initDefaultAnchorLocked() {
 		z.anchor = ink.Vec2{X: z.margin, Y: z.margin * 2}
 	}
 	z.lineStartX = z.anchor.X
+	z.lineMaxH = 0
 	z.anchorInit = true
 }
 
@@ -1373,32 +1540,45 @@ func (z *ZoomBox) advanceAnchorLocked(committedBounds ink.Rect) {
 	boxW := z.padWidth / z.scale
 	boxH := z.padHeight / z.scale
 
-	// Advance by the horizontal extent occupied relative to anchor.X (clamped to a
-	// reasonable minimum step for narrow strokes like punctuation and max boxW).
-	minStep := boxW * 0.25
+	// Advance tightly by the actual committed ink width rather than
+	// (committedBounds.MaxX - anchor.X): including empty left-side pad margin
+	// causes a double-gap jump whenever consecutive characters are written in
+	// the same comfortable region (e.g. center) of the ZoomBox pad.
+	minStep := math.Min(DefaultZoomMinAdvanceStep, boxW*0.15)
 	step := minStep
 	if !committedBounds.IsEmpty() {
-		usedFromAnchor := committedBounds.MaxX - z.anchor.X
-		usedWidth := committedBounds.Width()
-		step = math.Max(usedFromAnchor, usedWidth)
+		step = committedBounds.Width()
 		if step < minStep {
 			step = minStep
 		}
 		if step > boxW {
 			step = boxW
 		}
+		if h := committedBounds.Height(); h > z.lineMaxH {
+			z.lineMaxH = h
+		}
 	}
 
 	nextX := z.anchor.X + step + z.advanceGap
 	if z.viewportW > 0 && nextX+boxW > z.viewportW-z.margin {
-		// Wrap to next line aligned with lineStartX.
+		// Wrap to next line aligned with lineStartX using actual line ink height
+		// (floored at 65% of boxH so short/flat strokes never collide with the next line).
 		maxX := math.Max(z.margin, z.viewportW-boxW-z.margin)
 		z.anchor.X = clampFloat(z.lineStartX, z.margin, maxX)
-		nextY := z.anchor.Y + boxH + z.lineSpacing
+		minLineStep := boxH * 0.65
+		lineStep := z.lineMaxH
+		if lineStep < minLineStep {
+			lineStep = minLineStep
+		}
+		if lineStep > boxH {
+			lineStep = boxH
+		}
+		nextY := z.anchor.Y + lineStep + z.lineSpacing
 		if z.viewportH > 0 && nextY+boxH > z.viewportH-z.margin {
 			nextY = z.margin
 		}
 		z.anchor.Y = nextY
+		z.lineMaxH = 0
 		return
 	}
 

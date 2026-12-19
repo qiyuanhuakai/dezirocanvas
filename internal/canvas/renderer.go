@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
 )
 
 const (
@@ -21,6 +22,10 @@ const (
 	DefaultThinning = ink.DefaultPenThinning
 	// DefaultSmoothing is the default One Euro Filter smoothing factor in [0, 1].
 	DefaultSmoothing = 0.5
+	// TouchpadMouseSuppressWindow is the duration after a Precision Touchpad HID sample
+	// during which relative OS mouse pointer events are ignored on the drawing surface
+	// so Windows' mouse-emulation layer never fights or double-draws strokes.
+	TouchpadMouseSuppressWindow = 150 * time.Millisecond
 )
 
 // BakeReason records why the offscreen Static Layer was marked dirty for rebaking.
@@ -36,6 +41,7 @@ const (
 	BakeErase
 	BakeResize
 	BakeZoomCommit
+	BakeTextCommit
 )
 
 // String returns a readable label for the bake reason.
@@ -59,6 +65,8 @@ func (r BakeReason) String() string {
 		return "Resize"
 	case BakeZoomCommit:
 		return "ZoomCommit"
+	case BakeTextCommit:
+		return "TextCommit"
 	default:
 		return "Unknown"
 	}
@@ -93,6 +101,10 @@ type Config struct {
 	ZoomPadWidth      float64       // <= 0 defaults to DefaultZoomBoxWidth
 	ZoomPadHeight     float64       // <= 0 defaults to DefaultZoomBoxHeight
 
+	// HandwriteFontSize sets the initial handwritten quick-type font size in logical DIPs
+	// (<= 0 defaults to DefaultHandwriteFontSize = 32.0, clamped [16, 72]).
+	HandwriteFontSize float64
+
 	// Locale optionally shares the reactive UI locale signal with Toolbar/Settings
 	// so ZoomBox UI strings update live across zh-CN / en / eo.
 	Locale *ui.Signal[i18n.Locale]
@@ -107,6 +119,15 @@ type Config struct {
 	OnZoomScaleChanged func(scale float64)
 	OnZoomDwellChanged func(d time.Duration)
 	OnModeChanged      func(mode ink.ToolMode)
+
+	// OnCursorWarp optionally warps the OS pointer to the given window-space logical
+	// DIP coordinates (canvasX, canvasY) on sniper Hold-to-Draw pen-up so the cursor
+	// stays aligned with the ink tip with zero jump. Return true if the warp succeeded.
+	OnCursorWarp func(canvasX, canvasY float64) bool
+
+	// OnTextInputEnded optionally notifies the host window when the inline handwritten
+	// quick-type input commits or cancels (e.g. to restore focus or refresh toolbar state).
+	OnTextInputEnded func()
 }
 
 // Controller manages the dual-layer GPU rendering pipeline (Static Layer offscreen
@@ -133,6 +154,27 @@ type Controller struct {
 	shapeSnapping     bool
 	snapCfg           ink.SnapConfig
 	eraserRadius      float64
+	handwriteFontSize float64
+
+	// Live handwritten quick-type state (ToolText).
+	textTyping        bool
+	textAnchor        ink.Vec2
+	textSeed          uint64
+	textSeedSeq       uint64
+	textPreviewImg    *image.RGBA
+	textPreviewBitmap *ui.Bitmap
+	textPreviewRaster polygonRasterizer
+	textPreviewRect   ui.Rect
+	textPreviewKey    textPreviewCacheKey
+
+	// Precision Touchpad absolute-coordinate tablet input state.
+	touchpadFilter            *touchpad.FilterSingleFinger
+	touchpadActive            bool
+	touchpadStrokeTarget      touchpad.MappingTarget
+	touchpadDrawingMain       bool
+	touchpadPrevMouseFallback bool
+	touchpadPrevSniper        bool
+	lastTouchpadTime          time.Time
 
 	// Live in-progress stroke state (Active Layer only; never touches Static Layer until pen-up).
 	activeOutline  [][2]float64
@@ -168,6 +210,10 @@ type Controller struct {
 	activeBox       ui.Element
 	zoomBoxOpenSig  *ui.Signal[bool]
 	drawModeSig     *ui.Signal[bool]
+	modeSig         *ui.Signal[ink.ToolMode]
+	textTypingSig   *ui.Signal[bool]
+	textContentSig  *ui.Signal[string]
+	textAnchorSig   *ui.Signal[ink.Vec2]
 	localeSig       *ui.Signal[i18n.Locale]
 	snapTimerCancel func()
 	snapTimerGen    uint64
@@ -182,6 +228,8 @@ type Controller struct {
 	onZoomScaleChanged func(float64)
 	onZoomDwellChanged func(time.Duration)
 	onModeChanged      func(ink.ToolMode)
+	onCursorWarp       func(canvasX, canvasY float64) bool
+	onTextInputEnded   func()
 }
 
 // NewController creates a new dual-layer canvas Controller with its integrated ZoomBox.
@@ -239,6 +287,7 @@ func NewController(cfg Config) *Controller {
 	if eraserRadius <= 0 {
 		eraserRadius = DefaultEraserRadius
 	}
+	handwriteFontSize := ClampHandwriteFontSize(cfg.HandwriteFontSize)
 
 	snapCfg := ink.DefaultSnapConfig()
 	if cfg.SnapDwellDuration > 0 {
@@ -282,12 +331,18 @@ func NewController(cfg Config) *Controller {
 		shapeSnapping:      cfg.ShapeSnapping,
 		snapCfg:            snapCfg,
 		eraserRadius:       eraserRadius,
+		handwriteFontSize:  handwriteFontSize,
+		touchpadFilter:     touchpad.NewFilterSingleFinger(),
 		staticDirty:        true,
 		staticGen:          1,
 		dpiScale:           1.0,
 		lastBakeReason:     BakeInitial,
 		zoomBoxOpenSig:     ui.NewSignal(false),
 		drawModeSig:        ui.NewSignal(cfg.Mode != ink.ToolPassThrough),
+		modeSig:            ui.NewSignal(cfg.Mode),
+		textTypingSig:      ui.NewSignal(false),
+		textContentSig:     ui.NewSignal(""),
+		textAnchorSig:      ui.NewSignal(ink.Vec2{}),
 		localeSig:          localeSig,
 		isDark:             cfg.IsDark,
 		onDrawingChanged:   cfg.OnDrawingChanged,
@@ -296,6 +351,8 @@ func NewController(cfg Config) *Controller {
 		onZoomScaleChanged: cfg.OnZoomScaleChanged,
 		onZoomDwellChanged: cfg.OnZoomDwellChanged,
 		onModeChanged:      cfg.OnModeChanged,
+		onCursorWarp:       cfg.OnCursorWarp,
+		onTextInputEnded:   cfg.OnTextInputEnded,
 	}
 
 	c.zoom = NewZoomBox(ZoomBoxConfig{
@@ -315,6 +372,8 @@ func NewController(cfg Config) *Controller {
 		OnDwellChange:     c.handleZoomDwellChange,
 		OnHoverPad:        c.setPointerInPad,
 		OnClose:           c.handleZoomClosed,
+		OnCursorWarp:      cfg.OnCursorWarp,
+		SuppressMouse:     c.shouldSuppressRelativeMouse,
 	})
 
 	return c
@@ -365,8 +424,17 @@ func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
 	onDraw := c.onDrawingChanged
 	onHist := c.onHistoryChanged
 	onMode := c.onModeChanged
+	onWarp := c.onCursorWarp
 	c.mu.Unlock()
 
+	c.maybeWarpCursor(res, onWarp)
+	if mode != ink.ToolText && c.IsTypingText() {
+		c.CancelTextInput()
+	}
+	if mode == ink.ToolPassThrough || mode == ink.ToolText {
+		c.CancelTouchpad()
+	}
+	c.setModeSignal(mode)
 	c.setDrawModeSignal(mode != ink.ToolPassThrough)
 	c.zoom.SyncToolMode(mode)
 	if mode == ink.ToolPassThrough && c.zoom.Open() {
@@ -758,6 +826,10 @@ func (c *Controller) Redo() bool {
 
 // Clear clears all persistent and transient laser strokes and triggers a Static Layer rebake.
 func (c *Controller) Clear() bool {
+	if c.IsTypingText() {
+		c.CancelTextInput()
+	}
+	c.CancelTouchpad()
 	c.mu.Lock()
 	c.input.Cancel()
 	c.clearActivePreviewLocked()
@@ -825,6 +897,9 @@ func (c *Controller) HandleFocusLost() {
 	c.mu.Lock()
 	wasDrawing := c.input.IsDrawing()
 	res := c.input.OnFocusLost(now)
+	c.restoreMainTouchpadConfigLocked()
+	c.touchpadActive = false
+	c.touchpadFilter.Reset()
 	var bakedStatic, histChanged bool
 	if res.Action == ink.ActionStrokeEnd {
 		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
@@ -866,6 +941,12 @@ func (c *Controller) HandleKeyUp(e ui.KeyEvent) bool {
 func (c *Controller) HandleKeyDownAt(key ui.Key, repeat bool, now time.Time) bool {
 	if now.IsZero() {
 		now = time.Now()
+	}
+
+	// Never hijack keyboard events while the inline handwritten quick-type box is open
+	// so Windows Chinese IME composition and text editing work cleanly.
+	if c.IsTypingText() {
+		return false
 	}
 
 	// ZoomBox keyboard controls take priority when ZoomBox is open.
@@ -931,6 +1012,9 @@ func (c *Controller) HandleKeyUpAt(key ui.Key, now time.Time) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if c.IsTypingText() {
+		return false
+	}
 	keyName := mapHoldKeyName(key)
 	if keyName == "" {
 		return false
@@ -953,8 +1037,10 @@ func (c *Controller) HandleKeyUpAt(key ui.Key, now time.Time) bool {
 	bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer := c.applyInputResultLocked(res, wasDrawing, now)
 	onDraw := c.onDrawingChanged
 	onHist := c.onHistoryChanged
+	onWarp := c.onCursorWarp
 	c.mu.Unlock()
 
+	c.maybeWarpCursor(res, onWarp)
 	if needSnapTimer {
 		c.scheduleSnapTimer()
 	}
@@ -973,6 +1059,26 @@ func (c *Controller) HandleKeyUpAt(key ui.Key, now time.Time) bool {
 func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, button int, now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
+	}
+
+	c.mu.Lock()
+	suppress := c.shouldSuppressRelativeMouseLocked(now)
+	curMode := c.mode
+	c.mu.Unlock()
+	if suppress {
+		return
+	}
+
+	// In Handwrite Quick-Type mode (ToolText), clicking the canvas opens (or
+	// commits-then-opens) the floating IME inline text input at (x, y).
+	if curMode == ink.ToolText {
+		if kind == ui.PointerPress && button == 0 {
+			if c.IsTypingText() {
+				c.CommitTextInput()
+			}
+			c.BeginTextInput(x, y)
+		}
+		return
 	}
 
 	// While ZoomBox is open, clicking on the main canvas relocates the target anchor
@@ -998,6 +1104,7 @@ func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, but
 
 	wasDrawing := c.input.IsDrawing()
 	var bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer bool
+	var warpRes ink.InputResult
 
 	switch kind {
 	case ui.PointerMove:
@@ -1019,12 +1126,248 @@ func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, but
 				c.updateActivePreviewLocked()
 			}
 			res := c.input.OnMouseUp(now)
+			warpRes = res
 			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
 		}
 
 	case ui.PointerCancel:
 		res := c.input.OnFocusLost(now)
 		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+	}
+
+	onDraw := c.onDrawingChanged
+	onHist := c.onHistoryChanged
+	onWarp := c.onCursorWarp
+	c.mu.Unlock()
+
+	c.maybeWarpCursor(warpRes, onWarp)
+	if needSnapTimer {
+		c.scheduleSnapTimer()
+	}
+	if drawChanged && onDraw != nil {
+		onDraw(isNowDrawing)
+	}
+	if histChanged && onHist != nil {
+		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+	}
+	c.requestRepaint(bakedStatic, true)
+}
+
+// HandleTouchpadSample processes a normalized Precision Touchpad HID sample as
+// absolute-coordinate drawing tablet input, filtering out multi-finger/palm
+// gestures via FilterSingleFinger, mapping onto either the open ZoomBox pad or
+// the main canvas with optional aspect-ratio preservation, bypassing Sniper
+// Slowdown (exact 1:1 absolute coords), and suppressing relative OS mouse events
+// for TouchpadMouseSuppressWindow so Windows mouse emulation never fights drawing.
+func (c *Controller) HandleTouchpadSample(sample touchpad.Sample, info touchpad.DeviceInfo, target touchpad.MappingTarget, preserveAspect bool) {
+	ts := sample.Timestamp
+	if ts.IsZero() {
+		ts = c.now()
+		sample.Timestamp = ts
+	}
+
+	filtered, action := c.touchpadFilter.Process(sample)
+	if action == touchpad.FilterIgnore {
+		return
+	}
+
+	c.mu.Lock()
+	mode := c.mode
+	lw, lh := c.logicalW, c.logicalH
+	wasActive := c.touchpadActive
+	lockedTarget := c.touchpadStrokeTarget
+	c.lastTouchpadTime = ts
+	c.mu.Unlock()
+
+	if mode == ink.ToolPassThrough || mode == ink.ToolText {
+		if wasActive {
+			c.CancelTouchpad()
+		}
+		return
+	}
+
+	zoomOpen := c.zoom.Open()
+	padW, padH := c.zoom.PadSize()
+	canvasRect := touchpad.Rect{X: 0, Y: 0, W: lw, H: lh}
+	zoomBoxRect := touchpad.Rect{X: 0, Y: 0, W: padW, H: padH}
+	mapper := touchpad.NewMapper(target, preserveAspect, info)
+
+	switch action {
+	case touchpad.FilterDown:
+		x, y, resolved := mapper.MapToTarget(filtered.NormX, filtered.NormY, canvasRect, zoomBoxRect, zoomOpen)
+		if resolved == touchpad.MapToCanvas && canvasRect.Empty() {
+			return
+		}
+		if resolved == touchpad.MapToZoomBox && zoomBoxRect.Empty() {
+			return
+		}
+		c.mu.Lock()
+		c.touchpadActive = true
+		c.touchpadStrokeTarget = resolved
+		c.lastTouchpadTime = ts
+		c.mu.Unlock()
+
+		if resolved == touchpad.MapToZoomBox {
+			c.zoom.handleTouchpadAction(action, x, y, ts)
+		} else {
+			c.handleMainTouchpadAction(action, x, y, ts)
+		}
+
+	case touchpad.FilterMove:
+		if !wasActive {
+			return
+		}
+		if lockedTarget == touchpad.MapToZoomBox {
+			x, y := mapper.Map(filtered.NormX, filtered.NormY, zoomBoxRect)
+			c.zoom.handleTouchpadAction(action, x, y, ts)
+		} else {
+			if canvasRect.Empty() {
+				return
+			}
+			x, y := mapper.Map(filtered.NormX, filtered.NormY, canvasRect)
+			c.handleMainTouchpadAction(action, x, y, ts)
+		}
+
+	case touchpad.FilterUp:
+		c.mu.Lock()
+		c.touchpadActive = false
+		c.lastTouchpadTime = ts
+		c.mu.Unlock()
+		if !wasActive {
+			return
+		}
+		if lockedTarget == touchpad.MapToZoomBox {
+			x, y := mapper.Map(filtered.NormX, filtered.NormY, zoomBoxRect)
+			c.zoom.handleTouchpadAction(action, x, y, ts)
+		} else {
+			if canvasRect.Empty() {
+				c.handleMainTouchpadAction(touchpad.FilterCancel, 0, 0, ts)
+				return
+			}
+			x, y := mapper.Map(filtered.NormX, filtered.NormY, canvasRect)
+			c.handleMainTouchpadAction(action, x, y, ts)
+		}
+
+	case touchpad.FilterCancel:
+		c.mu.Lock()
+		c.touchpadActive = false
+		c.lastTouchpadTime = ts
+		c.mu.Unlock()
+		if !wasActive {
+			return
+		}
+		if lockedTarget == touchpad.MapToZoomBox {
+			c.zoom.handleTouchpadAction(action, 0, 0, ts)
+		} else {
+			c.handleMainTouchpadAction(action, 0, 0, ts)
+		}
+	}
+}
+
+// CancelTouchpad resets Precision Touchpad single-finger tracking, aborts any
+// in-progress touchpad stroke without committing stray ink, and clears relative
+// mouse suppression immediately.
+func (c *Controller) CancelTouchpad() {
+	c.touchpadFilter.Reset()
+
+	c.mu.Lock()
+	wasDrawingMain := c.touchpadDrawingMain
+	wasDrawing := c.input.IsDrawing()
+	c.touchpadActive = false
+	c.lastTouchpadTime = time.Time{}
+	if wasDrawingMain {
+		c.input.Cancel()
+		c.restoreMainTouchpadConfigLocked()
+		c.clearActivePreviewLocked()
+		c.cancelSnapTimerLocked()
+	}
+	onDraw := c.onDrawingChanged
+	c.mu.Unlock()
+
+	c.zoom.cancelTouchpadStroke()
+
+	if wasDrawingMain && wasDrawing && onDraw != nil {
+		onDraw(false)
+	}
+	if wasDrawingMain {
+		c.requestRepaint(false, true)
+	}
+}
+
+// TouchpadActive reports whether a Precision Touchpad primary writing finger is
+// currently active in contact.
+func (c *Controller) TouchpadActive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.touchpadActive
+}
+
+func (c *Controller) shouldSuppressRelativeMouse(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.shouldSuppressRelativeMouseLocked(now)
+}
+
+func (c *Controller) shouldSuppressRelativeMouseLocked(now time.Time) bool {
+	if c.touchpadActive {
+		return true
+	}
+	if !c.lastTouchpadTime.IsZero() && !now.IsZero() {
+		dt := now.Sub(c.lastTouchpadTime)
+		if dt >= 0 && dt < TouchpadMouseSuppressWindow {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) handleMainTouchpadAction(action touchpad.FilterAction, x, y float64, now time.Time) {
+	c.mu.Lock()
+	c.pointerInPad = false
+	if c.mode == ink.ToolPassThrough || c.mode == ink.ToolText {
+		c.restoreMainTouchpadConfigLocked()
+		c.mu.Unlock()
+		return
+	}
+
+	wasDrawing := c.input.IsDrawing()
+	var bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer bool
+
+	switch action {
+	case touchpad.FilterDown:
+		if !c.touchpadDrawingMain {
+			cfg := c.input.Config()
+			c.touchpadPrevMouseFallback = cfg.MouseFallbackEnabled
+			c.touchpadPrevSniper = cfg.SniperSlowdownEnabled
+			c.touchpadDrawingMain = true
+		}
+		c.input.SetMouseFallback(true)
+		c.input.SetSniperSlowdown(false)
+		// Align exact absolute canvas coordinates with zero residual hover offset.
+		c.input.OnCursorWarped(x, y)
+		res := c.input.OnMouseDown(now)
+		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+
+	case touchpad.FilterMove:
+		res := c.input.OnPointerMove(x, y, now)
+		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+
+	case touchpad.FilterUp:
+		moveRes := c.input.OnPointerMove(x, y, now)
+		if moveRes.Action == ink.ActionStrokeUpdate {
+			c.updateActivePreviewLocked()
+		}
+		res := c.input.OnMouseUp(now)
+		c.restoreMainTouchpadConfigLocked()
+		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+
+	case touchpad.FilterCancel:
+		c.input.Cancel()
+		c.restoreMainTouchpadConfigLocked()
+		c.clearActivePreviewLocked()
+		c.cancelSnapTimerLocked()
+		isNowDrawing = c.input.IsDrawing()
+		drawChanged = isNowDrawing != wasDrawing
 	}
 
 	onDraw := c.onDrawingChanged
@@ -1041,6 +1384,15 @@ func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, but
 		onHist(c.doc.CanUndo(), c.doc.CanRedo())
 	}
 	c.requestRepaint(bakedStatic, true)
+}
+
+func (c *Controller) restoreMainTouchpadConfigLocked() {
+	if !c.touchpadDrawingMain {
+		return
+	}
+	c.input.SetMouseFallback(c.touchpadPrevMouseFallback)
+	c.input.SetSniperSlowdown(c.touchpadPrevSniper)
+	c.touchpadDrawingMain = false
 }
 
 // EvaluateSnapDwell checks whether the current active stroke has dwelled >= 300ms
@@ -1121,10 +1473,14 @@ func (c *Controller) Mount(ctx *ui.Context) ui.Element {
 			Style(
 				style.Size(style.Fill, style.Fill),
 				style.Dynamic(func() style.Attr {
-					if c.drawModeSig.Get() {
+					switch c.modeSig.Get() {
+					case ink.ToolPassThrough:
+						return style.Cursor(style.CursorDefault)
+					case ink.ToolText:
+						return style.Cursor(style.CursorText)
+					default:
 						return style.Cursor(style.CursorNone)
 					}
-					return style.Cursor(style.CursorDefault)
 				}),
 			).
 			PassThrough(func() bool {
@@ -1152,6 +1508,11 @@ func (c *Controller) Mount(ctx *ui.Context) ui.Element {
 		// Layer 3: 2.5x Local Zoom Box overlay card positioned at bottom of screen.
 		ui.Show(c.zoomBoxOpenSig, func() {
 			c.zoom.MountOverlay(ctx)
+		})
+
+		// Layer 4: Floating inline IME-compatible Handwritten Quick-Type input box.
+		ui.Show(c.textTypingSig, func() {
+			c.mountTextInputOverlay(ctx)
 		})
 	})
 
@@ -1225,7 +1586,7 @@ func (c *Controller) drawStaticLayer(p *ui.Painter, r ui.Rect) {
 			c.bakedPhysW == pw &&
 			c.bakedPhysH == ph &&
 			math.Abs(c.bakedScale-scale) <= 1e-4 &&
-			(reason == BakePenUp || reason == BakeZoomCommit) &&
+			(reason == BakePenUp || reason == BakeZoomCommit || reason == BakeTextCommit) &&
 			len(strokes) >= len(c.bakedStrokeIDs) &&
 			strokeIDsMatchPrefix(c.bakedStrokeIDs, strokes)
 
@@ -1346,8 +1707,11 @@ func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 			c.drawZoomAnchorOverlay(p)
 		}
 
-		// 4. Visual nib crosshair in Draw Mode (hidden only while ZoomBox is open AND cursor is inside its pad).
-		if mode != ink.ToolPassThrough && hasCursor && (!inPad || !zoomOpen) {
+		// 3.5. Live handwritten quick-type preview (NonZero RGBA scratch bitmap).
+		c.drawHandwritePreview(p, float64(p.Scale()))
+
+		// 4. Visual nib crosshair in Draw Mode (hidden in PassThrough, ToolText, or while cursor is inside open ZoomBox pad).
+		if mode != ink.ToolPassThrough && mode != ink.ToolText && hasCursor && (!inPad || !zoomOpen) {
 			drawNibCrosshair(p, nib, mode, color, baseWidth, eraserRadius, isPenDown)
 		}
 	}
@@ -1618,18 +1982,29 @@ func (c *Controller) handleZoomClosed() {
 
 func (c *Controller) setDrawModeSignal(v bool) {
 	c.sigMu.Lock()
-	if c.drawModeSig != nil {
-		c.drawModeSig.Set(v)
-	}
+	sig := c.drawModeSig
 	c.sigMu.Unlock()
+	if sig != nil {
+		sig.Set(v)
+	}
+}
+
+func (c *Controller) setModeSignal(m ink.ToolMode) {
+	c.sigMu.Lock()
+	sig := c.modeSig
+	c.sigMu.Unlock()
+	if sig != nil {
+		sig.Set(m)
+	}
 }
 
 func (c *Controller) setZoomBoxOpenSignal(v bool) {
 	c.sigMu.Lock()
-	if c.zoomBoxOpenSig != nil {
-		c.zoomBoxOpenSig.Set(v)
-	}
+	sig := c.zoomBoxOpenSig
 	c.sigMu.Unlock()
+	if sig != nil {
+		sig.Set(v)
+	}
 }
 
 func (c *Controller) setPointerInPad(in bool) {
@@ -1693,6 +2068,17 @@ func (c *Controller) cancelSnapTimerLocked() {
 	}
 }
 
+func (c *Controller) maybeWarpCursor(res ink.InputResult, onWarp func(canvasX, canvasY float64) bool) {
+	if !res.NeedCursorWarp || onWarp == nil {
+		return
+	}
+	if onWarp(res.WarpPos.X, res.WarpPos.Y) {
+		c.mu.Lock()
+		c.input.OnCursorWarped(res.WarpPos.X, res.WarpPos.Y)
+		c.mu.Unlock()
+	}
+}
+
 func (c *Controller) notifyHistoryChanged() {
 	c.mu.Lock()
 	onHist := c.onHistoryChanged
@@ -1730,11 +2116,17 @@ func (c *Controller) requestRepaint(staticLayer, activeLayer bool) {
 // Hollow snapped shapes (Rect, Ellipse) have multiple contours and use ui.EvenOdd
 // fill rule so interior cutouts render crisply without seam artifacts.
 func BuildUIPath(subpaths [][][2]float64) *ui.Path {
+	return BuildUIPathWithFillRule(subpaths, len(subpaths) > 1)
+}
+
+// BuildUIPathWithFillRule converts one or more closed outline contours into a MyGo
+// GPU ui.Path with explicit EvenOdd vs NonZero winding selection.
+func BuildUIPathWithFillRule(subpaths [][][2]float64, evenOdd bool) *ui.Path {
 	if len(subpaths) == 0 {
 		return nil
 	}
 	path := &ui.Path{}
-	if len(subpaths) > 1 {
+	if evenOdd {
 		path.FillRule(ui.EvenOdd)
 	}
 	added := false
@@ -1763,7 +2155,7 @@ func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul float64) {
 	if len(subpaths) == 0 {
 		return
 	}
-	path := BuildUIPath(subpaths)
+	path := BuildUIPathWithFillRule(subpaths, st.UsesEvenOdd())
 	if path == nil {
 		return
 	}

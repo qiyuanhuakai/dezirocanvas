@@ -677,3 +677,123 @@ func TestMountedBeautifyPenUpBaking(t *testing.T) {
 		t.Fatalf("expected beautified L-stroke legs rendered on Static Layer, got horiz=%d vert=%d", horiz, vert)
 	}
 }
+
+// TestMountedZoomBoxSniperKeyUpCursorWarpTranslation verifies that releasing a
+// Hold-to-Draw trigger key after a sniper-slowed stroke inside the mounted
+// ZoomBox pad translates the pad-local pen-up nib into exact window-space
+// coordinates for OnCursorWarp, keeps zero cursor jump, and handles both
+// warp=true (OnCursorWarped) and warp=false (smooth hover bleed-off).
+func TestMountedZoomBoxSniperKeyUpCursorWarpTranslation(t *testing.T) {
+	runCase := func(t *testing.T, warpSucceeds bool) {
+		var warpCalls []ink.Vec2
+		ctrl := NewController(Config{
+			Mode:           ink.ToolPen,
+			HoldToDraw:     true,
+			HoldKey:        ink.HoldKeySpace,
+			SniperSlowdown: boolPtr(true),
+			PrecisionScale: 0.50,
+			Smoothing:      0.5,
+			ZoomScale:      2.5,
+			ZoomPadWidth:   440,
+			ZoomPadHeight:  160,
+			MouseFallback:  boolPtr(true),
+			OnCursorWarp: func(x, y float64) bool {
+				warpCalls = append(warpCalls, ink.Vec2{X: x, Y: y})
+				return warpSucceeds
+			},
+		})
+
+		clock := time.Date(2026, 12, 19, 15, 45, 0, 0, time.UTC)
+		ctrl.nowFunc = func() time.Time { return clock }
+		ctrl.ZoomBox().nowFunc = func() time.Time { return clock }
+
+		tester := ui.NewTester(func() {
+			ctrl.Mount(ui.Current())
+		}, 1000, 700)
+		defer tester.Close()
+
+		ctrl.SetZoomBoxOpen(true)
+		tester.Frame()
+
+		ctrl.ZoomBox().mu.Lock()
+		padRect := ctrl.ZoomBox().padRect
+		ctrl.ZoomBox().mu.Unlock()
+		if padRect.W <= 0 || padRect.H <= 0 {
+			t.Fatalf("expected ZoomBox drawPad to capture non-empty padRect, got %+v", padRect)
+		}
+
+		// Hover inside ZoomBox pad and perform a sniper-slowed Space Hold-to-Draw stroke.
+		startWinX := padRect.X + 40
+		startWinY := padRect.Y + padRect.H*0.5
+		tester.MoveTo(ui.Point{X: startWinX, Y: startWinY})
+		tester.Frame()
+
+		clock = clock.Add(16 * time.Millisecond)
+		if !ctrl.HandleKeyDownAt(ui.KeySpace, false, clock) {
+			t.Fatalf("expected Space keydown routed into ZoomBox")
+		}
+		for i := 1; i <= 10; i++ {
+			clock = clock.Add(16 * time.Millisecond)
+			tester.MoveTo(ui.Point{X: startWinX + float32(i*24), Y: startWinY})
+			tester.Frame()
+		}
+
+		ctrl.ZoomBox().mu.Lock()
+		localNibBefore, hasNib := ctrl.ZoomBox().input.NibPosition()
+		ctrl.ZoomBox().mu.Unlock()
+		if !hasNib {
+			t.Fatalf("expected ZoomBox nib position before key-up")
+		}
+
+		// Release Space -> OnCursorWarp must receive window-space (padRect.X + localNib.X, padRect.Y + localNib.Y).
+		clock = clock.Add(16 * time.Millisecond)
+		if !ctrl.HandleKeyUpAt(ui.KeySpace, clock) {
+			t.Fatalf("expected Space keyup handled by ZoomBox")
+		}
+		if len(warpCalls) != 1 {
+			t.Fatalf("expected 1 OnCursorWarp call from ZoomBox sniper release, got %d", len(warpCalls))
+		}
+		wantWinX := float64(padRect.X) + localNibBefore.X
+		wantWinY := float64(padRect.Y) + localNibBefore.Y
+		if math.Hypot(warpCalls[0].X-wantWinX, warpCalls[0].Y-wantWinY) > 1.0 {
+			t.Fatalf("expected window-space warp (%.2f, %.2f) = padOrigin(%.1f, %.1f) + localNib(%.2f, %.2f), got (%.2f, %.2f)",
+				wantWinX, wantWinY, padRect.X, padRect.Y, localNibBefore.X, localNibBefore.Y, warpCalls[0].X, warpCalls[0].Y)
+		}
+
+		ctrl.ZoomBox().mu.Lock()
+		localNibAfter, _ := ctrl.ZoomBox().input.NibPosition()
+		offsetAfter := ctrl.ZoomBox().input.HoverOffset()
+		ctrl.ZoomBox().mu.Unlock()
+
+		// Zero jump in both warp=true and warp=false modes!
+		if localNibAfter.Dist(localNibBefore) > 0.5 {
+			t.Fatalf("ZoomBox nib jumped on key-up (warp=%v): before=%+v after=%+v", warpSucceeds, localNibBefore, localNibAfter)
+		}
+
+		if warpSucceeds {
+			if offsetAfter.Len() > 1e-6 {
+				t.Fatalf("expected zero ZoomBox HoverOffset after successful warp, got %+v", offsetAfter)
+			}
+			// Simulate OS delivering warped pointer event at window coordinates -> zero jump, zero feedback warp.
+			clock = clock.Add(16 * time.Millisecond)
+			tester.MoveTo(ui.Point{X: float32(warpCalls[0].X), Y: float32(warpCalls[0].Y)})
+			tester.Frame()
+			if len(warpCalls) != 1 {
+				t.Fatalf("unexpected feedback warp on ZoomBox warped pointer echo: count=%d", len(warpCalls))
+			}
+			ctrl.ZoomBox().mu.Lock()
+			localNibEcho, _ := ctrl.ZoomBox().input.NibPosition()
+			ctrl.ZoomBox().mu.Unlock()
+			if localNibEcho.Dist(localNibBefore) > 1.0 {
+				t.Fatalf("ZoomBox nib jumped after OS warp echo: before=%+v echo=%+v", localNibBefore, localNibEcho)
+			}
+		} else {
+			if offsetAfter.Len() < 50 {
+				t.Fatalf("expected retained ZoomBox HoverOffset when warp returns false, got %.2f", offsetAfter.Len())
+			}
+		}
+	}
+
+	t.Run("warp_true", func(t *testing.T) { runCase(t, true) })
+	t.Run("warp_false", func(t *testing.T) { runCase(t, false) })
+}

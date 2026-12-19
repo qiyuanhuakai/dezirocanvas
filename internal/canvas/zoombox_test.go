@@ -186,16 +186,163 @@ func TestZoomBoxAnchorLineWrapAndManualRelocation(t *testing.T) {
 		t.Fatalf("expected commit 1 to advance rightward on line 1, got (%.2f, %.2f)", a1.X, a1.Y)
 	}
 
-	// Commit 2: another wide stroke -> nextX + 200 > 570 -> MUST wrap to next line at X=lineStartX (100), Y=100+60+15=175!
+	// Commit 2: another wide stroke -> nextX + 200 > 570 -> MUST wrap to next line at X=lineStartX (100),
+	// advancing vertically by clamp(lineMaxH, boxH*0.65, boxH) + lineSpacing = 60*0.65 + 15 = 54 -> Y=154.
 	t2 := writeZoomStroke(z, 10, 75, 450, 75, t1.Add(50*time.Millisecond))
 	z.Commit(t2.Add(10 * time.Millisecond))
 	a2 := z.Anchor()
 	if math.Abs(a2.X-100) > 1e-6 {
 		t.Fatalf("expected line wrap to restore lineStartX=100, got %.2f", a2.X)
 	}
-	if math.Abs(a2.Y-175) > 1e-6 {
-		t.Fatalf("expected line wrap Y=175 (100 + 60 + 15), got %.2f", a2.Y)
+	wantY := 100 + 60*0.65 + 15
+	if math.Abs(a2.Y-wantY) > 1e-6 {
+		t.Fatalf("expected line wrap Y=%.2f (100 + 60*0.65 + 15), got %.2f", wantY, a2.Y)
 	}
+}
+
+func TestZoomBoxCompactAutoAdvanceNoDoubleGap(t *testing.T) {
+	t.Run("center-pad consecutive characters have tight natural gap without double-gap", func(t *testing.T) {
+		z := NewZoomBox(ZoomBoxConfig{
+			Scale:     2.5,
+			PadWidth:  560, // 224px on main canvas
+			PadHeight: 180, // 72px on main canvas
+		})
+		z.SetViewportSize(1920, 1080)
+		z.SetOpen(true)
+		z.SetAnchor(200, 300)
+
+		t0 := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+
+		// Write character 1 comfortably in the CENTER of the 560px pad (x=200..320 -> 48px wide on canvas).
+		t1 := writeZoomStroke(z, 200, 40, 320, 40, t0)
+		t1 = writeZoomStroke(z, 260, 40, 260, 140, t1.Add(30*time.Millisecond))
+
+		// Ghost preview must match committed stroke placement 1:1.
+		previews := z.PreviewCanvasStrokes()
+		if len(previews) != 2 {
+			t.Fatalf("expected 2 ghost preview strokes, got %d", len(previews))
+		}
+		previewBounds := previews[0].Bounds.Union(previews[1].Bounds)
+
+		c1 := z.Commit(t1.Add(20 * time.Millisecond))
+		if len(c1) != 2 {
+			t.Fatalf("expected 2 committed strokes for char 1, got %d", len(c1))
+		}
+		b1 := c1[0].Bounds.Union(c1[1].Bounds)
+		if math.Abs(b1.MinX-previewBounds.MinX) > 1e-6 || math.Abs(b1.MaxX-previewBounds.MaxX) > 1e-6 ||
+			math.Abs(b1.MinY-previewBounds.MinY) > 1e-6 || math.Abs(b1.MaxY-previewBounds.MaxY) > 1e-6 {
+			t.Fatalf("committed bounds %+v diverged from ghost preview bounds %+v", b1, previewBounds)
+		}
+
+		// Anchor must advance by compact actual ink width + DefaultZoomAdvanceGap (~51.5 + 6 ≈ 57.5px),
+		// NOT by (b1.MaxX - anchor.X) which would include the 80px empty left pad margin!
+		a1 := z.Anchor()
+		advance := a1.X - 200
+		wantAdvance := b1.Width() + DefaultZoomAdvanceGap
+		if math.Abs(advance-wantAdvance) > 1e-6 {
+			t.Fatalf("expected anchor advance %.2f (ink width %.2f + gap %.2f), got %.2f",
+				wantAdvance, b1.Width(), DefaultZoomAdvanceGap, advance)
+		}
+		if advance > 75 {
+			t.Fatalf("center-pad advance jumped too far: %.2fpx (expected compact <= 75px)", advance)
+		}
+
+		// Write character 2 in the SAME comfortable center spot (x=200..320).
+		t2 := writeZoomStroke(z, 200, 40, 320, 40, t1.Add(100*time.Millisecond))
+		t2 = writeZoomStroke(z, 260, 40, 260, 140, t2.Add(30*time.Millisecond))
+		c2 := z.Commit(t2.Add(20 * time.Millisecond))
+		b2 := c2[0].Bounds.Union(c2[1].Bounds)
+
+		// Gap between char 1 right ink edge and char 2 left ink edge must equal DefaultZoomAdvanceGap (~6px),
+		// proving zero double-gap!
+		interCharGap := b2.MinX - b1.MaxX
+		if math.Abs(interCharGap-DefaultZoomAdvanceGap) > 1.5 {
+			t.Fatalf("expected tight ~%.1fpx gap between center-pad chars, got %.2fpx (b1=%+v, b2=%+v)",
+				DefaultZoomAdvanceGap, interCharGap, b1, b2)
+		}
+	})
+
+	t.Run("left-aligned consecutive characters have identical tight gap", func(t *testing.T) {
+		z := NewZoomBox(ZoomBoxConfig{
+			Scale:     2.5,
+			PadWidth:  560,
+			PadHeight: 180,
+		})
+		z.SetViewportSize(1920, 1080)
+		z.SetOpen(true)
+		z.SetAnchor(150, 250)
+
+		t0 := time.Date(2026, 12, 19, 15, 2, 0, 0, time.UTC)
+
+		// Char 1 near left edge (x=20..120 -> 40px on canvas).
+		t1 := writeZoomStroke(z, 20, 50, 120, 50, t0)
+		c1 := z.Commit(t1.Add(20 * time.Millisecond))
+		b1 := c1[0].Bounds
+
+		// Char 2 near left edge (x=20..120).
+		t2 := writeZoomStroke(z, 20, 50, 120, 50, t1.Add(80*time.Millisecond))
+		c2 := z.Commit(t2.Add(20 * time.Millisecond))
+		b2 := c2[0].Bounds
+
+		interCharGap := b2.MinX - b1.MaxX
+		if math.Abs(interCharGap-DefaultZoomAdvanceGap) > 1.5 {
+			t.Fatalf("expected tight ~%.1fpx gap between left-aligned chars, got %.2fpx", DefaultZoomAdvanceGap, interCharGap)
+		}
+	})
+
+	t.Run("narrow stroke or punctuation does not jump by excessive minimum stride", func(t *testing.T) {
+		z := NewZoomBox(ZoomBoxConfig{
+			Scale:     1.5, // previously boxW*0.25 forced a huge 93px minimum jump!
+			PadWidth:  560,
+			PadHeight: 180,
+		})
+		z.SetViewportSize(1920, 1080)
+		z.SetOpen(true)
+		z.SetAnchor(100, 200)
+
+		t0 := time.Date(2026, 12, 19, 15, 4, 0, 0, time.UTC)
+		// Narrow vertical stroke "1" at x=200 (only ~4px wide on canvas).
+		t1 := writeZoomStroke(z, 200, 40, 200, 130, t0)
+		z.Commit(t1.Add(20 * time.Millisecond))
+
+		advance := z.Anchor().X - 100
+		if advance < DefaultZoomMinAdvanceStep+DefaultZoomAdvanceGap-1e-6 || advance > 25 {
+			t.Fatalf("expected compact narrow-stroke advance in [%.1f, 25]px, got %.2fpx",
+				DefaultZoomMinAdvanceStep+DefaultZoomAdvanceGap, advance)
+		}
+	})
+
+	t.Run("vertical line wrap uses tallest ink height on line for comfortable spacing", func(t *testing.T) {
+		z := NewZoomBox(ZoomBoxConfig{
+			Scale:     2.5,
+			PadWidth:  560, // boxW = 224
+			PadHeight: 180, // boxH = 72
+			Margin:    32,
+		})
+		z.SetViewportSize(560, 600) // right wrap threshold: nextX + 224 > 528 -> nextX > 304
+		z.SetOpen(true)
+		z.SetAnchor(100, 120)
+
+		t0 := time.Date(2026, 12, 19, 15, 6, 0, 0, time.UTC)
+		// Tall character (y=20..160 -> 56px tall on canvas, > 72*0.65=46.8px) spanning wide across pad.
+		t1 := writeZoomStroke(z, 20, 20, 460, 160, t0)
+		c1 := z.Commit(t1.Add(20 * time.Millisecond))
+		h1 := c1[0].Bounds.Height()
+
+		// Second commit triggers line wrap.
+		t2 := writeZoomStroke(z, 20, 80, 420, 80, t1.Add(60*time.Millisecond))
+		z.Commit(t2.Add(20 * time.Millisecond))
+
+		a2 := z.Anchor()
+		if math.Abs(a2.X-100) > 1e-6 {
+			t.Fatalf("expected wrapped X=100, got %.2f", a2.X)
+		}
+		wantY := 120 + math.Min(h1, 72) + DefaultZoomLineSpacing
+		if math.Abs(a2.Y-wantY) > 1e-6 {
+			t.Fatalf("expected wrapped Y=%.2f (120 + %.2f + %.2f), got %.2f",
+				wantY, math.Min(h1, 72), DefaultZoomLineSpacing, a2.Y)
+		}
+	})
 }
 
 func TestZoomBoxEnterEscAndMainCanvasAnchorClick(t *testing.T) {

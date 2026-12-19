@@ -35,12 +35,33 @@ func (z *polygonRasterizer) reset(w, h int) {
 // rasterizeStroke composites a single ink.Stroke directly onto dst (a
 // premultiplied RGBA backing buffer of physical pixels) scaled by dpiScale.
 // Only pixels within the stroke's tight physical bounding box are touched.
+// Winding rule is selected by st.UsesEvenOdd() so hollow snapped rings use
+// EvenOdd while solid strokes and ToolText handwritten glyphs use NonZero
+// (preventing white holes at overlapping CJK stroke crossings).
 func (z *polygonRasterizer) rasterizeStroke(dst *image.RGBA, st *ink.Stroke, dpiScale float64, alphaMul float64) {
 	if dst == nil || st == nil || alphaMul <= 0 {
 		return
 	}
 	subpaths := st.Subpaths()
 	if len(subpaths) == 0 {
+		return
+	}
+	z.rasterizeContours(dst, subpaths, st.Style.EffectiveColor(), dpiScale, alphaMul, st.UsesEvenOdd(), 0, 0)
+}
+
+// rasterizeContours composites closed polygon contours directly onto dst (a
+// premultiplied RGBA buffer of physical pixels) scaled by dpiScale, with
+// logical origin (originX, originY) mapped to dst pixel (0, 0).
+func (z *polygonRasterizer) rasterizeContours(
+	dst *image.RGBA,
+	subpaths [][][2]float64,
+	rgba uint32,
+	dpiScale float64,
+	alphaMul float64,
+	evenOdd bool,
+	originX, originY float64,
+) {
+	if dst == nil || len(subpaths) == 0 || alphaMul <= 0 {
 		return
 	}
 	if dpiScale <= 0 {
@@ -69,8 +90,8 @@ func (z *polygonRasterizer) rasterizeStroke(dst *image.RGBA, st *ink.Stroke, dpi
 			if math.IsNaN(pt[0]) || math.IsInf(pt[0], 0) || math.IsNaN(pt[1]) || math.IsInf(pt[1], 0) {
 				continue
 			}
-			px := pt[0] * dpiScale
-			py := pt[1] * dpiScale
+			px := (pt[0] - originX) * dpiScale
+			py := (pt[1] - originY) * dpiScale
 			if px < minX {
 				minX = px
 			}
@@ -124,12 +145,12 @@ func (z *polygonRasterizer) rasterizeStroke(dst *image.RGBA, st *ink.Stroke, dpi
 		if len(pts) < 3 {
 			continue
 		}
-		firstX := float32(pts[0][0])*s - ox
-		firstY := float32(pts[0][1])*s - oy
+		firstX := float32(pts[0][0]-originX)*s - ox
+		firstY := float32(pts[0][1]-originY)*s - oy
 		prevX, prevY := firstX, firstY
 		for i := 1; i < len(pts); i++ {
-			nx := float32(pts[i][0])*s - ox
-			ny := float32(pts[i][1])*s - oy
+			nx := float32(pts[i][0]-originX)*s - ox
+			ny := float32(pts[i][1]-originY)*s - oy
 			if !isFinite32(nx) || !isFinite32(ny) {
 				continue
 			}
@@ -142,7 +163,7 @@ func (z *polygonRasterizer) rasterizeStroke(dst *image.RGBA, st *ink.Stroke, dpi
 	}
 
 	// Composite premultiplied SrcOver directly into dst.
-	r8, g8, b8, a8 := ink.UnpackRGBA(st.Style.EffectiveColor())
+	r8, g8, b8, a8 := ink.UnpackRGBA(rgba)
 	baseAlpha := (float32(a8) / 255.0) * float32(clampFloat(alphaMul, 0, 1))
 	if baseAlpha <= 0 {
 		return
@@ -150,7 +171,6 @@ func (z *polygonRasterizer) rasterizeStroke(dst *image.RGBA, st *ink.Stroke, dpi
 	srcR := float32(r8) / 255.0
 	srcG := float32(g8) / 255.0
 	srcB := float32(b8) / 255.0
-	evenOdd := len(subpaths) > 1
 
 	for rowIdx := 0; rowIdx < bh; rowIdx++ {
 		var acc float32

@@ -661,3 +661,178 @@ func TestHandwritingFeelControlsPredictionBeautifyAndSniper(t *testing.T) {
 	}
 }
 
+func TestSniperKeyUpZeroJumpWithOnCursorWarp(t *testing.T) {
+	t.Run("OnCursorWarp returning true syncs rawCursor with zero jump and zero feedback loop", func(t *testing.T) {
+		var warpCalls []ink.Vec2
+		ctrl := NewController(Config{
+			Mode:           ink.ToolPen,
+			HoldToDraw:     true,
+			HoldKey:        ink.HoldKeySpace,
+			SniperSlowdown: boolPtr(true),
+			PrecisionScale: 0.50,
+			Smoothing:      0.5,
+			MouseFallback:  boolPtr(true),
+			OnCursorWarp: func(x, y float64) bool {
+				warpCalls = append(warpCalls, ink.Vec2{X: x, Y: y})
+				return true
+			},
+		})
+
+		t0 := time.Date(2026, 12, 19, 15, 30, 0, 0, time.UTC)
+		ctrl.HandlePointerAt(ui.PointerMove, 100, 200, 0, t0)
+		ctrl.HandleKeyDownAt(ui.KeySpace, false, t0.Add(16*time.Millisecond))
+
+		tCur := t0.Add(16 * time.Millisecond)
+		for i := 1; i <= 10; i++ {
+			tCur = tCur.Add(16 * time.Millisecond)
+			ctrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*20, 200, 0, tCur)
+		}
+		nibBeforeRelease, ok := ctrl.NibPosition()
+		if !ok {
+			t.Fatalf("expected NibPosition before key-up")
+		}
+		// Raw moved 100 -> 300; at 0.50x sniper scale nib must be near ~200 (well behind 300).
+		if nibBeforeRelease.X > 225 {
+			t.Fatalf("expected sniper nib well behind raw cursor 300, got %.2f", nibBeforeRelease.X)
+		}
+
+		// Release Space -> must invoke OnCursorWarp at exact pen-up nib with ZERO jump.
+		tUp := tCur.Add(16 * time.Millisecond)
+		if !ctrl.HandleKeyUpAt(ui.KeySpace, tUp) {
+			t.Fatalf("expected Space key-up handled")
+		}
+		if len(warpCalls) != 1 {
+			t.Fatalf("expected exactly 1 OnCursorWarp call, got %d", len(warpCalls))
+		}
+		warpPt := warpCalls[0]
+		if warpPt.Dist(nibBeforeRelease) > 1.0 {
+			t.Fatalf("expected warp target %+v to match pen-up nib %+v", warpPt, nibBeforeRelease)
+		}
+
+		nibAfterRelease, _ := ctrl.NibPosition()
+		if nibAfterRelease.Dist(nibBeforeRelease) > 0.5 {
+			t.Fatalf("cursor jumped on key-up: before=%+v after=%+v", nibBeforeRelease, nibAfterRelease)
+		}
+
+		ctrl.mu.Lock()
+		offset := ctrl.input.HoverOffset()
+		rawAfter, _ := ctrl.input.RawCursorPosition()
+		ctrl.mu.Unlock()
+		if offset.Len() > 1e-6 {
+			t.Fatalf("expected zero HoverOffset after successful OnCursorWarp, got %+v", offset)
+		}
+		if rawAfter.Dist(warpPt) > 1e-6 {
+			t.Fatalf("expected rawCursor synced to warp target %+v, got %+v", warpPt, rawAfter)
+		}
+
+		// Synthetic OS PointerMove arriving at the warped coordinate must cause ZERO jump and ZERO feedback loop.
+		ctrl.HandlePointerAt(ui.PointerMove, warpPt.X, warpPt.Y, 0, tUp.Add(16*time.Millisecond))
+		if len(warpCalls) != 1 {
+			t.Fatalf("unexpected feedback warp call on synthetic OS move: count=%d", len(warpCalls))
+		}
+		nibAfterEcho, _ := ctrl.NibPosition()
+		if nibAfterEcho.Dist(warpPt) > 0.5 {
+			t.Fatalf("cursor jumped on warped OS pointer echo: nib=%+v warp=%+v", nibAfterEcho, warpPt)
+		}
+
+		// Subsequent normal hover move advances smoothly 1:1 from warpPt.
+		ctrl.HandlePointerAt(ui.PointerMove, warpPt.X+20, warpPt.Y, 0, tUp.Add(32*time.Millisecond))
+		nibNext, _ := ctrl.NibPosition()
+		if nibNext.X <= warpPt.X || nibNext.X > warpPt.X+21 {
+			t.Fatalf("expected smooth 1:1 hover after warp from %.2f to %.2f, got %.2f", warpPt.X, warpPt.X+20, nibNext.X)
+		}
+	})
+
+	t.Run("OnCursorWarp returning false falls back to smooth zero-jump hover bleed-off", func(t *testing.T) {
+		warpCount := 0
+		ctrl := NewController(Config{
+			Mode:           ink.ToolPen,
+			HoldToDraw:     true,
+			HoldKey:        ink.HoldKeySpace,
+			SniperSlowdown: boolPtr(true),
+			PrecisionScale: 0.50,
+			Smoothing:      0.5,
+			MouseFallback:  boolPtr(true),
+			OnCursorWarp: func(x, y float64) bool {
+				warpCount++
+				return false
+			},
+		})
+
+		t0 := time.Date(2026, 12, 19, 15, 35, 0, 0, time.UTC)
+		ctrl.HandlePointerAt(ui.PointerMove, 100, 200, 0, t0)
+		ctrl.HandleKeyDownAt(ui.KeySpace, false, t0.Add(16*time.Millisecond))
+
+		tCur := t0.Add(16 * time.Millisecond)
+		for i := 1; i <= 10; i++ {
+			tCur = tCur.Add(16 * time.Millisecond)
+			ctrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*20, 200, 0, tCur)
+		}
+		nibBeforeRelease, _ := ctrl.NibPosition()
+
+		tUp := tCur.Add(16 * time.Millisecond)
+		ctrl.HandleKeyUpAt(ui.KeySpace, tUp)
+		if warpCount != 1 {
+			t.Fatalf("expected 1 OnCursorWarp attempt, got %d", warpCount)
+		}
+
+		// ZERO jump on key-up even when OS cursor warp returns false!
+		nibAfterRelease, _ := ctrl.NibPosition()
+		if nibAfterRelease.Dist(nibBeforeRelease) > 0.5 {
+			t.Fatalf("cursor jumped when OnCursorWarp returned false: before=%+v after=%+v", nibBeforeRelease, nibAfterRelease)
+		}
+
+		ctrl.mu.Lock()
+		initOffsetLen := ctrl.input.HoverOffset().Len()
+		ctrl.mu.Unlock()
+		if initOffsetLen < 50 {
+			t.Fatalf("expected non-zero retained HoverOffset when warp declined, got %.2f", initOffsetLen)
+		}
+
+		// Subsequent gentle hover moves bleed off HoverOffset smoothly without jumping.
+		prevNib := nibAfterRelease
+		for i := 1; i <= 12; i++ {
+			tUp = tUp.Add(16 * time.Millisecond)
+			ctrl.HandlePointerAt(ui.PointerMove, 300+float64(i)*10, 200, 0, tUp)
+			curNib, _ := ctrl.NibPosition()
+			step := curNib.Dist(prevNib)
+			if step > 25 {
+				t.Fatalf("unexpected jump of %.2fpx during hover bleed-off at step %d", step, i)
+			}
+			prevNib = curNib
+		}
+		ctrl.mu.Lock()
+		finalOffsetLen := ctrl.input.HoverOffset().Len()
+		ctrl.mu.Unlock()
+		if finalOffsetLen >= initOffsetLen {
+			t.Fatalf("expected HoverOffset to bleed off during hover (init=%.2f, final=%.2f)", initOffsetLen, finalOffsetLen)
+		}
+	})
+
+	t.Run("HandleFocusLost does not warp OS cursor", func(t *testing.T) {
+		warpCount := 0
+		ctrl := NewController(Config{
+			Mode:           ink.ToolPen,
+			HoldToDraw:     true,
+			HoldKey:        ink.HoldKeySpace,
+			SniperSlowdown: boolPtr(true),
+			PrecisionScale: 0.50,
+			MouseFallback:  boolPtr(true),
+			OnCursorWarp: func(x, y float64) bool {
+				warpCount++
+				return true
+			},
+		})
+
+		t0 := time.Date(2026, 12, 19, 15, 40, 0, 0, time.UTC)
+		ctrl.HandlePointerAt(ui.PointerMove, 100, 200, 0, t0)
+		ctrl.HandleKeyDownAt(ui.KeySpace, false, t0.Add(16*time.Millisecond))
+		ctrl.HandlePointerAt(ui.PointerMove, 260, 200, 0, t0.Add(32*time.Millisecond))
+		ctrl.HandleFocusLost()
+
+		if warpCount != 0 {
+			t.Fatalf("HandleFocusLost must not warp OS cursor into another app, got %d warp calls", warpCount)
+		}
+	})
+}
+
