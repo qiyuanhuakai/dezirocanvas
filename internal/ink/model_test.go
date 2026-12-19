@@ -289,3 +289,110 @@ func TestDocumentConcurrency(t *testing.T) {
 		t.Fatalf("expected 100 persistent strokes, got %d", doc.Count())
 	}
 }
+
+func TestToolTextBuildStrokeHitTestWindingAndDocumentLifecycle(t *testing.T) {
+	if ToolText.String() != "text" {
+		t.Fatalf("ToolText.String() = %q, want %q", ToolText.String(), "text")
+	}
+	if ToolText.IsDrawingTool() {
+		t.Fatal("ToolText.IsDrawingTool() must be false")
+	}
+	if !ToolText.IsTextTool() {
+		t.Fatal("ToolText.IsTextTool() must be true")
+	}
+	if ToolPen.IsTextTool() || ToolEraser.IsTextTool() || ToolPassThrough.IsTextTool() {
+		t.Fatal("non-text modes must report IsTextTool() == false")
+	}
+
+	// Simulate 3 glyph contours across two characters (e.g. "你好" at x=100..180, y=50..90).
+	contours := [][][2]float64{
+		{{100, 50}, {120, 50}, {120, 90}, {100, 90}},
+		{{105, 65}, {125, 65}, {125, 75}, {105, 75}}, // overlapping crossing stroke
+		{{160, 50}, {180, 50}, {180, 90}, {160, 90}}, // second character (contour #3!)
+	}
+	meta := &TextAnnotation{
+		Content:  "你好",
+		AnchorX:  100,
+		AnchorY:  82,
+		FontSize: 32,
+		Seed:     42,
+	}
+	style := DefaultPenStyle()
+	style.Color = RGB(0x1D, 0x35, 0x57)
+
+	s := BuildTextStroke(contours, EmptyRect(), style, meta)
+	if s.Style.Mode != ToolText {
+		t.Fatalf("BuildTextStroke should normalize Style.Mode to ToolText, got %v", s.Style.Mode)
+	}
+	if s.UsesEvenOdd() {
+		t.Fatal("ToolText stroke MUST use NonZero fill (UsesEvenOdd() == false) so overlapping CJK strokes do not punch holes")
+	}
+	if len(s.Subpaths()) != 3 {
+		t.Fatalf("expected 3 subpaths, got %d", len(s.Subpaths()))
+	}
+	if s.CreatedAt.IsZero() || s.FinishedAt.IsZero() {
+		t.Fatal("BuildTextStroke must populate CreatedAt and FinishedAt")
+	}
+	if s.Bounds != (Rect{MinX: 100, MinY: 50, MaxX: 180, MaxY: 90}) {
+		t.Fatalf("unexpected computed Bounds: %+v", s.Bounds)
+	}
+
+	// Deep copy check: mutating source slices/meta must not affect the built stroke.
+	contours[0][0][0] = 9999
+	meta.Content = "mutated"
+	if s.Contours[0][0][0] != 100 || s.Text == nil || s.Text.Content != "你好" {
+		t.Fatalf("BuildTextStroke must deep-copy contours and metadata")
+	}
+
+	// Clone & Transform checks.
+	cp := s.Clone()
+	cp.Text.Content = "clone"
+	if s.Text.Content != "你好" {
+		t.Fatal("Stroke.Clone() must deep-copy TextAnnotation")
+	}
+	tx := s.Transform(0.5, 0.5, 10, 20)
+	if tx.Style.Mode != ToolText || tx.UsesEvenOdd() || tx.Text == nil || tx.Text.FontSize != 16 {
+		t.Fatalf("Stroke.Transform() on ToolText unexpected: mode=%v evenOdd=%v text=%+v", tx.Style.Mode, tx.UsesEvenOdd(), tx.Text)
+	}
+	if math.Abs(tx.Bounds.MinX-60) > 1e-6 || math.Abs(tx.Bounds.MaxX-100) > 1e-6 {
+		t.Fatalf("unexpected transformed text bounds: %+v", tx.Bounds)
+	}
+
+	// Compare UsesEvenOdd against hollow snapped rectangle (must remain true).
+	hollowRect := BuildStroke(
+		[]RawPoint{{X: 0, Y: 0, T: time.Now()}, {X: 100, Y: 100, T: time.Now()}},
+		DefaultPenStyle(),
+		&SnappedShape{Kind: ShapeRect, Rect: Rect{MinX: 0, MinY: 0, MaxX: 100, MaxY: 100}},
+	)
+	if !hollowRect.UsesEvenOdd() {
+		t.Fatal("hollow snapped rectangle must still report UsesEvenOdd() == true")
+	}
+
+	// HitTest must hit contour #3 (second character), hit edges within radius, and miss far outside.
+	if !s.HitTest(170, 70, 0) {
+		t.Fatal("HitTest must hit inside 3rd glyph contour")
+	}
+	if !s.HitTest(185, 70, 8) {
+		t.Fatal("HitTest must hit within eraser radius of 3rd glyph contour")
+	}
+	if s.HitTest(300, 300, 14) {
+		t.Fatal("HitTest must miss far outside text annotation")
+	}
+
+	// Document Push / EraseAt / Undo / Redo / Clear lifecycle.
+	doc := NewDocument()
+	id := doc.Push(s)
+	if id == 0 || doc.Count() != 1 || !doc.CanUndo() {
+		t.Fatalf("Document.Push(textStroke) failed: id=%d count=%d canUndo=%v", id, doc.Count(), doc.CanUndo())
+	}
+	erased := doc.EraseAt(170, 70, 14)
+	if len(erased) != 1 || erased[0].ID != id || doc.Count() != 0 {
+		t.Fatalf("Whole-stroke eraser should erase ToolText annotation with one click, erased=%v count=%d", erased, doc.Count())
+	}
+	if !doc.Undo() || doc.Count() != 1 {
+		t.Fatalf("Undo should restore erased ToolText annotation")
+	}
+	if !doc.Redo() || doc.Count() != 0 {
+		t.Fatalf("Redo should re-erase ToolText annotation")
+	}
+}

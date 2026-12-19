@@ -233,6 +233,7 @@ const (
 	ToolHighlighter
 	ToolLaser
 	ToolEraser
+	ToolText
 )
 
 // String returns a human-readable identifier for the tool mode.
@@ -248,14 +249,21 @@ func (m ToolMode) String() string {
 		return "Laser"
 	case ToolEraser:
 		return "Eraser"
+	case ToolText:
+		return "text"
 	default:
 		return "Unknown"
 	}
 }
 
-// IsDrawingTool reports whether the tool produces visible strokes.
+// IsDrawingTool reports whether the tool produces freehand/vector ink strokes.
 func (m ToolMode) IsDrawingTool() bool {
 	return m == ToolPen || m == ToolHighlighter || m == ToolLaser
+}
+
+// IsTextTool reports whether the tool is the handwritten text quick-type mode.
+func (m ToolMode) IsTextTool() bool {
+	return m == ToolText
 }
 
 // Color packing helpers.
@@ -450,18 +458,100 @@ func (s *SnappedShape) Clone() *SnappedShape {
 	return &cp
 }
 
-// Stroke represents a single pen, highlighter, or laser stroke with cached
-// vector outline and bounding box for fast GPU baking and eraser hit-testing.
+// TextAnnotation holds metadata for a handwritten vector text annotation
+// created via BuildTextStroke (Style.Mode == ToolText).
+type TextAnnotation struct {
+	Content  string
+	AnchorX  float64
+	AnchorY  float64
+	FontSize float64
+	Seed     uint64
+}
+
+// Clone returns a deep copy of the TextAnnotation.
+func (a *TextAnnotation) Clone() *TextAnnotation {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
+}
+
+// Stroke represents a single pen, highlighter, laser, or handwritten text
+// annotation with cached vector outline/contours and bounding box for fast
+// GPU baking and whole-stroke eraser hit-testing.
 type Stroke struct {
-	ID         uint64
-	Points     []RawPoint
-	Style      StrokeStyle
-	Outline    [][2]float64
-	Contours   [][][2]float64 // optional multi-subpath contours (e.g. outer+inner ring for snapped rect/ellipse)
-	Bounds     Rect
-	CreatedAt  time.Time
-	FinishedAt time.Time
+	ID           uint64
+	Points       []RawPoint
+	Style        StrokeStyle
+	Outline      [][2]float64
+	Contours     [][][2]float64 // optional multi-subpath contours (e.g. hollow snapped shapes, handwritten text glyphs)
+	Bounds       Rect
+	CreatedAt    time.Time
+	FinishedAt   time.Time
 	SnappedShape *SnappedShape
+	Text         *TextAnnotation
+}
+
+// BuildTextStroke constructs a persistent handwritten text annotation stroke
+// (Style.Mode == ToolText) from flattened closed glyph contours.
+// Contours are deep-copied, Bounds are derived from contours when empty, and
+// CreatedAt/FinishedAt are populated. Text strokes always fill with NonZero
+// winding (UsesEvenOdd() == false) so overlapping Chinese glyph strokes never
+// punch holes at stroke crossings.
+func BuildTextStroke(contours [][][2]float64, bounds Rect, style StrokeStyle, meta *TextAnnotation) *Stroke {
+	now := time.Now()
+	style.Mode = ToolText
+	if style.Color == 0 {
+		style.Color = DefaultPenStyle().Color
+	}
+	if style.Opacity <= 0 {
+		style.Opacity = 1.0
+	}
+
+	copied := make([][][2]float64, 0, len(contours))
+	computed := EmptyRect()
+	for _, c := range contours {
+		if len(c) == 0 {
+			continue
+		}
+		cc := make([][2]float64, len(c))
+		for i, pt := range c {
+			cc[i] = pt
+			if isFinite(pt[0]) && isFinite(pt[1]) {
+				computed = computed.IncludePoint(pt[0], pt[1])
+			}
+		}
+		copied = append(copied, cc)
+	}
+
+	if bounds.IsEmpty() || (bounds == (Rect{}) && !computed.IsEmpty()) {
+		bounds = computed
+	}
+
+	return &Stroke{
+		Style:      style,
+		Contours:   copied,
+		Bounds:     bounds,
+		CreatedAt:  now,
+		FinishedAt: now,
+		Text:       meta.Clone(),
+	}
+}
+
+// UsesEvenOdd reports whether the stroke's multi-contour fill requires the
+// EvenOdd winding rule (hollow snapped Rect/Ellipse rings). Handwritten text
+// annotations (ToolText) and solid strokes MUST use NonZero winding so
+// overlapping glyph strokes in Chinese fonts (e.g. LXGW WenKai) never punch
+// white holes at stroke crossings.
+func (s *Stroke) UsesEvenOdd() bool {
+	if s == nil || s.Style.Mode == ToolText || s.Text != nil {
+		return false
+	}
+	if s.SnappedShape != nil {
+		return s.SnappedShape.Kind == ShapeRect || s.SnappedShape.Kind == ShapeEllipse
+	}
+	return len(s.Contours) >= 2
 }
 
 // Subpaths returns the closed contours that should be added to a vector path
@@ -505,6 +595,7 @@ func (s *Stroke) Clone() *Stroke {
 		}
 	}
 	cp.SnappedShape = s.SnappedShape.Clone()
+	cp.Text = s.Text.Clone()
 	return &cp
 }
 
@@ -525,6 +616,32 @@ func (s *Stroke) Transform(scaleX, scaleY, offsetX, offsetY float64) *Stroke {
 	style.BaseWidth *= avgScale
 	style.StartTaper *= avgScale
 	style.EndTaper *= avgScale
+
+	if s.Style.Mode == ToolText || s.Text != nil {
+		contours := make([][][2]float64, len(s.Contours))
+		bounds := EmptyRect()
+		for i, c := range s.Contours {
+			cc := make([][2]float64, len(c))
+			for j, pt := range c {
+				nx := pt[0]*scaleX + offsetX
+				ny := pt[1]*scaleY + offsetY
+				cc[j] = [2]float64{nx, ny}
+				bounds = bounds.IncludePoint(nx, ny)
+			}
+			contours[i] = cc
+		}
+		meta := s.Text.Clone()
+		if meta != nil {
+			meta.AnchorX = meta.AnchorX*scaleX + offsetX
+			meta.AnchorY = meta.AnchorY*scaleY + offsetY
+			meta.FontSize *= avgScale
+		}
+		out := BuildTextStroke(contours, bounds, style, meta)
+		out.ID = s.ID
+		out.CreatedAt = s.CreatedAt
+		out.FinishedAt = s.FinishedAt
+		return out
+	}
 
 	pts := make([]RawPoint, len(s.Points))
 	for i, p := range s.Points {
@@ -585,8 +702,13 @@ func (s *Stroke) HitTest(x, y, radius float64) bool {
 		radius = 0
 	}
 	bounds := s.Bounds
-	if bounds.IsEmpty() {
-		if len(s.Outline) > 0 {
+	if bounds.IsEmpty() || (bounds == (Rect{}) && (len(s.Contours) > 0 || len(s.Outline) > 0 || len(s.Points) > 0)) {
+		if len(s.Contours) > 0 {
+			bounds = EmptyRect()
+			for _, c := range s.Contours {
+				bounds = bounds.Union(RectFromPoints(c))
+			}
+		} else if len(s.Outline) > 0 {
 			bounds = RectFromPoints(s.Outline)
 		} else if len(s.Points) > 0 {
 			bounds = RectFromRawPoints(s.Points).Expand(s.Style.BaseWidth * 0.5)
@@ -599,9 +721,9 @@ func (s *Stroke) HitTest(x, y, radius float64) bool {
 	p := Vec2{X: x, Y: y}
 	rSq := radius * radius
 
-	// For hollow snapped shapes (Contours has outer + inner ring), hit if within
+	// For hollow snapped shapes (EvenOdd outer + inner ring), hit if within
 	// radius of either contour OR inside outer && outside inner.
-	if len(s.Contours) >= 2 {
+	if s.UsesEvenOdd() && len(s.Contours) >= 2 {
 		outer := s.Contours[0]
 		inner := s.Contours[1]
 		if pointInPolygon(p, outer) && !pointInPolygon(p, inner) {
@@ -611,6 +733,24 @@ func (s *Stroke) HitTest(x, y, radius float64) bool {
 			return true
 		}
 		return false
+	}
+
+	// Multi-contour non-EvenOdd strokes (e.g. handwritten ToolText glyph outlines):
+	// hit if the eraser circle touches or lies inside any glyph contour.
+	if len(s.Contours) > 0 {
+		for _, c := range s.Contours {
+			if len(c) >= 3 && pointInPolygon(p, c) {
+				return true
+			}
+			if len(c) > 0 && distSqToClosedPolygonEdges(p, c) <= rSq {
+				return true
+			}
+		}
+		return false
+	}
+
+	if s.Style.Mode == ToolText {
+		return bounds.IntersectsCircle(x, y, radius)
 	}
 
 	if len(s.Outline) >= 3 {

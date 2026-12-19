@@ -1,6 +1,7 @@
 package ink
 
 import (
+	"math"
 	"strings"
 	"time"
 )
@@ -38,6 +39,22 @@ const (
 	// MinPrecisionScale and MaxPrecisionScale clamp the configurable PrecisionScale.
 	MinPrecisionScale = 0.35
 	MaxPrecisionScale = 1.00
+
+	// sniperWarpThreshold is the minimum divergence (logical DIPs) between the
+	// sniper pen-up nib position and rawCursor that requests an OS cursor warp.
+	sniperWarpThreshold = 0.5
+	// hoverOffsetDecayDistance is the exponential decay length constant (logical
+	// DIPs of pointer travel) used to smoothly bleed off hoverOffset on platforms
+	// without OS cursor warp.
+	hoverOffsetDecayDistance = 90.0
+	// hoverOffsetMaxDecayRatio caps how fast hoverOffset shrinks per pixel of raw
+	// pointer travel so the visible nib never moves backwards against the user's hand.
+	hoverOffsetMaxDecayRatio = 0.35
+	// hoverOffsetEpsilon snaps sub-quarter-pixel residual hoverOffset cleanly to zero.
+	hoverOffsetEpsilon = 0.25
+	// implicitWarpSnapTolerance is the tolerance (logical DIPs) for detecting an
+	// OS cursor warp that arrived as OnPointerMove without an explicit OnCursorWarped.
+	implicitWarpSnapTolerance = 2.0
 )
 
 // ClampPrecisionScale clamps a Hold-to-Draw precision delta scale to [0.35, 1.0].
@@ -113,13 +130,15 @@ func (a InputAction) String() string {
 
 // InputResult carries the outcome of an InputController event method.
 type InputResult struct {
-	Action      InputAction
-	Point       RawPoint   // latest filtered nib point (or erase position)
-	Points      []RawPoint // completed stroke points on ActionStrokeEnd
-	CornerReset bool       // true when One Euro Filter reset inertia on a corner
+	Action         InputAction
+	Point          RawPoint   // latest filtered nib point (or erase position)
+	Points         []RawPoint // completed stroke points on ActionStrokeEnd
+	CornerReset    bool       // true when SpringFilter2D reset inertia on a corner
+	NeedCursorWarp bool       // true when a sniper-slowed stroke ended with nib != rawCursor and the OS cursor should warp to WarpPos
+	WarpPos        Vec2       // target logical coordinates for OS cursor warp when NeedCursorWarp is true
 }
 
-	// InputController implements the Hold-to-Draw input decoupling state machine
+// InputController implements the Hold-to-Draw input decoupling state machine
 // (Spec Section 4.1). It cleanly decouples keyboard pen-down (`Space` / `Z`)
 // and mouse left-button fallback so pressing/releasing both concurrently never
 // triggers a premature pen-up, applies optional Sniper Slowdown delta scaling
@@ -135,12 +154,15 @@ type InputController struct {
 	erasing      bool
 	sniperActive bool
 
-	hasCursor    bool
-	rawCursor    Vec2
-	virtualPos   Vec2
-	filteredNib  Vec2
-	cursorFilter *SpringFilter2D
-	strokeFilter *SpringFilter2D
+	hasCursor     bool
+	rawCursor     Vec2
+	virtualPos    Vec2
+	filteredNib   Vec2
+	hoverOffset   Vec2      // virtual nib minus rawCursor after sniper pen-up (zeroed on warp or smoothly bled off on hover)
+	pendingWarp   bool      // true immediately after sniper pen-up until OnCursorWarped or next pointer move
+	lastEventTime time.Time // timestamp of most recent event (for seeding cursorFilter cleanly)
+	cursorFilter  *SpringFilter2D
+	strokeFilter  *SpringFilter2D
 
 	activePoints []RawPoint
 	dwellAnchor  Vec2
@@ -264,7 +286,7 @@ func (c *InputController) SetMode(mode ToolMode, now time.Time) InputResult {
 	prevMode := c.mode
 	var res InputResult
 	if c.drawing {
-		res = c.finishStroke(now)
+		res = c.finishStroke(ensureTime(now))
 	}
 	c.erasing = false
 	c.keyDown = false
@@ -272,9 +294,13 @@ func (c *InputController) SetMode(mode ToolMode, now time.Time) InputResult {
 	c.sniperActive = false
 	c.mode = mode
 	if mode == ToolPassThrough {
+		c.hoverOffset = Vec2{}
+		c.pendingWarp = false
 		c.cursorFilter.Reset()
 		c.strokeFilter.Reset()
 	} else if prevMode == ToolPassThrough && c.hasCursor {
+		c.hoverOffset = Vec2{}
+		c.pendingWarp = false
 		c.cursorFilter.Reset()
 		c.filteredNib = c.rawCursor
 	}
@@ -299,6 +325,35 @@ func (c *InputController) NibPosition() (Vec2, bool) {
 // RawCursorPosition returns the latest unfiltered pointer position.
 func (c *InputController) RawCursorPosition() (Vec2, bool) {
 	return c.rawCursor, c.hasCursor
+}
+
+// HoverOffset returns the residual offset (visual nib minus rawCursor) retained
+// after an unwarped sniper-slowed stroke; zero once OS-warped or smoothly bled off.
+func (c *InputController) HoverOffset() Vec2 {
+	return c.hoverOffset
+}
+
+// OnCursorWarped notifies InputController that the host OS successfully warped
+// the system cursor to logical coordinates (x, y) (typically res.WarpPos after
+// a sniper-slowed stroke ended). It aligns rawCursor with (x, y) and clears
+// any residual hover offset so hover resumes 1:1 with zero visual discontinuity.
+func (c *InputController) OnCursorWarped(x, y float64) {
+	if !isFinite(x) || !isFinite(y) {
+		return
+	}
+	pos := Vec2{X: x, Y: y}
+	c.rawCursor = pos
+	c.hasCursor = true
+	c.hoverOffset = Vec2{}
+	c.pendingWarp = false
+	if !c.drawing {
+		c.virtualPos = pos
+		c.filteredNib = pos
+		c.cursorFilter.Reset()
+		if !c.lastEventTime.IsZero() {
+			c.cursorFilter.Filter(RawPoint{X: x, Y: y, T: c.lastEventTime})
+		}
+	}
 }
 
 // ActivePoints returns a copy of the filtered points accumulated in the
@@ -366,6 +421,7 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 		return InputResult{Action: ActionNone}
 	}
 	t = ensureTime(t)
+	c.lastEventTime = t
 	prevRaw := c.rawCursor
 	hadCursor := c.hasCursor
 	c.rawCursor = Vec2{X: x, Y: y}
@@ -374,32 +430,40 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 	if c.mode == ToolPassThrough {
 		// Keep filteredNib aligned with rawCursor so re-entering Draw Mode
 		// immediately displays the nib crosshair at the current cursor location.
+		c.hoverOffset = Vec2{}
+		c.pendingWarp = false
 		c.filteredNib = c.rawCursor
 		return InputResult{Action: ActionNone}
 	}
 
-	// Keep filtered nib updated for visual crosshair even when hovering (1:1).
-	nibPos, _ := c.cursorFilter.FilterPoint(x, y, t)
-	c.filteredNib = nibPos
-
 	if c.erasing && c.mode == ToolEraser {
+		c.pendingWarp = false
+		if hadCursor && c.hoverOffset.Len() > 0 {
+			c.decayHoverOffset(c.rawCursor.Sub(prevRaw).Len())
+		}
+		eff := c.effectiveCursor()
+		c.filteredNib = eff
 		return InputResult{
 			Action: ActionErase,
-			Point:  RawPoint{X: x, Y: y, T: t},
+			Point:  RawPoint{X: eff.X, Y: eff.Y, T: t},
 		}
 	}
 
 	if c.drawing && c.mode.IsDrawingTool() {
+		c.pendingWarp = false
 		wasEmpty := len(c.activePoints) == 0
-		targetPos := c.rawCursor
+		var targetPos Vec2
 		if c.sniperActive {
 			if !hadCursor || wasEmpty {
-				c.virtualPos = c.rawCursor
+				c.virtualPos = c.effectiveCursor()
 			} else {
 				delta := c.rawCursor.Sub(prevRaw)
 				c.virtualPos = c.virtualPos.Add(delta.Scale(c.cfg.PrecisionScale))
 			}
 			targetPos = c.virtualPos
+		} else {
+			targetPos = c.effectiveCursor()
+			c.virtualPos = targetPos
 		}
 
 		pts, corner := c.strokeFilter.FilterCornerAware(RawPoint{X: targetPos.X, Y: targetPos.Y, T: t})
@@ -420,6 +484,37 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 			CornerReset: corner,
 		}
 	}
+
+	// Hovering (not drawing, not erasing).
+	if c.pendingWarp {
+		c.pendingWarp = false
+		if hadCursor {
+			offsetLen := c.hoverOffset.Len()
+			expectedWarp := prevRaw.Add(c.hoverOffset)
+			if offsetLen > sniperWarpThreshold &&
+				c.rawCursor.Dist(expectedWarp) <= implicitWarpSnapTolerance &&
+				c.rawCursor.Dist(prevRaw) >= 0.5*offsetLen {
+				// Host OS warped the cursor directly to the sniper pen-up nib position
+				// (without an explicit OnCursorWarped call): zero hoverOffset seamlessly.
+				c.hoverOffset = Vec2{}
+				c.virtualPos = c.rawCursor
+				c.filteredNib = c.rawCursor
+				c.cursorFilter.Reset()
+				c.cursorFilter.Filter(RawPoint{X: c.rawCursor.X, Y: c.rawCursor.Y, T: t})
+				return InputResult{
+					Action: ActionCursorMove,
+					Point:  RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: t},
+				}
+			}
+		}
+	}
+
+	if hadCursor && c.hoverOffset.Len() > 0 {
+		c.decayHoverOffset(c.rawCursor.Sub(prevRaw).Len())
+	}
+	eff := c.effectiveCursor()
+	nibPos, _ := c.cursorFilter.FilterPoint(eff.X, eff.Y, t)
+	c.filteredNib = nibPos
 
 	return InputResult{
 		Action: ActionCursorMove,
@@ -449,11 +544,7 @@ func (c *InputController) OnKeyDown(key string, t time.Time) (InputResult, bool)
 		// sniper slowdown from the current stroke anchor without jumping.
 		if c.drawing && c.cfg.SniperSlowdownEnabled && !c.sniperActive {
 			c.sniperActive = true
-			if len(c.activePoints) > 0 {
-				c.virtualPos = c.rawCursor
-			} else {
-				c.virtualPos = c.rawCursor
-			}
+			c.virtualPos = c.effectiveCursor()
 		}
 		return InputResult{Action: ActionNone}, true
 	}
@@ -529,8 +620,16 @@ func (c *InputController) Cancel() {
 	c.lastMoveTime = time.Time{}
 	c.strokeFilter.Reset()
 	if wasSniper && c.hasCursor {
+		// Preserve visual nib position without jumping back to rawCursor.
+		c.hoverOffset = c.filteredNib.Sub(c.rawCursor)
+		if c.hoverOffset.Len() <= sniperWarpThreshold {
+			c.hoverOffset = Vec2{}
+		}
+		c.pendingWarp = false
 		c.cursorFilter.Reset()
-		c.filteredNib = c.rawCursor
+		if !c.lastEventTime.IsZero() {
+			c.cursorFilter.Filter(RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: c.lastEventTime})
+		}
 	}
 }
 
@@ -544,6 +643,8 @@ func (c *InputController) matchesTriggerKey(key string) bool {
 }
 
 func (c *InputController) engage(t time.Time) InputResult {
+	c.lastEventTime = t
+	c.pendingWarp = false
 	if c.mode == ToolPassThrough {
 		return InputResult{Action: ActionNone}
 	}
@@ -552,9 +653,10 @@ func (c *InputController) engage(t time.Time) InputResult {
 		if !c.hasCursor {
 			return InputResult{Action: ActionNone}
 		}
+		eff := c.effectiveCursor()
 		return InputResult{
 			Action: ActionErase,
-			Point:  RawPoint{X: c.rawCursor.X, Y: c.rawCursor.Y, T: t},
+			Point:  RawPoint{X: eff.X, Y: eff.Y, T: t},
 		}
 	}
 	if !c.mode.IsDrawingTool() {
@@ -571,8 +673,9 @@ func (c *InputController) engage(t time.Time) InputResult {
 		return InputResult{Action: ActionStrokeStart}
 	}
 
-	c.virtualPos = c.rawCursor
-	startPt := c.strokeFilter.Filter(RawPoint{X: c.virtualPos.X, Y: c.virtualPos.Y, T: t})
+	startPos := c.effectiveCursor()
+	c.virtualPos = startPos
+	startPt := c.strokeFilter.Filter(RawPoint{X: startPos.X, Y: startPos.Y, T: t})
 	c.filteredNib = startPt.Vec2()
 	c.activePoints = append(c.activePoints, startPt)
 	c.dwellAnchor = startPt.Vec2()
@@ -600,17 +703,48 @@ func (c *InputController) finishStroke(t time.Time) InputResult {
 	c.drawing = false
 	c.sniperActive = false
 	c.lastMoveTime = time.Time{}
+	if !t.IsZero() {
+		c.lastEventTime = t
+	}
 
+	var needWarp bool
+	var warpPos Vec2
 	if wasSniper && c.hasCursor {
-		// Resume 1:1 hover cleanly at the real cursor position so toolbar/UI
-		// clicking never feels offset after a sniper-slowed stroke.
+		// Pin visual nib at the exact pen-up nib position instead of snapping back
+		// to rawCursor (zero jump on key-up!). Emit NeedCursorWarp + WarpPos so the
+		// host OS can warp the system cursor seamlessly, and retain hoverOffset as a
+		// smooth non-jumping fallback if the host cannot warp.
+		nibPos := c.filteredNib
+		if len(c.activePoints) > 0 {
+			nibPos = c.activePoints[len(c.activePoints)-1].Vec2()
+		} else {
+			nibPos = c.virtualPos
+		}
+		c.filteredNib = nibPos
+		c.virtualPos = nibPos
 		c.cursorFilter.Reset()
-		c.filteredNib = c.rawCursor
+		c.cursorFilter.Filter(RawPoint{X: nibPos.X, Y: nibPos.Y, T: t})
+		c.hoverOffset = nibPos.Sub(c.rawCursor)
+		if c.hoverOffset.Len() > sniperWarpThreshold {
+			needWarp = true
+			warpPos = nibPos
+			c.pendingWarp = true
+		} else {
+			c.hoverOffset = Vec2{}
+			c.pendingWarp = false
+		}
+	} else if c.hasCursor {
+		c.cursorFilter.Reset()
+		c.cursorFilter.Filter(RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: t})
 	}
 
 	if len(c.activePoints) == 0 {
 		c.activePoints = nil
-		return InputResult{Action: ActionNone}
+		return InputResult{
+			Action:         ActionNone,
+			NeedCursorWarp: needWarp,
+			WarpPos:        warpPos,
+		}
 	}
 
 	// Preserve accurate pen-up timestamp on final sample for dwell/laser timing.
@@ -623,10 +757,39 @@ func (c *InputController) finishStroke(t time.Time) InputResult {
 	c.activePoints = nil
 
 	return InputResult{
-		Action: ActionStrokeEnd,
-		Point:  pts[len(pts)-1],
-		Points: pts,
+		Action:         ActionStrokeEnd,
+		Point:          pts[len(pts)-1],
+		Points:         pts,
+		NeedCursorWarp: needWarp,
+		WarpPos:        warpPos,
 	}
+}
+
+func (c *InputController) effectiveCursor() Vec2 {
+	return c.rawCursor.Add(c.hoverOffset)
+}
+
+func (c *InputController) decayHoverOffset(step float64) {
+	if step <= 0 {
+		return
+	}
+	offsetLen := c.hoverOffset.Len()
+	if offsetLen <= hoverOffsetEpsilon {
+		c.hoverOffset = Vec2{}
+		return
+	}
+	expDecay := offsetLen * (1.0 - math.Exp(-step/hoverOffsetDecayDistance))
+	maxDecay := step * hoverOffsetMaxDecayRatio
+	decay := expDecay
+	if decay > maxDecay {
+		decay = maxDecay
+	}
+	newLen := offsetLen - decay
+	if newLen <= hoverOffsetEpsilon {
+		c.hoverOffset = Vec2{}
+		return
+	}
+	c.hoverOffset = c.hoverOffset.Scale(newLen / offsetLen)
 }
 
 func (c *InputController) updateDwell(pos Vec2, t time.Time) {
