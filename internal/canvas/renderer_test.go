@@ -494,3 +494,170 @@ func TestSnapDwellTimerAndFocusLost(t *testing.T) {
 	}
 }
 
+func TestDefaultPenWidthAndThinningAPI(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		MouseFallback: boolPtr(true),
+	})
+
+	if math.Abs(ctrl.BaseWidth()-ink.DefaultPenWidth) > 1e-6 {
+		t.Fatalf("expected default BaseWidth=%v, got %v", ink.DefaultPenWidth, ctrl.BaseWidth())
+	}
+	if math.Abs(ctrl.Thinning()-ink.DefaultPenThinning) > 1e-6 {
+		t.Fatalf("expected default Thinning=%v, got %v", ink.DefaultPenThinning, ctrl.Thinning())
+	}
+
+	// Clamping at bounds [ink.MinThinning, ink.MaxThinning].
+	ctrl.SetThinning(0.0)
+	if ctrl.Thinning() != 0.0 {
+		t.Fatalf("expected SetThinning(0.0) to allow uniform width 0.0, got %v", ctrl.Thinning())
+	}
+	ctrl.SetThinning(5.0)
+	if math.Abs(ctrl.Thinning()-ink.MaxThinning) > 1e-6 {
+		t.Fatalf("expected SetThinning(5.0) clamped to %v, got %v", ink.MaxThinning, ctrl.Thinning())
+	}
+	ctrl.SetThinning(-1.0)
+	if math.Abs(ctrl.Thinning()-ink.MinThinning) > 1e-6 {
+		t.Fatalf("expected SetThinning(-1.0) clamped to %v, got %v", ink.MinThinning, ctrl.Thinning())
+	}
+
+	// Verify active pen stroke inherits updated Thinning.
+	ctrl.SetThinning(0.45)
+	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	drawHorizontalStroke(ctrl, 120, 50, 220, 8, t0, 15*time.Millisecond)
+	strokes := ctrl.Document().Strokes()
+	if len(strokes) != 1 || math.Abs(strokes[0].Style.Thinning-0.45) > 1e-6 {
+		t.Fatalf("expected committed stroke Thinning=0.45, got %+v", strokes)
+	}
+}
+
+func TestHandwritingFeelControlsPredictionBeautifyAndSniper(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		BaseWidth:     4.0,
+		HoldToDraw:    true,
+		HoldKey:       ink.HoldKeySpace,
+		MouseFallback: boolPtr(true),
+	})
+
+	// 1. Verify defaults for all 4 new handwriting-feel controls.
+	if !ctrl.SniperSlowdown() {
+		t.Fatalf("expected SniperSlowdown default true")
+	}
+	if math.Abs(ctrl.PrecisionScale()-ink.DefaultPrecisionScale) > 1e-6 {
+		t.Fatalf("expected PrecisionScale default %v, got %v", ink.DefaultPrecisionScale, ctrl.PrecisionScale())
+	}
+	if !ctrl.BeautifyEnabled() {
+		t.Fatalf("expected BeautifyEnabled default true")
+	}
+	if !ctrl.PredictionEnabled() {
+		t.Fatalf("expected PredictionEnabled default true")
+	}
+
+	// Verify clamping of PrecisionScale [0.35, 1.0].
+	ctrl.SetPrecisionScale(0.10)
+	if math.Abs(ctrl.PrecisionScale()-ink.MinPrecisionScale) > 1e-6 {
+		t.Fatalf("expected PrecisionScale clamped to %v, got %v", ink.MinPrecisionScale, ctrl.PrecisionScale())
+	}
+	ctrl.SetPrecisionScale(2.5)
+	if math.Abs(ctrl.PrecisionScale()-ink.MaxPrecisionScale) > 1e-6 {
+		t.Fatalf("expected PrecisionScale clamped to %v, got %v", ink.MaxPrecisionScale, ctrl.PrecisionScale())
+	}
+	ctrl.SetPrecisionScale(0.50)
+
+	// 2. Verify 1-frame prediction extends live Active Layer outline WITHOUT mutating real points.
+	t0 := time.Date(2026, 12, 19, 15, 10, 0, 0, time.UTC)
+	ctrl.HandlePointerAt(ui.PointerPress, 100, 200, 0, t0)
+	tCur := t0
+	for i := 1; i <= 8; i++ {
+		tCur = tCur.Add(16 * time.Millisecond)
+		ctrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*24, 200, 0, tCur)
+	}
+
+	ctrl.mu.Lock()
+	realPts := ctrl.input.ActivePoints()
+	predPts := ctrl.input.PredictedPoints(ctrl.predictionHorizon)
+	outlineWithPred := cloneOutline(ctrl.activeOutline)
+	ctrl.mu.Unlock()
+
+	if len(predPts) != len(realPts)+1 {
+		t.Fatalf("expected transient PredictedPoints to append 1 predicted tip (real=%d, pred=%d)", len(realPts), len(predPts))
+	}
+	lastReal := realPts[len(realPts)-1]
+	predTip := predPts[len(predPts)-1]
+	if predTip.X <= lastReal.X {
+		t.Fatalf("expected predicted tip X (%.2f) to lead last real X (%.2f)", predTip.X, lastReal.X)
+	}
+
+	maxXWithPred := ink.RectFromPoints(outlineWithPred).MaxX
+	ctrl.SetPredictionEnabled(false)
+	ctrl.mu.Lock()
+	outlineWithoutPred := cloneOutline(ctrl.activeOutline)
+	realPtsAfter := ctrl.input.ActivePoints()
+	ctrl.mu.Unlock()
+	if len(realPtsAfter) != len(realPts) {
+		t.Fatalf("Prediction must never mutate ActivePoints: before=%d after=%d", len(realPts), len(realPtsAfter))
+	}
+	maxXWithoutPred := ink.RectFromPoints(outlineWithoutPred).MaxX
+	if maxXWithPred <= maxXWithoutPred+0.5 {
+		t.Fatalf("expected Active Layer preview with prediction (maxX=%.2f) to lead unpredicted preview (maxX=%.2f)",
+			maxXWithPred, maxXWithoutPred)
+	}
+
+	// Finish stroke -> verify real recorded stroke does NOT contain the discarded predicted tip.
+	ctrl.SetPredictionEnabled(true)
+	ctrl.SetBeautifyEnabled(false)
+	ctrl.HandlePointerAt(ui.PointerRelease, 100+8*24, 200, 0, tCur.Add(16*time.Millisecond))
+	strokes := ctrl.Document().Strokes()
+	if len(strokes) != 1 {
+		t.Fatalf("expected 1 finalized stroke, got %d", len(strokes))
+	}
+	if strokes[0].Bounds.MaxX > 100+8*24+10 {
+		t.Fatalf("finalized stroke must not retain transient predicted tip: maxX=%.2f", strokes[0].Bounds.MaxX)
+	}
+
+	// 3. Verify Hold-to-Draw Sniper Slowdown (0.50x vs 1.00x).
+	tSniper := tCur.Add(200 * time.Millisecond)
+	ctrl.SetSniperSlowdown(true)
+	ctrl.SetPrecisionScale(0.50)
+	ctrl.HandlePointerAt(ui.PointerMove, 100, 300, 0, tSniper)
+	ctrl.HandleKeyDownAt(ui.KeySpace, false, tSniper.Add(10*time.Millisecond))
+	for i := 1; i <= 10; i++ {
+		ctrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*20, 300, 0, tSniper.Add(time.Duration(10+i*16)*time.Millisecond))
+	}
+	ctrl.HandleKeyUpAt(ui.KeySpace, tSniper.Add(200*time.Millisecond))
+	sniperStroke := ctrl.Document().Strokes()[1]
+
+	tNormal := tSniper.Add(400 * time.Millisecond)
+	ctrl.SetSniperSlowdown(false)
+	ctrl.HandlePointerAt(ui.PointerMove, 100, 360, 0, tNormal)
+	ctrl.HandleKeyDownAt(ui.KeySpace, false, tNormal.Add(10*time.Millisecond))
+	for i := 1; i <= 10; i++ {
+		ctrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*20, 360, 0, tNormal.Add(time.Duration(10+i*16)*time.Millisecond))
+	}
+	ctrl.HandleKeyUpAt(ui.KeySpace, tNormal.Add(200*time.Millisecond))
+	normalStroke := ctrl.Document().Strokes()[2]
+
+	ratio := sniperStroke.Bounds.Width() / normalStroke.Bounds.Width()
+	if ratio < 0.40 || ratio > 0.62 {
+		t.Fatalf("expected 0.50x sniper stroke width (~%.1f) to be roughly half of 1:1 stroke width (~%.1f), ratio=%.2f",
+			sniperStroke.Bounds.Width(), normalStroke.Bounds.Width(), ratio)
+	}
+
+	// 4. Verify BeautifyEnabled toggle runs BeautifyStroke on pen-up without mutating snapped shapes.
+	ctrl.SetBeautifyEnabled(true)
+	tBeaut := tNormal.Add(400 * time.Millisecond)
+	ctrl.HandlePointerAt(ui.PointerPress, 50, 420, 0, tBeaut)
+	for i := 1; i <= 12; i++ {
+		wob := 1.0
+		if i%2 == 0 {
+			wob = -1.0
+		}
+		ctrl.HandlePointerAt(ui.PointerMove, 50+float64(i)*15, 420+wob, 0, tBeaut.Add(time.Duration(i*16)*time.Millisecond))
+	}
+	ctrl.HandlePointerAt(ui.PointerRelease, 230, 420, 0, tBeaut.Add(220*time.Millisecond))
+	if ctrl.Document().Count() != 4 {
+		t.Fatalf("expected 4 strokes after beautified stroke, got %d", ctrl.Document().Count())
+	}
+}
+

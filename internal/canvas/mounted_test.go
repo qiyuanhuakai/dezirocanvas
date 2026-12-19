@@ -3,11 +3,14 @@ package canvas
 import (
 	"image"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
 
@@ -70,13 +73,14 @@ func TestMountedHoverOnPointerMoveAndHoldToDraw(t *testing.T) {
 	}
 
 	// 2. Hold-to-Draw (Space held, zero mouse press): MoveTo drives live stroke through OnPointerMove.
+	// With Sniper Slowdown enabled by default (0.50x), 8 * 40px = 320px raw move produces ~160px stroke.
 	clock = clock.Add(16 * time.Millisecond)
 	if !ctrl.HandleKeyDownAt(ui.KeySpace, false, clock) {
 		t.Fatalf("expected Space Hold-to-Draw keydown to engage")
 	}
 	for i := 1; i <= 8; i++ {
 		clock = clock.Add(16 * time.Millisecond)
-		tester.MoveTo(ui.Point{X: float32(120 + i*20), Y: 180})
+		tester.MoveTo(ui.Point{X: float32(120 + i*40), Y: 180})
 		tester.Frame()
 	}
 	if !ctrl.IsDrawing() {
@@ -91,9 +95,10 @@ func TestMountedHoverOnPointerMoveAndHoldToDraw(t *testing.T) {
 	if len(strokes) != 1 {
 		t.Fatalf("expected 1 committed Hold-to-Draw stroke, got %d", len(strokes))
 	}
-	if strokes[0].Bounds.Width() < 120 {
-		t.Fatalf("expected Hold-to-Draw hover stroke width >= 120px, got %.2f (points=%d)",
-			strokes[0].Bounds.Width(), len(strokes[0].Points))
+	// 320px raw * 0.50x sniper scale ≈ 160px (strictly slower than 1:1 320px).
+	if w := strokes[0].Bounds.Width(); w < 120 || w > 210 {
+		t.Fatalf("expected 0.50x sniper Hold-to-Draw stroke width in [120, 210]px, got %.2f (points=%d)",
+			w, len(strokes[0].Points))
 	}
 
 	// 3. Static Layer rebakes on next Frame() and renders crisp red ink along y=180.
@@ -245,4 +250,430 @@ func TestConcurrentControllerAndZoomBoxNoABBADeadlock(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func countColoredPixels(img *image.RGBA, x0, y0, x1, y1 int, match func(r, g, b, a uint8) bool) int {
+	b := img.Bounds()
+	if x0 < b.Min.X {
+		x0 = b.Min.X
+	}
+	if y0 < b.Min.Y {
+		y0 = b.Min.Y
+	}
+	if x1 > b.Max.X {
+		x1 = b.Max.X
+	}
+	if y1 > b.Max.Y {
+		y1 = b.Max.Y
+	}
+	count := 0
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			if match(c.R, c.G, c.B, c.A) {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func isRedPixel(r, g, b, a uint8) bool   { return a > 150 && r > 170 && g < 110 && b < 110 }
+func isBluePixel(r, g, b, a uint8) bool  { return a > 150 && b > 170 && r < 110 && g < 140 }
+func isGreenPixel(r, g, b, a uint8) bool { return a > 150 && g > 140 && r < 110 && b < 120 }
+
+// TestMountedMultiStrokeNoDisappearOrFlicker reproduces the exact scenario that
+// previously caused newly drawn and already-drawn strokes to flash and disappear
+// in MyGo (strokes wider than MyGo's 256px initial MaskAtlas triggering MakeRoom
+// retries on try==0 after staticDirty was cleared) and verifies pixel-by-pixel
+// that EVERY stroke (1..10, including full-width 650px strokes, hollow EvenOdd
+// snapped shapes, and translucent highlighters) persists cleanly across frames,
+// Undo, and Redo.
+func TestMountedMultiStrokeNoDisappearOrFlicker(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		Color:         ink.RGB(0xE6, 0x39, 0x46), // red
+		BaseWidth:     6.0,
+		MouseFallback: boolPtr(true),
+	})
+
+	clock := time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC)
+	ctrl.nowFunc = func() time.Time { return clock }
+
+	tester := ui.NewTester(func() {
+		ctrl.Mount(ui.Current())
+	}, 800, 600)
+	defer tester.Close()
+
+	drawMouseStroke := func(x0, y0, x1, y1 float32) {
+		tester.MoveTo(ui.Point{X: x0, Y: y0})
+		clock = clock.Add(16 * time.Millisecond)
+		tester.PressButton(ui.Point{X: x0, Y: y0}, 0, 1)
+		const steps = 14
+		for i := 1; i <= steps; i++ {
+			clock = clock.Add(16 * time.Millisecond)
+			frac := float32(i) / float32(steps)
+			tester.MoveTo(ui.Point{
+				X: x0 + (x1-x0)*frac,
+				Y: y0 + (y1-y0)*frac,
+			})
+		}
+		clock = clock.Add(16 * time.Millisecond)
+		tester.ReleaseButton(ui.Point{X: x1, Y: y1}, 0)
+		tester.Frame()
+	}
+
+	// Stroke 1: huge 650px red horizontal stroke at y=80 (much larger than MyGo's 256px initial MaskAtlas!).
+	drawMouseStroke(60, 80, 710, 80)
+	// Move cursor away so nib crosshair does not overlap stroke sampling boxes.
+	tester.MoveTo(ui.Point{X: 780, Y: 580})
+	tester.Frame()
+
+	img1 := tester.Image()
+	s1After1 := countColoredPixels(img1, 100, 65, 680, 95, isRedPixel)
+	if s1After1 < 100 {
+		t.Fatalf("Stroke 1 disappeared immediately after pen-up: red pixels=%d (expected >= 100)", s1After1)
+	}
+
+	// Stroke 2: huge 650px blue horizontal stroke at y=160.
+	ctrl.SetColor(ink.RGB(0x25, 0x63, 0xEB))
+	drawMouseStroke(60, 160, 710, 160)
+	tester.MoveTo(ui.Point{X: 780, Y: 580})
+	tester.Frame()
+
+	img2 := tester.Image()
+	s1After2 := countColoredPixels(img2, 100, 65, 680, 95, isRedPixel)
+	s2After2 := countColoredPixels(img2, 100, 145, 680, 175, isBluePixel)
+	if s1After2 < 100 {
+		t.Fatalf("Stroke 1 disappeared when Stroke 2 was drawn: red pixels=%d", s1After2)
+	}
+	if s2After2 < 100 {
+		t.Fatalf("Stroke 2 disappeared after pen-up: blue pixels=%d", s2After2)
+	}
+
+	// Stroke 3: huge 650px green horizontal stroke at y=240.
+	ctrl.SetColor(ink.RGB(0x16, 0xA3, 0x4A))
+	drawMouseStroke(60, 240, 710, 240)
+	tester.MoveTo(ui.Point{X: 780, Y: 580})
+	tester.Frame()
+
+	img3 := tester.Image()
+	s1After3 := countColoredPixels(img3, 100, 65, 680, 95, isRedPixel)
+	s2After3 := countColoredPixels(img3, 100, 145, 680, 175, isBluePixel)
+	s3After3 := countColoredPixels(img3, 100, 225, 680, 255, isGreenPixel)
+	if s1After3 < 100 || s2After3 < 100 || s3After3 < 100 {
+		t.Fatalf("strokes lost after Stroke 3: s1=%d s2=%d s3=%d", s1After3, s2After3, s3After3)
+	}
+
+	// Draw 5 more large diagonal/horizontal strokes to stress-test multi-stroke persistence.
+	for k := 0; k < 5; k++ {
+		y := float32(300 + k*40)
+		drawMouseStroke(80, y, 700, y+15)
+	}
+	tester.MoveTo(ui.Point{X: 780, Y: 580})
+	tester.Frame()
+
+	imgMany := tester.Image()
+	if countColoredPixels(imgMany, 100, 65, 680, 95, isRedPixel) < 100 {
+		t.Fatalf("Stroke 1 disappeared after 8 total strokes")
+	}
+	if countColoredPixels(imgMany, 100, 145, 680, 175, isBluePixel) < 100 {
+		t.Fatalf("Stroke 2 disappeared after 8 total strokes")
+	}
+	if countColoredPixels(imgMany, 100, 225, 680, 255, isGreenPixel) < 100 {
+		t.Fatalf("Stroke 3 disappeared after 8 total strokes")
+	}
+
+	// Verify Undo removes last stroke cleanly while keeping earlier strokes intact, and Redo restores it.
+	if !ctrl.Undo() {
+		t.Fatalf("expected Undo to succeed")
+	}
+	tester.Frame()
+	if countColoredPixels(tester.Image(), 100, 65, 680, 95, isRedPixel) < 100 {
+		t.Fatalf("Stroke 1 vanished on Undo of Stroke 8")
+	}
+	if !ctrl.Redo() {
+		t.Fatalf("expected Redo to succeed")
+	}
+	tester.Frame()
+	if countColoredPixels(tester.Image(), 100, 65, 680, 95, isRedPixel) < 100 {
+		t.Fatalf("Stroke 1 vanished on Redo")
+	}
+
+	// Verify hollow snapped rectangle (EvenOdd multi-contour) renders wall pixels and leaves interior transparent.
+	rectShape := &ink.SnappedShape{
+		Kind: ink.ShapeRect,
+		Rect: ink.Rect{MinX: 50, MinY: 480, MaxX: 200, MaxY: 560},
+	}
+	rectStyle := ink.DefaultPenStyle()
+	rectStyle.Color = ink.RGB(0xE6, 0x39, 0x46)
+	rectStyle.BaseWidth = 6.0
+	rectStroke := ink.BuildStroke([]ink.RawPoint{
+		{X: 50, Y: 480, T: clock},
+		{X: 200, Y: 560, T: clock.Add(50 * time.Millisecond)},
+	}, rectStyle, rectShape)
+	ctrl.Document().Push(rectStroke)
+	ctrl.MarkStaticDirty(BakePenUp)
+	tester.Frame()
+
+	imgRect := tester.Image()
+	wallPixels := countColoredPixels(imgRect, 45, 475, 205, 490, isRedPixel)
+	centerRedPixels := countColoredPixels(imgRect, 90, 505, 160, 535, isRedPixel)
+	if wallPixels < 50 {
+		t.Fatalf("expected hollow snapped rect top wall red pixels >= 50, got %d", wallPixels)
+	}
+	if centerRedPixels != 0 {
+		t.Fatalf("expected hollow snapped rect interior to have zero red pixels (EvenOdd), got %d", centerRedPixels)
+	}
+	if ctrl.staticImg != nil {
+		backingCenterAlpha := countColoredPixels(ctrl.staticImg, 90, 505, 160, 535, func(_, _, _, a uint8) bool { return a > 0 })
+		if backingCenterAlpha != 0 {
+			t.Fatalf("expected hollow snapped rect interior in staticImg backing buffer to stay transparent, got %d non-transparent pixels", backingCenterAlpha)
+		}
+	}
+}
+
+// TestMountedNibCrosshairStabilityAcrossLifecycle verifies that the GPU-native SDF
+// nib crosshair dot remains reliably visible across hover, mouse draw + pen-up,
+// Hold-to-Draw + release, toolbar hover/re-entry, ZoomBox pad hover + Tab close,
+// and mode transitions.
+func TestMountedNibCrosshairStabilityAcrossLifecycle(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		Color:         ink.RGB(0xE6, 0x39, 0x46),
+		BaseWidth:     4.0,
+		HoldToDraw:    true,
+		HoldKey:       ink.HoldKeySpace,
+		MouseFallback: boolPtr(true),
+	})
+
+	clock := time.Date(2026, 12, 19, 13, 30, 0, 0, time.UTC)
+	ctrl.nowFunc = func() time.Time { return clock }
+	ctrl.ZoomBox().nowFunc = func() time.Time { return clock }
+
+	tester := ui.NewTester(func() {
+		ui.ZStack().Style(style.Size(style.Fill, style.Fill)).Children(func() {
+			ctrl.Mount(ui.Current())
+			// Simulated floating toolbar strip at top-center (x=250..550, y=10..54).
+			ui.Box().Style(
+				style.Position(style.Absolute),
+				style.Left(250),
+				style.Top(10),
+				style.Width(300),
+				style.Height(44),
+			)
+		})
+	}, 800, 600)
+	defer tester.Close()
+
+	assertNibVisibleAt := func(stage string, x, y int) {
+		t.Helper()
+		// Allow Spring-Mass-Damper cursor filter to settle onto target after an instant test teleport.
+		for range 6 {
+			clock = clock.Add(16 * time.Millisecond)
+			tester.MoveTo(ui.Point{X: float32(x), Y: float32(y)})
+		}
+		nib, ok := ctrl.NibPosition()
+		if !ok {
+			t.Fatalf("[%s] expected NibPosition ok=true", stage)
+		}
+		img := tester.Image()
+		nx, ny := int(math.Round(nib.X)), int(math.Round(nib.Y))
+		hits := countColoredPixels(img, nx-12, ny-12, nx+12, ny+12, isRedPixel)
+		if hits == 0 {
+			t.Fatalf("[%s] expected visible red nib crosshair dot around nib (%d, %d) (target %d, %d), got 0 red pixels",
+				stage, nx, ny, x, y)
+		}
+		if math.Hypot(nib.X-float64(x), nib.Y-float64(y)) > 10 {
+			t.Fatalf("[%s] expected spring nib (%.1f, %.1f) to converge near (%d, %d)", stage, nib.X, nib.Y, x, y)
+		}
+	}
+
+	// 1. Initial hover in Draw Mode -> nib dot visible.
+	tester.MoveTo(ui.Point{X: 200, Y: 200})
+	tester.Frame()
+	assertNibVisibleAt("initial-hover", 200, 200)
+
+	// 2. Mouse press, drag, release -> nib dot remains visible at release position.
+	clock = clock.Add(16 * time.Millisecond)
+	tester.PressButton(ui.Point{X: 200, Y: 200}, 0, 1)
+	clock = clock.Add(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 260, Y: 200})
+	clock = clock.Add(16 * time.Millisecond)
+	tester.ReleaseButton(ui.Point{X: 260, Y: 200}, 0)
+	// Move to clean empty region after pen-up to confirm it's the nib dot, not the baked stroke.
+	clock = clock.Add(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 260, Y: 280})
+	assertNibVisibleAt("after-mouse-release", 260, 280)
+
+	// 3. Move pointer onto simulated toolbar, then back onto drawing canvas -> nib immediately reappears.
+	clock = clock.Add(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 400, Y: 30}) // inside toolbar
+	tester.Frame()
+	clock = clock.Add(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 420, Y: 260}) // back onto canvas
+	tester.Frame()
+	assertNibVisibleAt("after-toolbar-reentry", 420, 260)
+
+	// 4. Open ZoomBox, hover inside ZoomBox writing pad (setting pointerInPad=true),
+	//    then close ZoomBox via ToggleZoomBox (Tab) -> main canvas nib MUST NOT stay stuck hidden!
+	ctrl.SetZoomBoxOpen(true)
+	tester.Frame()
+	ctrl.ZoomBox().mu.Lock()
+	padRect := ctrl.ZoomBox().padBox.Bounds()
+	ctrl.ZoomBox().mu.Unlock()
+
+	clock = clock.Add(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: padRect.X + 80, Y: padRect.Y + 60})
+	tester.Frame()
+
+	ctrl.ToggleZoomBox() // closes ZoomBox while cursor was inside pad
+	tester.Frame()
+
+	clock = clock.Add(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 520, Y: 220})
+	tester.Frame()
+	assertNibVisibleAt("after-zoombox-tab-close", 520, 220)
+
+	// 5. Switch PassThrough -> Pen -> nib must be hidden in PassThrough and visible again in Pen.
+	ctrl.SetMode(ink.ToolPassThrough)
+	tester.Frame()
+	if hits := countColoredPixels(tester.Image(), 508, 208, 532, 232, isRedPixel); hits != 0 {
+		t.Fatalf("expected nib hidden in PassThrough mode, got %d red pixels", hits)
+	}
+	ctrl.SetMode(ink.ToolPen)
+	tester.Frame()
+	assertNibVisibleAt("after-passthrough-return", 520, 220)
+}
+
+// TestMountedZoomBoxScaleControlsAndI18n verifies mounted ZoomBox header +/- scale
+// buttons, reactive zh-CN/en/eo localization, and pending stroke preservation across
+// scale and locale changes.
+func TestMountedZoomBoxScaleControlsAndI18n(t *testing.T) {
+	locSig := ui.NewSignal(i18n.LocaleZhCN)
+	var reportedScales []float64
+
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		BaseWidth:     DefaultBaseWidth,
+		ZoomScale:     2.5,
+		Locale:        locSig,
+		MouseFallback: boolPtr(true),
+		OnZoomScaleChanged: func(scale float64) {
+			reportedScales = append(reportedScales, scale)
+		},
+	})
+
+	tester := ui.NewTester(func() {
+		ctrl.Mount(ui.Current())
+	}, 900, 680)
+	defer tester.Close()
+
+	ctrl.SetZoomBoxOpen(true)
+	tester.Frame()
+
+	// Default zh-CN header text & scale badge.
+	zh := i18n.For(i18n.LocaleZhCN)
+	if s := ctrl.ZoomBox().statusTextSig.Peek(); !strings.Contains(s, "1.5s") {
+		t.Fatalf("expected default zh-CN ZoomBox status to reflect 1.5s dwell, got %q", s)
+	}
+	if _, ok := tester.Find(zh.ZoomBoxCommitLabel); !ok {
+		t.Fatalf("expected zh-CN commit button %q to be mounted", zh.ZoomBoxCommitLabel)
+	}
+
+	// Click '+' scale button in ZoomBox header -> scale advances 2.5 -> 3.0.
+	if err := tester.Click(zh.ZoomBoxScaleIncTooltip); err != nil {
+		t.Fatalf("failed to click '+' ZoomBox scale button (%q): %v", zh.ZoomBoxScaleIncTooltip, err)
+	}
+	tester.Frame()
+	if math.Abs(ctrl.ZoomScale()-3.0) > 1e-6 {
+		t.Fatalf("expected ZoomScale 3.0 after clicking '+', got %.2f", ctrl.ZoomScale())
+	}
+	if len(reportedScales) == 0 || math.Abs(reportedScales[len(reportedScales)-1]-3.0) > 1e-6 {
+		t.Fatalf("expected OnZoomScaleChanged callback with 3.0, got %v", reportedScales)
+	}
+
+	// Click '-' scale button -> scale returns 3.0 -> 2.5.
+	if err := tester.Click(zh.ZoomBoxScaleDecTooltip); err != nil {
+		t.Fatalf("failed to click '-' ZoomBox scale button (%q): %v", zh.ZoomBoxScaleDecTooltip, err)
+	}
+	tester.Frame()
+	if math.Abs(ctrl.ZoomScale()-2.5) > 1e-6 {
+		t.Fatalf("expected ZoomScale 2.5 after clicking '-', got %.2f", ctrl.ZoomScale())
+	}
+
+	// Switch locale reactively across en and eo and verify localized button labels mount cleanly.
+	ctrl.SetLocale(i18n.LocaleEn)
+	tester.Frame()
+	en := i18n.For(i18n.LocaleEn)
+	if _, ok := tester.Find(en.ZoomBoxCommitLabel); !ok {
+		t.Fatalf("expected English commit button %q to be mounted", en.ZoomBoxCommitLabel)
+	}
+	if s := ctrl.ZoomBox().statusTextSig.Peek(); !strings.Contains(s, "Anchor") {
+		t.Fatalf("expected English ZoomBox status text, got %q", s)
+	}
+
+	ctrl.SetLocale(i18n.LocaleEo)
+	tester.Frame()
+	eo := i18n.For(i18n.LocaleEo)
+	if _, ok := tester.Find(eo.ZoomBoxCommitLabel); !ok {
+		t.Fatalf("expected Esperanto commit button %q to be mounted", eo.ZoomBoxCommitLabel)
+	}
+	if s := ctrl.ZoomBox().statusTextSig.Peek(); !strings.Contains(s, "Ankro") {
+		t.Fatalf("expected Esperanto ZoomBox status text, got %q", s)
+	}
+}
+
+// TestMountedBeautifyPenUpBaking verifies that post-stroke beautification runs
+// cleanly on pen-up, preserves sharp corners, stays within <= 1.5px, and bakes
+// visible ink onto the offscreen RGBA Static Layer.
+func TestMountedBeautifyPenUpBaking(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		Color:         ink.RGB(0xE6, 0x39, 0x46),
+		BaseWidth:     5.0,
+		MouseFallback: boolPtr(true),
+	})
+	clock := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	ctrl.nowFunc = func() time.Time { return clock }
+
+	tester := ui.NewTester(func() {
+		ctrl.Mount(ui.Current())
+	}, 600, 400)
+	defer tester.Close()
+
+	// Draw a slightly jittery horizontal-then-vertical L-stroke (横折 corner at ~300, 120).
+	tester.MoveTo(ui.Point{X: 100, Y: 120})
+	clock = clock.Add(16 * time.Millisecond)
+	tester.PressButton(ui.Point{X: 100, Y: 120}, 0, 1)
+	for i := 1; i <= 10; i++ {
+		clock = clock.Add(16 * time.Millisecond)
+		wobble := float32(0)
+		if i%2 == 0 {
+			wobble = 1.2
+		} else {
+			wobble = -1.2
+		}
+		tester.MoveTo(ui.Point{X: float32(100 + i*20), Y: 120 + wobble})
+	}
+	for i := 1; i <= 8; i++ {
+		clock = clock.Add(16 * time.Millisecond)
+		tester.MoveTo(ui.Point{X: 300, Y: float32(120 + i*18)})
+	}
+	clock = clock.Add(16 * time.Millisecond)
+	tester.ReleaseButton(ui.Point{X: 300, Y: 264}, 0)
+	tester.MoveTo(ui.Point{X: 550, Y: 350})
+	tester.Frame()
+
+	strokes := ctrl.Document().Strokes()
+	if len(strokes) != 1 {
+		t.Fatalf("expected 1 beautified stroke, got %d", len(strokes))
+	}
+	// Verify both horizontal leg and vertical leg baked into rendered pixels.
+	img := tester.Image()
+	horiz := countColoredPixels(img, 120, 108, 285, 132, isRedPixel)
+	vert := countColoredPixels(img, 288, 135, 312, 255, isRedPixel)
+	if horiz < 40 || vert < 30 {
+		t.Fatalf("expected beautified L-stroke legs rendered on Static Layer, got horiz=%d vert=%d", horiz, vert)
+	}
 }

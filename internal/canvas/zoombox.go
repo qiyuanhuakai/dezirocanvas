@@ -11,14 +11,26 @@ import (
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/theme"
 	recipesnative "github.com/qiyuanhuakai/deziro-ui/packages/ui-presets/recipes/native"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
 
 const (
-	// DefaultZoomScale is the default magnification factor of the Local Zoom Box (Spec Section 6.1).
+	// DefaultZoomScale is the default magnification factor of the Local Zoom Box.
 	DefaultZoomScale = 2.5
-	// DefaultZoomDwellDuration is the default pen-up dwell before auto-commit (Spec Section 6.1: 600ms).
-	DefaultZoomDwellDuration = 600 * time.Millisecond
+	// MinZoomScale is the minimum supported magnification factor.
+	MinZoomScale = 1.5
+	// MaxZoomScale is the maximum supported magnification factor.
+	MaxZoomScale = 4.0
+	// ZoomScaleStep is the +/- button increment for ZoomBox magnification.
+	ZoomScaleStep = 0.5
+	// DefaultZoomDwellDuration is the default pen-up dwell before auto-commit (1.5s,
+	// giving comfortable time for multi-stroke Chinese/English handwriting).
+	DefaultZoomDwellDuration = 1500 * time.Millisecond
+	// MinZoomDwellDuration is the minimum non-zero dwell duration before auto-commit.
+	MinZoomDwellDuration = 600 * time.Millisecond
+	// MaxZoomDwellDuration is the maximum dwell duration before auto-commit.
+	MaxZoomDwellDuration = 4000 * time.Millisecond
 	// DefaultZoomBoxWidth is the logical DIP width of the enlarged writing pad.
 	DefaultZoomBoxWidth = 560.0
 	// DefaultZoomBoxHeight is the logical DIP height of the enlarged writing pad.
@@ -31,7 +43,36 @@ const (
 	DefaultZoomLineSpacing = 12.0
 )
 
-// ZoomBoxConfig configures the 2.5x Local Zoom Box.
+// ClampZoomScale clamps a ZoomBox magnification factor to [MinZoomScale, MaxZoomScale],
+// returning DefaultZoomScale for non-positive or non-finite inputs.
+func ClampZoomScale(scale float64) float64 {
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
+		return DefaultZoomScale
+	}
+	return clampFloat(scale, MinZoomScale, MaxZoomScale)
+}
+
+// ClampZoomDwellDuration clamps a ZoomBox dwell auto-commit duration.
+// 0 disables auto-commit (manual Enter / Commit button only); negative values
+// default to DefaultZoomDwellDuration; positive values clamp to
+// [MinZoomDwellDuration, MaxZoomDwellDuration].
+func ClampZoomDwellDuration(d time.Duration) time.Duration {
+	if d == 0 {
+		return 0
+	}
+	if d < 0 {
+		return DefaultZoomDwellDuration
+	}
+	if d < MinZoomDwellDuration {
+		return MinZoomDwellDuration
+	}
+	if d > MaxZoomDwellDuration {
+		return MaxZoomDwellDuration
+	}
+	return d
+}
+
+// ZoomBoxConfig configures the adjustable Local Zoom Box.
 type ZoomBoxConfig struct {
 	Scale         float64
 	DwellDuration time.Duration
@@ -40,11 +81,16 @@ type ZoomBoxConfig struct {
 	Margin        float64
 	AdvanceGap    float64
 	LineSpacing   float64
-	InputConfig   ink.InputConfig
+	Locale            *ui.Signal[i18n.Locale]
+	BeautifyEnabled   *bool // nil defaults to true
+	PredictionEnabled *bool // nil defaults to true
+	InputConfig       ink.InputConfig
 	StyleProvider func() ink.StrokeStyle
 	IsDark        func() bool
 	OnCommit      func(strokes []*ink.Stroke)
 	OnStateChange func()
+	OnScaleChange func(scale float64)
+	OnDwellChange func(d time.Duration)
 	OnHoverPad    func(in bool)
 	OnClose       func()
 }
@@ -72,8 +118,11 @@ type ZoomBox struct {
 	anchorInit bool
 	lineStartX float64
 
-	input          *ink.InputController
-	pendingStrokes []*ink.Stroke
+	input             *ink.InputController
+	beautifyEnabled   bool
+	predictionEnabled bool
+	predictionHorizon time.Duration
+	pendingStrokes    []*ink.Stroke
 	activeOutline  [][2]float64
 	activeStyle    ink.StrokeStyle
 
@@ -86,6 +135,10 @@ type ZoomBox struct {
 	uiCtx            *ui.Context
 	padBox           ui.Element
 	statusTextSig    *ui.Signal[string]
+	statusRevSig     *ui.Signal[uint64]
+	scaleSig         *ui.Signal[float64]
+	dwellSig         *ui.Signal[time.Duration]
+	localeSig        *ui.Signal[i18n.Locale]
 	dwellTimerCancel func()
 	dwellTimerGen    uint64
 	afterFunc        func(d time.Duration, fn func()) func()
@@ -95,19 +148,20 @@ type ZoomBox struct {
 	isDark        func() bool
 	onCommit      func(strokes []*ink.Stroke)
 	onStateChange func()
+	onScaleChange func(scale float64)
+	onDwellChange func(d time.Duration)
 	onHoverPad    func(in bool)
 	onClose       func()
 }
 
-// NewZoomBox creates a 2.5x Local Zoom Box controller.
+// NewZoomBox creates an adjustable Local Zoom Box controller.
 func NewZoomBox(cfg ZoomBoxConfig) *ZoomBox {
-	scale := cfg.Scale
-	if scale <= 0 {
-		scale = DefaultZoomScale
-	}
+	scale := ClampZoomScale(cfg.Scale)
 	dwell := cfg.DwellDuration
 	if dwell <= 0 {
 		dwell = DefaultZoomDwellDuration
+	} else {
+		dwell = ClampZoomDwellDuration(dwell)
 	}
 	padW := cfg.PadWidth
 	if padW <= 0 {
@@ -137,41 +191,186 @@ func NewZoomBox(cfg ZoomBoxConfig) *ZoomBox {
 	inputCtrl := ink.NewInputController(inputCfg)
 	inputCtrl.SetMode(ink.ToolPen, time.Now())
 
+	localeSig := cfg.Locale
+	if localeSig == nil {
+		localeSig = ui.NewSignal(i18n.DefaultLocale)
+	}
+	beautifyEnabled := true
+	if cfg.BeautifyEnabled != nil {
+		beautifyEnabled = *cfg.BeautifyEnabled
+	}
+	predictionEnabled := true
+	if cfg.PredictionEnabled != nil {
+		predictionEnabled = *cfg.PredictionEnabled
+	}
+
 	z := &ZoomBox{
-		scale:         scale,
-		dwellDuration: dwell,
-		padWidth:      padW,
-		padHeight:     padH,
-		margin:        margin,
-		advanceGap:    advanceGap,
-		lineSpacing:   lineSpacing,
-		anchor:        ink.Vec2{X: margin, Y: margin * 2},
-		lineStartX:    margin,
-		input:         inputCtrl,
-		statusTextSig: ui.NewSignal(""),
+		scale:             scale,
+		dwellDuration:     dwell,
+		padWidth:          padW,
+		padHeight:         padH,
+		margin:            margin,
+		advanceGap:        advanceGap,
+		lineSpacing:       lineSpacing,
+		anchor:            ink.Vec2{X: margin, Y: margin * 2},
+		lineStartX:        margin,
+		input:             inputCtrl,
+		beautifyEnabled:   beautifyEnabled,
+		predictionEnabled: predictionEnabled,
+		predictionHorizon: ink.DefaultPredictionHorizon,
+		statusTextSig:     ui.NewSignal(""),
+		statusRevSig:  ui.NewSignal(uint64(0)),
+		scaleSig:      ui.NewSignal(scale),
+		dwellSig:      ui.NewSignal(dwell),
+		localeSig:     localeSig,
 		styleProvider: cfg.StyleProvider,
 		isDark:        cfg.IsDark,
 		onCommit:      cfg.OnCommit,
 		onStateChange: cfg.OnStateChange,
+		onScaleChange: cfg.OnScaleChange,
+		onDwellChange: cfg.OnDwellChange,
 		onHoverPad:    cfg.OnHoverPad,
 		onClose:       cfg.OnClose,
 	}
-	z.setStatusText(z.formatStatusTextLocked())
+	z.setStatusText(z.formatStatusTextLocked(z.Locale()))
 	return z
 }
 
-// Scale returns the ZoomBox magnification factor (default 2.5).
+// Scale returns the ZoomBox magnification factor (default 2.5, range 1.5–4.0).
 func (z *ZoomBox) Scale() float64 {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	return z.scale
 }
 
-// DwellDuration returns the pen-up dwell delay before auto-committing strokes (default 600ms).
+// SetScale updates the ZoomBox magnification factor clamped to [MinZoomScale, MaxZoomScale],
+// re-clamps the target anchor rect, and notifies listeners/UI signals.
+func (z *ZoomBox) SetScale(scale float64) {
+	clamped := ClampZoomScale(scale)
+	z.mu.Lock()
+	if math.Abs(z.scale-clamped) <= 1e-6 {
+		z.mu.Unlock()
+		return
+	}
+	z.scale = clamped
+	if z.anchorInit {
+		z.anchor = z.clampAnchorLocked(z.anchor)
+	}
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
+	onScale := z.onScaleChange
+	onState := z.onStateChange
+	z.mu.Unlock()
+
+	z.sigMu.Lock()
+	if z.scaleSig != nil {
+		z.scaleSig.Set(clamped)
+	}
+	z.sigMu.Unlock()
+	z.setStatusText(statusMsg)
+
+	if onScale != nil {
+		onScale(clamped)
+	}
+	if onState != nil {
+		onState()
+	}
+	z.Repaint()
+}
+
+// AdjustScale adjusts the ZoomBox magnification by delta (e.g. +0.5 or -0.5),
+// snapping cleanly to 0.1 increments within [MinZoomScale, MaxZoomScale].
+func (z *ZoomBox) AdjustScale(delta float64) {
+	next := math.Round((z.Scale()+delta)*10.0) / 10.0
+	z.SetScale(next)
+}
+
+// DwellDuration returns the pen-up dwell delay before auto-committing strokes
+// (default 1500ms; 0 means auto-commit disabled / manual Enter only).
 func (z *ZoomBox) DwellDuration() time.Duration {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	return z.dwellDuration
+}
+
+// SetDwellDuration updates the pen-up dwell auto-commit duration.
+// Pass 0 to disable auto-commit (manual Enter / Commit button only); positive
+// values are clamped to [MinZoomDwellDuration, MaxZoomDwellDuration].
+func (z *ZoomBox) SetDwellDuration(d time.Duration) {
+	clamped := ClampZoomDwellDuration(d)
+	z.mu.Lock()
+	if z.dwellDuration == clamped {
+		z.mu.Unlock()
+		return
+	}
+	z.dwellDuration = clamped
+	var reschedule bool
+	if clamped == 0 {
+		z.cancelDwellTimerLocked()
+		z.dwellPending = false
+	} else if len(z.pendingStrokes) > 0 && !z.input.IsDrawing() {
+		z.dwellPending = true
+		if z.lastPenUpTime.IsZero() {
+			z.lastPenUpTime = z.nowLocked()
+		}
+		reschedule = true
+	}
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
+	onDwell := z.onDwellChange
+	onState := z.onStateChange
+	z.mu.Unlock()
+
+	z.sigMu.Lock()
+	if z.dwellSig != nil {
+		z.dwellSig.Set(clamped)
+	}
+	z.sigMu.Unlock()
+	z.setStatusText(statusMsg)
+
+	if reschedule {
+		z.scheduleDwellTimer()
+	}
+	if onDwell != nil {
+		onDwell(clamped)
+	}
+	if onState != nil {
+		onState()
+	}
+}
+
+// Locale returns the active UI locale for ZoomBox labels and status hints.
+func (z *ZoomBox) Locale() i18n.Locale {
+	return z.peekLocale()
+}
+
+// SetLocale updates the reactive UI locale signal and refreshes status text.
+func (z *ZoomBox) SetLocale(loc i18n.Locale) {
+	z.sigMu.Lock()
+	if z.localeSig != nil {
+		z.localeSig.Set(loc)
+	}
+	z.sigMu.Unlock()
+
+	z.mu.Lock()
+	statusMsg := z.formatStatusTextLocked(loc)
+	z.mu.Unlock()
+	z.setStatusText(statusMsg)
+}
+
+// LocaleSignal returns the reactive UI locale signal powering ZoomBox copy.
+func (z *ZoomBox) LocaleSignal() *ui.Signal[i18n.Locale] {
+	z.sigMu.Lock()
+	defer z.sigMu.Unlock()
+	return z.localeSig
+}
+
+func (z *ZoomBox) peekLocale() i18n.Locale {
+	z.sigMu.Lock()
+	sig := z.localeSig
+	z.sigMu.Unlock()
+	if sig != nil {
+		return sig.Peek()
+	}
+	return i18n.DefaultLocale
 }
 
 // PadSize returns the local logical dimensions of the enlarged ZoomBox writing pad.
@@ -205,7 +404,7 @@ func (z *ZoomBox) SetOpen(open bool) bool {
 		z.activeOutline = nil
 		z.dwellPending = false
 	}
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	z.mu.Unlock()
 	z.setStatusText(statusMsg)
 	z.Repaint()
@@ -222,7 +421,7 @@ func (z *ZoomBox) CloseAndClear() {
 	z.activeOutline = nil
 	z.dwellPending = false
 	z.open = false
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onHover := z.onHoverPad
 	onState := z.onStateChange
 	onClose := z.onClose
@@ -249,7 +448,7 @@ func (z *ZoomBox) ClearPending() {
 	z.pendingStrokes = nil
 	z.activeOutline = nil
 	z.dwellPending = false
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
 
@@ -273,7 +472,7 @@ func (z *ZoomBox) SetViewportSize(w, h float64) {
 	} else {
 		z.anchor = z.clampAnchorLocked(z.anchor)
 	}
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	z.mu.Unlock()
 	z.setStatusText(statusMsg)
 }
@@ -306,7 +505,7 @@ func (z *ZoomBox) SetAnchor(x, y float64) {
 	z.anchor = z.clampAnchorLocked(ink.Vec2{X: x, Y: y})
 	z.lineStartX = z.anchor.X
 	z.anchorInit = true
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
 
@@ -324,7 +523,7 @@ func (z *ZoomBox) SetAnchorCenteredY(x, y float64) {
 	z.anchor = z.clampAnchorLocked(ink.Vec2{X: x, Y: y - boxH*0.5})
 	z.lineStartX = z.anchor.X
 	z.anchorInit = true
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
 
@@ -418,6 +617,38 @@ func (z *ZoomBox) SetHoldKey(key ink.HoldKey) {
 	z.mu.Unlock()
 }
 
+// SetSniperSlowdown toggles Hold-to-Draw software low-DPI delta slowdown inside the ZoomBox.
+func (z *ZoomBox) SetSniperSlowdown(enabled bool) {
+	z.mu.Lock()
+	z.input.SetSniperSlowdown(enabled)
+	z.mu.Unlock()
+}
+
+// SetPrecisionScale updates Hold-to-Draw sniper delta scale inside the ZoomBox.
+func (z *ZoomBox) SetPrecisionScale(scale float64) {
+	z.mu.Lock()
+	z.input.SetPrecisionScale(scale)
+	z.mu.Unlock()
+}
+
+// SetBeautifyEnabled toggles post-stroke beautification for strokes finished inside the ZoomBox.
+func (z *ZoomBox) SetBeautifyEnabled(enabled bool) {
+	z.mu.Lock()
+	z.beautifyEnabled = enabled
+	z.mu.Unlock()
+}
+
+// SetPredictionEnabled toggles transient 1-frame live stroke prediction inside the ZoomBox.
+func (z *ZoomBox) SetPredictionEnabled(enabled bool) {
+	z.mu.Lock()
+	z.predictionEnabled = enabled
+	if z.input.IsDrawing() {
+		z.updateActiveOutlineLocked()
+	}
+	z.mu.Unlock()
+	z.Repaint()
+}
+
 // PendingCount returns the number of uncommitted completed strokes waiting in the ZoomBox.
 func (z *ZoomBox) PendingCount() int {
 	z.mu.Lock()
@@ -483,11 +714,9 @@ func (z *ZoomBox) HandlePointerAt(kind ui.PointerEventKind, lx, ly float64, butt
 
 	case ui.PointerRelease:
 		if button == 0 {
-			if z.input.IsDrawing() {
-				moveRes := z.input.OnPointerMove(lx, ly, now)
-				if moveRes.Action == ink.ActionStrokeUpdate {
-					z.updateActiveOutlineLocked()
-				}
+			moveRes := z.input.OnPointerMove(lx, ly, now)
+			if moveRes.Action == ink.ActionStrokeUpdate {
+				z.updateActiveOutlineLocked()
 			}
 			res := z.input.OnMouseUp(now)
 			startDwellTimer = z.applyInputResultLocked(res, baseStyle, now)
@@ -498,7 +727,7 @@ func (z *ZoomBox) HandlePointerAt(kind ui.PointerEventKind, lx, ly float64, butt
 		startDwellTimer = z.applyInputResultLocked(res, baseStyle, now)
 	}
 
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
 
@@ -531,7 +760,7 @@ func (z *ZoomBox) HandleKeyDownAt(key string, now time.Time) bool {
 		return false
 	}
 	startDwellTimer := z.applyInputResultLocked(res, baseStyle, now)
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
 
@@ -561,7 +790,7 @@ func (z *ZoomBox) HandleKeyUpAt(key string, now time.Time) bool {
 		return false
 	}
 	startDwellTimer := z.applyInputResultLocked(res, baseStyle, now)
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
 
@@ -587,7 +816,7 @@ func (z *ZoomBox) HandleFocusLost(now time.Time) {
 	z.mu.Lock()
 	res := z.input.OnFocusLost(now)
 	startDwellTimer := z.applyInputResultLocked(res, baseStyle, now)
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	z.mu.Unlock()
 
 	z.setStatusText(statusMsg)
@@ -597,14 +826,16 @@ func (z *ZoomBox) HandleFocusLost(now time.Time) {
 	z.Repaint()
 }
 
-// CheckDwellCommit commits all pending ZoomBox strokes if at least DwellDuration (default 600ms)
-// has elapsed since the last pen-up and no stroke is currently active.
+// CheckDwellCommit commits all pending ZoomBox strokes if auto-commit is enabled
+// (DwellDuration > 0), at least DwellDuration has elapsed since the last pen-up,
+// and no stroke is currently active.
 func (z *ZoomBox) CheckDwellCommit(now time.Time) []*ink.Stroke {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	z.mu.Lock()
-	shouldCommit := z.dwellPending &&
+	shouldCommit := z.dwellDuration > 0 &&
+		z.dwellPending &&
 		len(z.pendingStrokes) > 0 &&
 		!z.input.IsDrawing() &&
 		!z.lastPenUpTime.IsZero() &&
@@ -634,7 +865,8 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 	if z.input.IsDrawing() {
 		res := z.input.OnFocusLost(now)
 		if res.Action == ink.ActionStrokeEnd && len(res.Points) > 0 {
-			st := ink.BuildStroke(res.Points, z.activeStyle, nil)
+			pts := z.beautifyLocalPointsLocked(res.Points)
+			st := ink.BuildStroke(pts, z.activeStyle, nil)
 			if st != nil {
 				st.FinishedAt = now
 				z.pendingStrokes = append(z.pendingStrokes, st)
@@ -670,7 +902,7 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 	if len(transformed) > 0 {
 		z.advanceAnchorLocked(committedBounds)
 	}
-	statusMsg := z.formatStatusTextLocked()
+	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 
 	onCommit := z.onCommit
 	onState := z.onStateChange
@@ -695,7 +927,12 @@ func (z *ZoomBox) PreviewCanvasStrokes() []*ink.Stroke {
 	ax, ay := z.anchor.X, z.anchor.Y
 	pending := make([]*ink.Stroke, len(z.pendingStrokes))
 	copy(pending, z.pendingStrokes)
-	activePts := z.input.ActivePoints()
+	var activePts []ink.RawPoint
+	if z.predictionEnabled {
+		activePts = z.input.PredictedPoints(z.predictionHorizon)
+	} else {
+		activePts = z.input.ActivePoints()
+	}
 	activeStyle := z.activeStyle
 	z.mu.Unlock()
 
@@ -740,20 +977,25 @@ func (z *ZoomBox) Repaint() {
 	}
 }
 
-// MountOverlay builds the bottom-docked 2.5x Zoom Box inside a deziro-ui themed card container.
+// MountOverlay builds the bottom-docked adjustable Zoom Box inside a deziro-ui themed card container.
 func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 	z.AttachContext(ctx)
 
-	dark := false
-	if z.isDark != nil {
-		dark = z.isDark()
+	resolveDark := func() bool {
+		if th := ctx.Theme(); th != nil {
+			return th.Dark
+		}
+		if z.isDark != nil {
+			return z.isDark()
+		}
+		return false
 	}
+
+	dark := resolveDark()
 	mode := "light"
 	if dark {
 		mode = "dark"
 	}
-	tokens := theme.Select(mode)
-	kit := controls.NewKit(tokens, dark).WithCompactControls()
 	frame := recipesnative.FloatingPanel("mica", mode)
 
 	padW, padH := z.PadSize()
@@ -784,55 +1026,135 @@ func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 						if th := ctx.Theme(); th != nil && th.Surface.IsSet() {
 							return th.Surface.Alpha(0.94)
 						}
-						if dark {
+						if resolveDark() {
 							return style.RGBA(28, 30, 36, 0.94)
 						}
 						return style.RGBA(250, 250, 252, 0.95)
 					}, 12, 10).Children(func() {
-						// Card Header: Title + Status Hint + deziro-ui action buttons.
-						ui.Row().
-							Style(
-								style.Width(style.Fill),
-								style.Align(style.Center),
-								style.Justify(style.SpaceBetween),
-								style.Gap(8),
-							).
-							Children(func() {
-								ui.Column().Style(style.Gap(2)).Children(func() {
-									ui.Text("2.5× 放大书写盒").Style(
-										style.FontSize(13),
-										style.FontWeight(600),
-										style.TextColor(style.Palette.Text),
-									)
-									ui.Text(z.statusTextSig).Style(
-										style.FontSize(11),
-										style.TextColor(style.Palette.TextMuted),
-									)
-								})
+						// Reactive Card Header: Localized Title + Status Hint + deziro-ui scale & action buttons.
+						// Kept separate from the writing pad below so scale/locale updates never unmount the pad.
+						ui.Dynamic(func() {
+							loc := z.localeSig.Get()
+							scale := z.scaleSig.Get()
+							_ = z.dwellSig.Get()
+							_ = z.statusRevSig.Get()
+							strings := i18n.For(loc)
 
-								ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-									kit.Button(ctx, controls.ButtonOptions{
-										Label:   "落笔 (Enter)",
-										Primary: true,
-									}).OnClick(func() {
-										z.Commit(time.Now())
+							curDark := resolveDark()
+							curMode := "light"
+							if curDark {
+								curMode = "dark"
+							}
+							kit := controls.NewKit(theme.Select(curMode), curDark).WithCompactControls()
+
+							z.mu.Lock()
+							statusText := z.formatStatusTextLocked(loc)
+							z.mu.Unlock()
+
+							ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+								ui.Row().
+									Style(
+										style.Width(style.Fill),
+										style.Align(style.Center),
+										style.Justify(style.SpaceBetween),
+										style.Gap(8),
+									).
+									Children(func() {
+										ui.Text(strings.ZoomBoxTitle(scale)).Style(
+											style.FontSize(13),
+											style.FontWeight(600),
+											style.TextColor(style.Palette.Text),
+										)
+
+										ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+											// Compact magnification controls (- [2.5x] +) using deziro-ui ActionButtonPaint
+											// with the exact rounded-square button corner radius matching the Settings icon.
+											canDec := scale > MinZoomScale+1e-6
+											canInc := scale < MaxZoomScale-1e-6
+
+											decBtn := ui.ButtonBase().
+												Key("zoombox-scale-dec").
+												Label(strings.ZoomBoxScaleDecTooltip).
+												Tooltip(strings.ZoomBoxScaleDecTooltip).
+												Disabled(!canDec).
+												FocusRing(true).
+												Style(
+													style.Width(26),
+													style.Height(26),
+													style.Align(style.Center),
+													style.Justify(style.Center),
+													style.Cursor(style.CursorPointer),
+													kit.ActionButtonPaint(ctx, nil),
+												).
+												OnClick(func() {
+													z.AdjustScale(-ZoomScaleStep)
+												})
+											decBtn.Children(func() {
+												if icon := controls.Glyph("Minus"); icon != nil {
+													ui.Icon(icon).Style(style.Width(13), style.Height(13)).PassThrough(true)
+												}
+											})
+
+											ui.Text(strings.ZoomBoxScaleBadge(scale)).Style(
+												style.FontSize(12),
+												style.FontWeight(600),
+												style.TextColor(style.Palette.Text),
+												style.MinWidth(34),
+												style.Align(style.Center),
+											)
+
+											incBtn := ui.ButtonBase().
+												Key("zoombox-scale-inc").
+												Label(strings.ZoomBoxScaleIncTooltip).
+												Tooltip(strings.ZoomBoxScaleIncTooltip).
+												Disabled(!canInc).
+												FocusRing(true).
+												Style(
+													style.Width(26),
+													style.Height(26),
+													style.Align(style.Center),
+													style.Justify(style.Center),
+													style.Cursor(style.CursorPointer),
+													kit.ActionButtonPaint(ctx, nil),
+												).
+												OnClick(func() {
+													z.AdjustScale(ZoomScaleStep)
+												})
+											incBtn.Children(func() {
+												if icon := controls.Glyph("Plus"); icon != nil {
+													ui.Icon(icon).Style(style.Width(13), style.Height(13)).PassThrough(true)
+												}
+											})
+
+											kit.Button(ctx, controls.ButtonOptions{
+												Label:   strings.ZoomBoxCommitLabel,
+												Primary: true,
+											}).Key("zoombox-commit").OnClick(func() {
+												z.Commit(time.Now())
+											})
+
+											kit.Button(ctx, controls.ButtonOptions{
+												Label: strings.ZoomBoxClearLabel,
+											}).Key("zoombox-clear").OnClick(func() {
+												z.ClearPending()
+											})
+
+											kit.Button(ctx, controls.ButtonOptions{
+												Label: strings.ZoomBoxCloseLabel,
+											}).Key("zoombox-close").OnClick(func() {
+												z.CloseAndClear()
+											})
+										})
 									})
 
-									kit.Button(ctx, controls.ButtonOptions{
-										Label: "清空",
-									}).OnClick(func() {
-										z.ClearPending()
-									})
-
-									kit.Button(ctx, controls.ButtonOptions{
-										Label: "关闭 (Esc)",
-									}).OnClick(func() {
-										z.CloseAndClear()
-									})
-								})
+								ui.Text(statusText).Style(
+									style.FontSize(11),
+									style.TextColor(style.Palette.TextMuted),
+								)
 							})
+						})
 
-						// Enlarged 2.5x Writing Surface inside the deziro-ui card.
+						// Enlarged Writing Surface inside the deziro-ui card.
 						pad := ui.Box().
 							Style(
 								style.Width(float32(padW)),
@@ -903,6 +1225,11 @@ func (z *ZoomBox) drawPad(p *ui.Painter, r ui.Rect) {
 	isDrawing := z.input.IsDrawing()
 	isPenDown := z.input.IsPenDown()
 	nib, hasCursor := z.input.NibPosition()
+	if hasCursor && isDrawing && z.predictionEnabled {
+		if predNib, ok := z.input.PredictedNib(z.predictionHorizon); ok {
+			nib = predNib
+		}
+	}
 	scale := z.scale
 	z.mu.Unlock()
 
@@ -949,21 +1276,42 @@ func (z *ZoomBox) applyInputResultLocked(res ink.InputResult, baseStyle ink.Stro
 	case ink.ActionStrokeEnd:
 		z.activeOutline = nil
 		if len(res.Points) > 0 {
-			st := ink.BuildStroke(res.Points, z.activeStyle, nil)
+			pts := z.beautifyLocalPointsLocked(res.Points)
+			st := ink.BuildStroke(pts, z.activeStyle, nil)
 			if st != nil {
 				st.FinishedAt = now
 				z.pendingStrokes = append(z.pendingStrokes, st)
 				z.lastPenUpTime = now
-				z.dwellPending = true
-				startDwellTimer = true
+				if z.dwellDuration > 0 {
+					z.dwellPending = true
+					startDwellTimer = true
+				}
 			}
 		}
 	}
 	return startDwellTimer
 }
 
+func (z *ZoomBox) beautifyLocalPointsLocked(points []ink.RawPoint) []ink.RawPoint {
+	if !z.beautifyEnabled || !z.activeStyle.Mode.IsDrawingTool() || len(points) < 3 {
+		return points
+	}
+	cfg := ink.DefaultBeautifyConfig()
+	cfg.Enabled = true
+	// Scale pixel tolerances by z.scale so after 1/scale commit onto the main
+	// canvas, max deviation remains <= ink.DefaultBeautifyMaxDeviation (1.5px).
+	cfg.Epsilon *= z.scale
+	cfg.MaxDeviation *= z.scale
+	return ink.BeautifyStroke(points, cfg)
+}
+
 func (z *ZoomBox) updateActiveOutlineLocked() {
-	pts := z.input.ActivePoints()
+	var pts []ink.RawPoint
+	if z.predictionEnabled {
+		pts = z.input.PredictedPoints(z.predictionHorizon)
+	} else {
+		pts = z.input.ActivePoints()
+	}
 	if len(pts) == 0 {
 		z.activeOutline = nil
 		return
@@ -1060,7 +1408,7 @@ func (z *ZoomBox) advanceAnchorLocked(committedBounds ink.Rect) {
 func (z *ZoomBox) scheduleDwellTimer() {
 	z.mu.Lock()
 	z.cancelDwellTimerLocked()
-	if !z.dwellPending || len(z.pendingStrokes) == 0 {
+	if z.dwellDuration <= 0 || !z.dwellPending || len(z.pendingStrokes) == 0 {
 		z.mu.Unlock()
 		return
 	}
@@ -1108,6 +1456,13 @@ func (z *ZoomBox) cancelDwellTimerLocked() {
 	}
 }
 
+func (z *ZoomBox) nowLocked() time.Time {
+	if z.nowFunc != nil {
+		return z.nowFunc()
+	}
+	return time.Now()
+}
+
 func (z *ZoomBox) now() time.Time {
 	z.mu.Lock()
 	fn := z.nowFunc
@@ -1123,21 +1478,25 @@ func (z *ZoomBox) setStatusText(msg string) {
 	if z.statusTextSig != nil {
 		z.statusTextSig.Set(msg)
 	}
+	if z.statusRevSig != nil {
+		z.statusRevSig.Set(z.statusRevSig.Peek() + 1)
+	}
 	z.sigMu.Unlock()
 }
 
-func (z *ZoomBox) formatStatusTextLocked() string {
-	if len(z.pendingStrokes) > 0 {
-		return fmt.Sprintf("已写 %d 笔 · 锚点 (%d, %d) · 停顿 %.1fs 或按 Enter 落笔",
-			len(z.pendingStrokes),
-			int(math.Round(z.anchor.X)),
-			int(math.Round(z.anchor.Y)),
-			z.dwellDuration.Seconds(),
-		)
+func (z *ZoomBox) formatStatusTextLocked(loc i18n.Locale) string {
+	s := i18n.For(loc)
+	ax := int(math.Round(z.anchor.X))
+	ay := int(math.Round(z.anchor.Y))
+	if z.dwellDuration <= 0 {
+		if len(z.pendingStrokes) > 0 {
+			return fmt.Sprintf("%d · (%d, %d) · %s", len(z.pendingStrokes), ax, ay, s.ZoomBoxCommitLabel)
+		}
+		return fmt.Sprintf("(%d, %d) · %s", ax, ay, s.ZoomBoxCommitLabel)
 	}
-	return fmt.Sprintf("锚点 (%d, %d) · 停顿 %.1fs 或按 Enter 落笔 · 点击主画布重定位",
-		int(math.Round(z.anchor.X)),
-		int(math.Round(z.anchor.Y)),
-		z.dwellDuration.Seconds(),
-	)
+	sec := z.dwellDuration.Seconds()
+	if len(z.pendingStrokes) > 0 {
+		return s.ZoomBoxStatusPending(len(z.pendingStrokes), ax, ay, sec)
+	}
+	return s.ZoomBoxStatusIdle(ax, ay, sec)
 }

@@ -352,3 +352,63 @@ func TestZoomBoxDwellTimerCancellationAndLaserCommit(t *testing.T) {
 	}
 }
 
+func TestZoomBoxAdjustableScaleAndDwellDefaults(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		ZoomPadWidth:  500,
+		ZoomPadHeight: 200,
+		MouseFallback: boolPtr(true),
+	})
+	ctrl.SetDisplaySize(1920, 1080, 1.0)
+
+	// Verify upgraded defaults: 2.5x scale and 1500ms dwell.
+	if math.Abs(ctrl.ZoomScale()-DefaultZoomScale) > 1e-6 {
+		t.Fatalf("expected default ZoomScale=%v, got %v", DefaultZoomScale, ctrl.ZoomScale())
+	}
+	if ctrl.ZoomDwellDuration() != DefaultZoomDwellDuration || DefaultZoomDwellDuration != 1500*time.Millisecond {
+		t.Fatalf("expected default ZoomDwellDuration=1500ms, got %v", ctrl.ZoomDwellDuration())
+	}
+
+	// Verify scale clamping [1.5, 4.0] and AnchorRect resize.
+	ctrl.SetZoomScale(1.0)
+	if math.Abs(ctrl.ZoomScale()-MinZoomScale) > 1e-6 {
+		t.Fatalf("expected clamped MinZoomScale=%v, got %v", MinZoomScale, ctrl.ZoomScale())
+	}
+	ctrl.SetZoomScale(9.5)
+	if math.Abs(ctrl.ZoomScale()-MaxZoomScale) > 1e-6 {
+		t.Fatalf("expected clamped MaxZoomScale=%v, got %v", MaxZoomScale, ctrl.ZoomScale())
+	}
+	ar4 := ctrl.ZoomBox().AnchorRect()
+	if math.Abs(ar4.Width()-125) > 1e-6 || math.Abs(ar4.Height()-50) > 1e-6 {
+		t.Fatalf("expected 4.0x AnchorRect 125x50, got %.2fx%.2f", ar4.Width(), ar4.Height())
+	}
+
+	// Verify dwell clamping [600ms, 4000ms] and 0 (manual Enter only).
+	ctrl.SetZoomDwellDuration(200 * time.Millisecond)
+	if ctrl.ZoomDwellDuration() != MinZoomDwellDuration {
+		t.Fatalf("expected 200ms clamped to MinZoomDwellDuration (%v), got %v", MinZoomDwellDuration, ctrl.ZoomDwellDuration())
+	}
+	ctrl.SetZoomDwellDuration(10 * time.Second)
+	if ctrl.ZoomDwellDuration() != MaxZoomDwellDuration {
+		t.Fatalf("expected 10s clamped to MaxZoomDwellDuration (%v), got %v", MaxZoomDwellDuration, ctrl.ZoomDwellDuration())
+	}
+
+	// Dwell = 0 disables auto-commit completely (must wait for manual Enter/Commit).
+	ctrl.SetZoomDwellDuration(0)
+	if ctrl.ZoomDwellDuration() != 0 {
+		t.Fatalf("expected 0 dwell duration to disable auto-commit, got %v", ctrl.ZoomDwellDuration())
+	}
+	ctrl.SetZoomBoxOpen(true)
+	t0 := time.Date(2026, 12, 19, 14, 15, 0, 0, time.UTC)
+	t1 := writeZoomStroke(ctrl.ZoomBox(), 20, 60, 220, 60, t0)
+	if ctrl.ZoomBox().DwellPending() {
+		t.Fatalf("expected DwellPending=false when dwell=0 (manual only)")
+	}
+	if committed := ctrl.ZoomBox().CheckDwellCommit(t1.Add(30 * time.Second)); len(committed) != 0 {
+		t.Fatalf("expected zero auto-commits when dwell=0, got %d", len(committed))
+	}
+	if committed := ctrl.ZoomBox().Commit(t1.Add(31 * time.Second)); len(committed) != 1 {
+		t.Fatalf("expected manual Commit to succeed when dwell=0, got %d", len(committed))
+	}
+}
+
