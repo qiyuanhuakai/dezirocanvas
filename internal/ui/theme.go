@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	presets "github.com/qiyuanhuakai/deziro-ui/packages/ui-presets"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-presets/recipes"
 	recipesnative "github.com/qiyuanhuakai/deziro-ui/packages/ui-presets/recipes/native"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 )
 
 // DefaultPresetID is the built-in deziro-ui preset used for the floating
@@ -29,15 +31,21 @@ const (
 	ThemeDark   ThemeMode = "dark"
 )
 
-// Label returns a human-readable display label for the theme mode.
+// Label returns a human-readable English display label for the theme mode.
 func (m ThemeMode) Label() string {
+	return m.LabelFor(i18n.LocaleEn)
+}
+
+// LabelFor returns the localized display label for the theme mode.
+func (m ThemeMode) LabelFor(loc i18n.Locale) string {
+	str := i18n.For(loc)
 	switch m {
 	case ThemeLight:
-		return "Light"
+		return str.ThemeLightLabel
 	case ThemeDark:
-		return "Dark"
+		return str.ThemeDarkLabel
 	default:
-		return "System"
+		return str.ThemeSystemLabel
 	}
 }
 
@@ -50,6 +58,11 @@ type ColorPreset struct {
 	Color style.Color
 }
 
+// LocalizedName returns the localized preset name for loc.
+func (p ColorPreset) LocalizedName(loc i18n.Locale) string {
+	return i18n.For(loc).ColorPresetName(p.ID, p.Name)
+}
+
 // PackRGBA packs 8-bit channels into 0xRRGGBBAA format.
 func PackRGBA(r, g, b, a uint8) uint32 {
 	return uint32(r)<<24 | uint32(g)<<16 | uint32(b)<<8 | uint32(a)
@@ -58,6 +71,12 @@ func PackRGBA(r, g, b, a uint8) uint32 {
 // UnpackRGBA unpacks 0xRRGGBBAA into 8-bit channels.
 func UnpackRGBA(rgba uint32) (r, g, b, a uint8) {
 	return uint8(rgba >> 24), uint8(rgba >> 16), uint8(rgba >> 8), uint8(rgba)
+}
+
+// FormatHexRGB formats a packed 0xRRGGBBAA color as uppercase #RRGGBB.
+func FormatHexRGB(rgba uint32) string {
+	r, g, b, _ := UnpackRGBA(rgba)
+	return fmt.Sprintf("#%02X%02X%02X", r, g, b)
 }
 
 // ColorFromRGBA converts a packed 0xRRGGBBAA color to a MyGo style.Color.
@@ -404,6 +423,20 @@ func (tm *ThemeManager) Tokens() theme.Tokens {
 // popover anchors repaint live on theme changes without remounting.
 func (tm *ThemeManager) DynamicKit() controls.Kit {
 	return (controls.Kit{}).WithCompactControls()
+}
+
+// ButtonRadius returns the active deziro-ui button corner radius used by
+// DynamicKit().ActionButtonPaint (e.g., 8px rounded-square for Mica).
+func (tm *ThemeManager) ButtonRadius(c *mygoui.Context) float32 {
+	if c != nil {
+		if th := tm.DynamicKit().Theme(c); th != nil && th.Radius > 0 {
+			return th.Radius
+		}
+	}
+	if th := tm.Theme(); th != nil && th.Radius > 0 {
+		return th.Radius
+	}
+	return 8
 }
 
 // Kit returns the active deziro-ui controls.Kit with compiled Mica recipes.

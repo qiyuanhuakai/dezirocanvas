@@ -2,12 +2,14 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/patterns"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
 
@@ -27,6 +29,10 @@ const (
 	// floating toolbar and the screen edge.
 	DefaultDockMargin float32 = 16
 
+	// ToolbarButtonSize is the unified logical size for every toolbar icon
+	// button (matching the deziro-ui Settings action button).
+	ToolbarButtonSize float32 = 30
+
 	// ToolbarOpacityActive is full opacity when hovered or a popover is open.
 	ToolbarOpacityActive float32 = 1.0
 	// ToolbarOpacityIdle is the crisp translucent floating resting opacity.
@@ -45,26 +51,60 @@ type ToolModeItem struct {
 	IconName string
 }
 
-// ToolModes returns the ordered list of modes presented in the floating
-// toolbar's segmented mode switcher group.
+// ToolModes returns the ordered list of modes with English labels.
 func ToolModes() []ToolModeItem {
+	return ToolModesFor(i18n.LocaleEn)
+}
+
+// ToolModesFor returns the ordered list of modes localized for loc.
+func ToolModesFor(loc i18n.Locale) []ToolModeItem {
+	str := i18n.For(loc)
 	return []ToolModeItem{
-		{Mode: ink.ToolPassThrough, ID: "pass-through", Label: "Pass-through", Tooltip: "Pass-through Mode (Alt+D)", IconName: "pointer"},
-		{Mode: ink.ToolPen, ID: "pen", Label: "Pen", Tooltip: "Brush Pen (Tapered Ink)", IconName: "pen"},
-		{Mode: ink.ToolHighlighter, ID: "highlighter", Label: "Highlighter", Tooltip: "Highlighter (Translucent)", IconName: "highlighter"},
-		{Mode: ink.ToolLaser, ID: "laser", Label: "Laser", Tooltip: "Presentation Laser (1.5s Auto-Fade)", IconName: "laser"},
-		{Mode: ink.ToolEraser, ID: "eraser", Label: "Eraser", Tooltip: "Whole-Stroke Eraser", IconName: "eraser"},
+		{Mode: ink.ToolPassThrough, ID: "pass-through", Label: str.ModePassThroughLabel, Tooltip: str.ModePassThroughTooltip, IconName: "pointer"},
+		{Mode: ink.ToolPen, ID: "pen", Label: str.ModePenLabel, Tooltip: str.ModePenTooltip, IconName: "pen"},
+		{Mode: ink.ToolHighlighter, ID: "highlighter", Label: str.ModeHighlighterLabel, Tooltip: str.ModeHighlighterTooltip, IconName: "highlighter"},
+		{Mode: ink.ToolLaser, ID: "laser", Label: str.ModeLaserLabel, Tooltip: str.ModeLaserTooltip, IconName: "laser"},
+		{Mode: ink.ToolEraser, ID: "eraser", Label: str.ModeEraserLabel, Tooltip: str.ModeEraserTooltip, IconName: "eraser"},
+	}
+}
+
+func localizedModeLabel(loc i18n.Locale, mode ink.ToolMode) string {
+	str := i18n.For(loc)
+	switch mode {
+	case ink.ToolPassThrough:
+		return str.ModePassThroughLabel
+	case ink.ToolPen:
+		return str.ModePenLabel
+	case ink.ToolHighlighter:
+		return str.ModeHighlighterLabel
+	case ink.ToolLaser:
+		return str.ModeLaserLabel
+	case ink.ToolEraser:
+		return str.ModeEraserLabel
+	default:
+		return mode.String()
 	}
 }
 
 // ToolbarState holds all reactive MyGo signals shared between the floating
-// toolbar, settings popover, canvas controller, and main window.
+// toolbar, settings popover, color/RGB picker, canvas controller, and main window.
 type ToolbarState struct {
+	Locale              *mygoui.Signal[i18n.Locale]
 	Mode                *mygoui.Signal[ink.ToolMode]
 	LastDrawMode        *mygoui.Signal[ink.ToolMode]
 	Color               *mygoui.Signal[uint32]
+	ColorR              *mygoui.Signal[float64]
+	ColorG              *mygoui.Signal[float64]
+	ColorB              *mygoui.Signal[float64]
 	StrokeWidth         *mygoui.Signal[float64]
+	Thinning            *mygoui.Signal[float64]
 	Smoothing           *mygoui.Signal[float64]
+	SniperSlowdown      *mygoui.Signal[bool]
+	PrecisionScale      *mygoui.Signal[float64]
+	BeautifyEnabled     *mygoui.Signal[bool]
+	PredictionEnabled   *mygoui.Signal[bool]
+	ZoomScale           *mygoui.Signal[float64]
+	ZoomDwellMs         *mygoui.Signal[float64]
 	HoldToDraw          *mygoui.Signal[bool]
 	HoldKey             *mygoui.Signal[ink.HoldKey]
 	ShapeSnapping       *mygoui.Signal[bool]
@@ -83,15 +123,30 @@ type ToolbarState struct {
 }
 
 // NewToolbarState constructs a ToolbarState initialized with DeziroCanvas
-// presentation defaults (starts in Pass-through mode so PPT interaction works
-// immediately, Hold-to-Draw enabled on Space, balanced 0.5 smoothing).
+// presentation defaults: starts in Draw Mode (ToolPen) so first-time users can
+// immediately click the toolbar and draw, Simplified Chinese default locale,
+// tuned brush defaults (3.5px width, 0.25 thinning, 0.5 smoothing), ZoomBox
+// 2.5x / 1500ms dwell, and Hold-to-Draw enabled on Space.
 func NewToolbarState() *ToolbarState {
+	defColor := DefaultInkColor()
+	r, g, b, _ := UnpackRGBA(defColor)
 	return &ToolbarState{
-		Mode:                mygoui.NewSignal(ink.ToolPassThrough),
+		Locale:              mygoui.NewSignal(i18n.DefaultLocale),
+		Mode:                mygoui.NewSignal(ink.ToolPen),
 		LastDrawMode:        mygoui.NewSignal(ink.ToolPen),
-		Color:               mygoui.NewSignal(DefaultInkColor()),
+		Color:               mygoui.NewSignal(defColor),
+		ColorR:              mygoui.NewSignal(float64(r)),
+		ColorG:              mygoui.NewSignal(float64(g)),
+		ColorB:              mygoui.NewSignal(float64(b)),
 		StrokeWidth:         mygoui.NewSignal(DefaultStrokeWidth),
+		Thinning:            mygoui.NewSignal(DefaultThinning),
 		Smoothing:           mygoui.NewSignal(DefaultSmoothing),
+		SniperSlowdown:      mygoui.NewSignal(true),
+		PrecisionScale:      mygoui.NewSignal(DefaultPrecisionScale),
+		BeautifyEnabled:     mygoui.NewSignal(true),
+		PredictionEnabled:   mygoui.NewSignal(true),
+		ZoomScale:           mygoui.NewSignal(DefaultZoomScale),
+		ZoomDwellMs:         mygoui.NewSignal(DefaultZoomDwellMs),
 		HoldToDraw:          mygoui.NewSignal(true),
 		HoldKey:             mygoui.NewSignal(ink.HoldKeySpace),
 		ShapeSnapping:       mygoui.NewSignal(true),
@@ -106,6 +161,11 @@ func NewToolbarState() *ToolbarState {
 		ToolbarOffset:       mygoui.NewSignal(mygoui.Point{}),
 		DockedEdge:          mygoui.NewSignal(DockTop),
 	}
+}
+
+// SetLocale updates the active UI language across Toolbar, Settings, and ZoomBox.
+func (s *ToolbarState) SetLocale(loc i18n.Locale) {
+	s.Locale.Set(i18n.ParseLocale(string(loc)))
 }
 
 // SetMode updates the active tool mode and remembers the last non-passthrough
@@ -132,9 +192,32 @@ func (s *ToolbarState) TogglePassThrough() ink.ToolMode {
 	return ink.ToolPassThrough
 }
 
-// SetColor updates the active ink color (packed 0xRRGGBBAA).
+// SetColor updates the active ink color (packed 0xRRGGBBAA) and synchronizes
+// the RGB custom color slider signals.
 func (s *ToolbarState) SetColor(rgba uint32) {
+	r, g, b, _ := UnpackRGBA(rgba)
 	s.Color.Set(rgba)
+	s.ColorR.Set(float64(r))
+	s.ColorG.Set(float64(g))
+	s.ColorB.Set(float64(b))
+}
+
+// SetRGB updates the active opaque ink color from 8-bit R, G, B channels and
+// returns the packed 0xRRGGBBAA value.
+func (s *ToolbarState) SetRGB(r, g, b uint8) uint32 {
+	rgba := PackRGBA(r, g, b, 255)
+	s.SetColor(rgba)
+	return rgba
+}
+
+func clampChannelByte(v float64) uint8 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(math.Round(v))
 }
 
 // SetStrokeWidth updates the stroke width clamped to [MinStrokeWidth, MaxStrokeWidth].
@@ -142,15 +225,62 @@ func (s *ToolbarState) SetStrokeWidth(width float64) {
 	s.StrokeWidth.Set(ClampStrokeWidth(width))
 }
 
+// SetThinning updates pressure thinning clamped to [MinThinning, MaxThinning].
+func (s *ToolbarState) SetThinning(thinning float64) {
+	s.Thinning.Set(ClampThinning(thinning))
+}
+
 // SetSmoothing updates the smoothing strength clamped to [MinSmoothing, MaxSmoothing].
 func (s *ToolbarState) SetSmoothing(smoothing float64) {
 	s.Smoothing.Set(ClampSmoothing(smoothing))
 }
 
-// OneEuroConfig returns the ink.OneEuroConfig derived from the current
+// SpringConfig returns the ink.SpringConfig derived from the current
 // Smoothing signal value.
+func (s *ToolbarState) SpringConfig() ink.SpringConfig {
+	return SmoothingToSpring(s.Smoothing.Peek())
+}
+
+// OneEuroConfig returns the legacy ink.OneEuroConfig derived from the current
+// Smoothing signal value (kept for backwards compatibility).
 func (s *ToolbarState) OneEuroConfig() ink.OneEuroConfig {
 	return SmoothingToOneEuro(s.Smoothing.Peek())
+}
+
+// SetSniperSlowdown toggles Hold-to-Draw precision delta slowdown ("sniper button").
+func (s *ToolbarState) SetSniperSlowdown(enabled bool) {
+	s.SniperSlowdown.Set(enabled)
+}
+
+// SetPrecisionScale updates the Hold-to-Draw slowdown ratio clamped to
+// [MinPrecisionScale, MaxPrecisionScale].
+func (s *ToolbarState) SetPrecisionScale(scale float64) {
+	s.PrecisionScale.Set(ClampPrecisionScale(scale))
+}
+
+// SetBeautifyEnabled toggles post-stroke Douglas-Peucker + Catmull-Rom beautification.
+func (s *ToolbarState) SetBeautifyEnabled(enabled bool) {
+	s.BeautifyEnabled.Set(enabled)
+}
+
+// SetPredictionEnabled toggles transient 1-frame active-layer stroke prediction.
+func (s *ToolbarState) SetPredictionEnabled(enabled bool) {
+	s.PredictionEnabled.Set(enabled)
+}
+
+// SetZoomScale updates the Zoom Box magnification clamped to [MinZoomScale, MaxZoomScale].
+func (s *ToolbarState) SetZoomScale(scale float64) {
+	s.ZoomScale.Set(ClampZoomScale(scale))
+}
+
+// SetZoomDwellMs updates the Zoom Box auto-commit dwell delay clamped to [MinZoomDwellMs, MaxZoomDwellMs].
+func (s *ToolbarState) SetZoomDwellMs(ms float64) {
+	s.ZoomDwellMs.Set(ClampZoomDwellMs(ms))
+}
+
+// ZoomDwellDuration returns the current Zoom Box dwell delay as time.Duration.
+func (s *ToolbarState) ZoomDwellDuration() time.Duration {
+	return time.Duration(math.Round(ClampZoomDwellMs(s.ZoomDwellMs.Peek()))) * time.Millisecond
 }
 
 // SetHoldToDraw toggles keyboard Hold-to-Draw pen-down mode.
@@ -164,7 +294,7 @@ func (s *ToolbarState) SetHoldKey(key ink.HoldKey) {
 	s.HoldKey.Set(normalized)
 }
 
-// SetShapeSnapping toggles 300ms dwell geometry snapping.
+// SetShapeSnapping toggles dwell geometry snapping.
 func (s *ToolbarState) SetShapeSnapping(enabled bool) {
 	s.ShapeSnapping.Set(enabled)
 }
@@ -186,25 +316,31 @@ func (s *ToolbarState) SetHistoryState(canUndo, canRedo bool) {
 	s.CanRedo.Set(canRedo)
 }
 
-// StatusText formats the concise status badge label reflecting the active mode
-// and Hold-to-Draw trigger indicator.
+// StatusText formats the concise localized status badge label reflecting the
+// active locale, mode, drawing state, and Hold-to-Draw trigger indicator.
 func (s *ToolbarState) StatusText() string {
+	loc := s.Locale.Get()
+	str := i18n.For(loc)
 	mode := s.Mode.Get()
 	if mode == ink.ToolPassThrough {
-		return "Pass-through"
+		return str.ModePassThroughLabel
 	}
 	if mode == ink.ToolEraser {
-		return "Eraser"
+		return str.ModeEraserLabel
 	}
-	base := mode.String()
+	base := localizedModeLabel(loc, mode)
 	if s.IsDrawing.Get() {
-		return base + " · Inking"
+		return str.FormatStatusInking(base)
 	}
 	if s.HoldToDraw.Get() {
 		key := normalizeTriggerKey(s.HoldKey.Get())
-		return fmt.Sprintf("%s · Hold %s", base, string(key))
+		keyLabel := str.KeySpaceLabel
+		if key == ink.HoldKeyZ {
+			keyLabel = str.KeyZLabel
+		}
+		return str.FormatStatusHold(base, keyLabel)
 	}
-	return base + " · Draw"
+	return str.FormatStatusDraw(base)
 }
 
 // StatusActive reports whether the status indicator should display in its
@@ -301,10 +437,18 @@ func clampFloat32(v, lo, hi float32) float32 {
 // ToolbarCallbacks connects toolbar and settings interactions back to the
 // canvas controller and host application.
 type ToolbarCallbacks struct {
+	OnLocaleChange        func(locale i18n.Locale)
 	OnModeChange          func(mode ink.ToolMode)
 	OnColorChange         func(rgba uint32)
-	OnStrokeWidthChange   func(width float64)
-	OnSmoothingChange     func(smoothing float64, cfg ink.OneEuroConfig)
+	OnStrokeWidthChange    func(width float64)
+	OnThinningChange       func(thinning float64)
+	OnSmoothingChange      func(smoothing float64, cfg ink.OneEuroConfig)
+	OnSniperSlowdownChange func(enabled bool)
+	OnPrecisionScaleChange func(scale float64)
+	OnBeautifyChange       func(enabled bool)
+	OnPredictionChange     func(enabled bool)
+	OnZoomScaleChange      func(scale float64)
+	OnZoomDwellChange     func(dwell time.Duration)
 	OnHoldToDrawChange    func(enabled bool)
 	OnHoldKeyChange       func(key ink.HoldKey)
 	OnShapeSnappingChange func(enabled bool)
@@ -319,7 +463,7 @@ type ToolbarCallbacks struct {
 }
 
 // Toolbar renders the floating presentation toolbar built 100% with deziro-ui
-// themed containers, buttons, popovers, and status badges.
+// themed containers, buttons, popovers, sliders, and status badges.
 type Toolbar struct {
 	theme    *ThemeManager
 	state    *ToolbarState
@@ -368,13 +512,15 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			style.PaddingTop(DefaultDockMargin),
 		)
 
-	const approxToolbarW float32 = 760
+	const approxToolbarW float32 = 800
 	const approxToolbarH float32 = 48
 
 	host.Children(func() {
 		capsule := mygoui.Row().
 			Role(mygoui.RoleToolbar).
-			Label("DeziroCanvas Toolbar").
+			Label(func() string {
+				return i18n.For(tb.state.Locale.Get()).ToolbarLabel
+			}).
 			PassThrough(false).
 			OnHover(func(h bool) {
 				tb.state.Hovered.Set(h)
@@ -382,8 +528,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			Style(
 				style.Align(style.Center),
 				style.Gap(8),
-				style.Padding(6, 12),
-				style.Radius(999),
+				style.Padding(6, 10),
 				style.Opacity(tb.state.ToolbarOpacity),
 				mygoui.Animate(&mygoui.Transition{
 					Opacity:   true,
@@ -391,13 +536,15 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 				}),
 			)
 
-		// Apply deziro-ui card/floating panel surface styling reactively.
+		// Apply deziro-ui card/floating panel surface styling reactively with
+		// concentric corner radius matching the inner rounded-square buttons.
 		tb.theme.DynamicKit().PaintCard(c, capsule, nil, false)
 		capsule.Style(style.Dynamic(func() style.Attr {
 			_ = tb.theme.DarkSignal().Get()
 			palette := tb.theme.DynamicKit().Theme(c)
+			outerRadius := tb.theme.ButtonRadius(c) + 6
 			return style.Of(
-				style.Radius(999),
+				style.Radius(outerRadius),
 				style.BorderWidth(1),
 				style.BorderColor(palette.Border),
 				style.Shadow(style.BoxShadow{Y: 4, Blur: 16, Color: style.RGBA(0, 0, 0, 0.18)}),
@@ -420,8 +567,12 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 		capsule.Children(func() {
 			// 1. Drag grip indicator (deziro-ui bundled GripHorizontal glyph).
 			mygoui.Box().
-				Label("Drag Toolbar").
-				Tooltip("Drag to dock along screen edge").
+				Label(func() string {
+					return i18n.For(tb.state.Locale.Get()).DragToolbarLabel
+				}).
+				Tooltip(func() string {
+					return i18n.For(tb.state.Locale.Get()).DragToolbarTooltip
+				}).
 				Style(
 					style.Align(style.Center),
 					style.Justify(style.Center),
@@ -436,11 +587,11 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 					}
 				})
 
-			// 2. Mode switcher group (deziro-ui themed toolbar buttons).
+			// 2. Mode switcher group (unified deziro-ui rounded-square icon buttons).
 			tb.renderModeGroup(c)
 			tb.renderDivider(c)
 
-			// 3. Quick 5-color palette + expanded color popover trigger.
+			// 3. Quick 5-color palette + expanded color/RGB popover trigger.
 			tb.renderColorGroup(c)
 			tb.renderDivider(c)
 
@@ -448,9 +599,10 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			tb.renderActionGroup(c)
 			tb.renderDivider(c)
 
-			// 5. Subtle deziro-ui status badge showing Pass-through vs Draw + Hold-to-Draw key.
+			// 5. Subtle deziro-ui status badge showing active mode & Hold-to-Draw key.
 			mygoui.Dynamic(func() {
 				_ = tb.theme.DarkSignal().Get()
+				_ = tb.state.Locale.Get()
 				patterns.StatusBadge(tb.state.StatusText(), tb.state.StatusActive())
 			})
 		})
@@ -459,29 +611,91 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 	return host
 }
 
+// renderToolbarIconButton builds a unified 30x30 toolbar icon button using
+// deziro-ui's exact DynamicKit().ActionButtonPaint recipe so every toolbar icon
+// (modes, palette/RGB trigger, ZoomBox, Settings, Theme, Undo, Redo, Clear,
+// Minimize, Quit) shares identical rounded-square corner radius, borders,
+// hover/pressed states, and active accent styling.
+func (tb *Toolbar) renderToolbarIconButton(
+	c *mygoui.Context,
+	key string,
+	icon *mygoui.SVG,
+	label func() string,
+	tooltip func() string,
+	active func() bool,
+	disabled bool,
+	onClick func(),
+) mygoui.Element {
+	cursor := style.CursorPointer
+	if disabled {
+		cursor = style.CursorDefault
+	}
+	btn := mygoui.ButtonBase().
+		Key(key).
+		Label(label).
+		Tooltip(tooltip).
+		Disabled(disabled).
+		FocusRing(true).
+		Style(
+			style.Width(ToolbarButtonSize),
+			style.Height(ToolbarButtonSize),
+			style.Align(style.Center),
+			style.Justify(style.Center),
+			style.Cursor(cursor),
+			style.Disabled(style.Cursor(style.CursorDefault)),
+			tb.theme.DynamicKit().ActionButtonPaint(c, active),
+		)
+	if onClick != nil {
+		btn.OnClick(onClick)
+	}
+	btn.Children(func() {
+		if icon != nil {
+			mygoui.Icon(icon).Style(style.Width(16), style.Height(16)).PassThrough(true)
+		}
+	})
+	return btn
+}
+
 func (tb *Toolbar) renderModeGroup(c *mygoui.Context) {
 	mygoui.Row().
 		Role(mygoui.RoleGroup).
-		Label("Drawing Modes").
-		Style(style.Align(style.Center), style.Gap(3)).
+		Label(func() string {
+			return i18n.For(tb.state.Locale.Get()).DrawingModesGroup
+		}).
+		Style(style.Align(style.Center), style.Gap(4)).
 		Children(func() {
-			mygoui.Dynamic(func() {
-				_ = tb.theme.DarkSignal().Get()
-				activeMode := tb.state.Mode.Get()
-				bar := tb.theme.ToolbarPattern()
-				for _, item := range ToolModes() {
-					item := item
-					active := activeMode == item.Mode
-					btn := bar.IconButton(c, toolIcon(item.IconName), item.Label, active, false).
-						Key("mode-" + item.ID).
-						Role(mygoui.RoleToggleButton).
-						Checked(active).
-						Tooltip(item.Tooltip)
-					btn.OnClick(func() {
-						tb.selectMode(item.Mode)
-					})
+			for _, baseItem := range ToolModes() {
+				mode := baseItem.Mode
+				id := baseItem.ID
+				iconName := baseItem.IconName
+				isActive := func() bool { return tb.state.Mode.Get() == mode }
+				labelFn := func() string {
+					for _, it := range ToolModesFor(tb.state.Locale.Get()) {
+						if it.Mode == mode {
+							return it.Label
+						}
+					}
+					return baseItem.Label
 				}
-			})
+				tooltipFn := func() string {
+					for _, it := range ToolModesFor(tb.state.Locale.Get()) {
+						if it.Mode == mode {
+							return it.Tooltip
+						}
+					}
+					return baseItem.Tooltip
+				}
+				tb.renderToolbarIconButton(
+					c,
+					"mode-"+id,
+					toolIcon(iconName),
+					labelFn,
+					tooltipFn,
+					isActive,
+					false,
+					func() { tb.selectMode(mode) },
+				).Role(mygoui.RoleToggleButton).Checked(isActive)
+			}
 		})
 }
 
@@ -495,82 +709,179 @@ func (tb *Toolbar) selectMode(mode ink.ToolMode) {
 func (tb *Toolbar) renderColorGroup(c *mygoui.Context) {
 	mygoui.Row().
 		Role(mygoui.RoleGroup).
-		Label("Quick Color Palette").
+		Label(func() string {
+			return i18n.For(tb.state.Locale.Get()).QuickColorGroup
+		}).
 		Style(style.Align(style.Center), style.Gap(5)).
 		Children(func() {
 			for _, preset := range ColorPresets() {
-				tb.renderColorSwatch(c, preset, 22)
+				tb.renderColorSwatch(c, preset, 26)
 			}
 
-			// More colors popover trigger (stable anchor so popover stays mounted).
-			moreBtn := mygoui.ButtonBase().
-				Key("more-colors").
-				Label("More Colors").
-				Tooltip("More Presentation Colors").
-				FocusRing(true).
-				Style(
-					style.Width(28),
-					style.Height(28),
-					style.Align(style.Center),
-					style.Justify(style.Center),
-					style.Cursor(style.CursorPointer),
-					tb.theme.DynamicKit().ActionButtonPaint(c, tb.state.PaletteOpen.Get),
-					style.Radius(999),
-				).
-				OnClick(func() {
+			// Expanded palette & custom RGB trigger (stable anchor so theme or
+			// locale changes never dismiss the open popover; exact same
+			// deziro-ui button corner radius as Settings).
+			moreBtn := tb.renderToolbarIconButton(
+				c,
+				"more-colors",
+				toolIcon("palette"),
+				func() string { return i18n.For(tb.state.Locale.Get()).MoreColorsLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).MoreColorsTooltip },
+				tb.state.PaletteOpen.Get,
+				false,
+				func() {
 					tb.state.SettingsOpen.Set(false)
 					tb.state.PaletteOpen.Set(!tb.state.PaletteOpen.Peek())
-				})
-			moreBtn.Children(func() {
-				if icon := controls.Glyph("Plus"); icon != nil {
-					mygoui.Icon(icon).Style(style.Width(14), style.Height(14)).PassThrough(true)
-				}
-			})
+				},
+			)
 
 			mygoui.PopoverBase(moreBtn, tb.state.PaletteOpen, func(panel mygoui.Element) {
 				tb.theme.DynamicKit().PaintDialog(c, panel)
-				panel.Label("Expanded Color Palette").Style(
-					style.Width(236),
+				panel.Label(func() string {
+					return i18n.For(tb.state.Locale.Get()).ExpandedPaletteLabel
+				}).Style(
+					style.Width(292),
 					style.Padding(12),
 					style.Gap(10),
 				)
-				mygoui.Dynamic(func() {
-					_ = tb.theme.DarkSignal().Get()
-					kit := tb.theme.Kit()
-					kit.DialogTitle(c, "Presentation Colors")
-					mygoui.Row().
-						Role(mygoui.RoleGroup).
-						Label("Expanded Colors").
-						Style(style.Wrap(true), style.Gap(8), style.Align(style.Center)).
-						Children(func() {
-							for _, preset := range AllColorPresets() {
-								tb.renderColorSwatch(c, preset, 26)
-							}
-						})
-				})
+				tb.renderPaletteContent(c)
 			}, mygoui.Placement{Side: mygoui.SideBottom, Offset: 8, EdgeMargin: 12})
 		})
+}
+
+func (tb *Toolbar) renderPaletteContent(c *mygoui.Context) {
+	mygoui.Dynamic(func() {
+		_ = tb.theme.DarkSignal().Get()
+		loc := tb.state.Locale.Get()
+		str := i18n.For(loc)
+		kit := tb.theme.Kit()
+		inputs := tb.theme.InputsPattern()
+
+		kit.DialogTitle(c, str.PaletteTitle)
+
+		mygoui.Row().
+			Role(mygoui.RoleGroup).
+			Label(str.ExpandedColorsGroup).
+			Style(style.Wrap(true), style.Gap(7), style.Align(style.Center)).
+			Children(func() {
+				for _, preset := range AllColorPresets() {
+					tb.renderColorSwatch(c, preset, 28)
+				}
+			})
+
+		// Subtle horizontal divider between presets and Custom RGB picker.
+		mygoui.Box().PassThrough(true).Style(
+			style.Width(style.Fill),
+			style.Height(1),
+			style.Dynamic(func() style.Attr {
+				_ = tb.theme.DarkSignal().Get()
+				return style.Background(tb.theme.Kit().Theme(c).Border)
+			}),
+		)
+
+		// Custom RGB section header: live preview swatch (deziro-ui button
+		// corner radius) + section title + live #RRGGBB hex readout.
+		mygoui.Row().
+			Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).
+			Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+					mygoui.Box().
+						Key("rgb-preview-swatch").
+						Label(str.RGBPreviewLabel).
+						Style(
+							style.Width(34),
+							style.Height(26),
+							style.Dynamic(func() style.Attr {
+								_ = tb.theme.DarkSignal().Get()
+								palette := tb.theme.DynamicKit().Theme(c)
+								return style.Of(
+									style.Radius(tb.theme.ButtonRadius(c)),
+									style.Background(ColorFromRGBA(tb.state.Color.Get())),
+									style.BorderWidth(1),
+									style.BorderColor(palette.Border),
+								)
+							}),
+						)
+					mygoui.Text(str.CustomRGBTitle).Style(
+						style.FontSize(12),
+						style.FontWeight(600),
+						style.TextColor(style.Palette.Text),
+					)
+				})
+
+				mygoui.Text(func() string {
+					return FormatHexRGB(tb.state.Color.Get())
+				}).Style(
+					style.Font(kit.MonospaceFont()),
+					style.FontSize(12),
+					style.TextColor(style.Palette.TextMuted),
+				)
+			})
+
+		// Three 100% deziro-ui Sliders for R, G, B (0..255), live synced both ways.
+		tb.renderRGBChannelRow(inputs, str.ChannelRedLabel, str.ChannelRedSlider, tb.state.ColorR)
+		tb.renderRGBChannelRow(inputs, str.ChannelGreenLabel, str.ChannelGreenSlider, tb.state.ColorG)
+		tb.renderRGBChannelRow(inputs, str.ChannelBlueLabel, str.ChannelBlueSlider, tb.state.ColorB)
+	})
+}
+
+func (tb *Toolbar) renderRGBChannelRow(inputs *patterns.Inputs, shortLabel, sliderLabel string, sig *mygoui.Signal[float64]) {
+	mygoui.Row().
+		Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).
+		Children(func() {
+			mygoui.Text(shortLabel).Style(
+				style.Width(28),
+				style.FontSize(11),
+				style.FontWeight(600),
+				style.TextColor(style.Palette.TextMuted),
+			)
+			inputs.Slider(sig, 0, 255, 1, sliderLabel).
+				Style(style.Grow(1)).
+				OnChange(func() {
+					tb.applyRGBFromSliders()
+				})
+			mygoui.Text(func() string {
+				return fmt.Sprintf("%3d", clampChannelByte(sig.Get()))
+			}).Style(
+				style.Width(28),
+				style.FontSize(11),
+				style.TextColor(style.Palette.TextMuted),
+			)
+		})
+}
+
+func (tb *Toolbar) applyRGBFromSliders() {
+	r := clampChannelByte(tb.state.ColorR.Peek())
+	g := clampChannelByte(tb.state.ColorG.Peek())
+	b := clampChannelByte(tb.state.ColorB.Peek())
+	rgba := tb.state.SetRGB(r, g, b)
+	if tb.cb.OnColorChange != nil {
+		tb.cb.OnColorChange(rgba)
+	}
 }
 
 func (tb *Toolbar) renderColorSwatch(c *mygoui.Context, preset ColorPreset, size float32) {
 	selected := func() bool { return tb.state.Color.Get() == preset.RGBA }
 	btn := mygoui.ButtonBase().
 		Key("color-" + preset.ID).
-		Label(preset.Name).
-		Tooltip(fmt.Sprintf("%s (%s)", preset.Name, preset.Hex)).
+		Label(func() string {
+			return preset.LocalizedName(tb.state.Locale.Get())
+		}).
+		Tooltip(func() string {
+			return fmt.Sprintf("%s (%s)", preset.LocalizedName(tb.state.Locale.Get()), preset.Hex)
+		}).
 		Role(mygoui.RoleToggleButton).
 		Checked(selected).
 		FocusRing(true).
 		Style(
 			style.Width(size),
 			style.Height(size),
-			style.Radius(999),
 			style.Align(style.Center),
 			style.Justify(style.Center),
 			style.Cursor(style.CursorPointer),
 			style.Dynamic(func() style.Attr {
 				_ = tb.theme.DarkSignal().Get()
-				palette := tb.theme.Kit().Theme(c)
+				palette := tb.theme.DynamicKit().Theme(c)
 				borderColor := palette.Border
 				borderWidth := float32(1.5)
 				if selected() {
@@ -578,6 +889,7 @@ func (tb *Toolbar) renderColorSwatch(c *mygoui.Context, preset ColorPreset, size
 					borderWidth = 2.5
 				}
 				return style.Of(
+					style.Radius(tb.theme.ButtonRadius(c)),
 					style.Background(preset.Color),
 					style.BorderWidth(borderWidth),
 					style.BorderColor(borderColor),
@@ -601,116 +913,149 @@ func (tb *Toolbar) selectColor(rgba uint32) {
 func (tb *Toolbar) renderActionGroup(c *mygoui.Context) {
 	mygoui.Row().
 		Role(mygoui.RoleGroup).
-		Label("Canvas Actions").
-		Style(style.Align(style.Center), style.Gap(3)).
+		Label(func() string {
+			return i18n.For(tb.state.Locale.Get()).CanvasActionsGroup
+		}).
+		Style(style.Align(style.Center), style.Gap(4)).
 		Children(func() {
 			// Zoom Box toggle button (Tab).
-			mygoui.Dynamic(func() {
-				_ = tb.theme.DarkSignal().Get()
-				bar := tb.theme.ToolbarPattern()
-				zoomActive := tb.state.ZoomBoxOpen.Get()
-				bar.IconButton(c, controls.Glyph("Scan"), "Zoom Box", zoomActive, false).
-					Key("action-zoombox").
-					Role(mygoui.RoleToggleButton).
-					Checked(zoomActive).
-					Tooltip("Toggle 2.5x Zoom Box (Tab)").
-					OnClick(func() {
-						tb.state.ZoomBoxOpen.Set(!tb.state.ZoomBoxOpen.Peek())
-						if tb.cb.OnToggleZoomBox != nil {
-							tb.cb.OnToggleZoomBox()
-						}
-					})
-			})
+			tb.renderToolbarIconButton(
+				c,
+				"action-zoombox",
+				controls.Glyph("Scan"),
+				func() string { return i18n.For(tb.state.Locale.Get()).ZoomBoxLabel },
+				func() string {
+					return i18n.For(tb.state.Locale.Get()).ZoomBoxTooltip(ClampZoomScale(tb.state.ZoomScale.Get()))
+				},
+				tb.state.ZoomBoxOpen.Get,
+				false,
+				func() {
+					tb.state.ZoomBoxOpen.Set(!tb.state.ZoomBoxOpen.Peek())
+					if tb.cb.OnToggleZoomBox != nil {
+						tb.cb.OnToggleZoomBox()
+					}
+				},
+			).Role(mygoui.RoleToggleButton).Checked(tb.state.ZoomBoxOpen.Get)
 
-			// Settings Popover trigger (stable anchor so theme changes inside
-			// settings never dismiss the open popover).
-			settingsBtn := mygoui.ButtonBase().
-				Key("action-settings").
-				Label("Settings").
-				Tooltip("Pen & Feel Settings").
-				FocusRing(true).
-				Style(
-					style.Width(30),
-					style.Height(30),
-					style.Align(style.Center),
-					style.Justify(style.Center),
-					style.Cursor(style.CursorPointer),
-					tb.theme.DynamicKit().ActionButtonPaint(c, tb.state.SettingsOpen.Get),
-				).
-				OnClick(func() {
+			// Settings Popover trigger (stable anchor so theme/locale changes
+			// inside settings never dismiss the open popover).
+			settingsBtn := tb.renderToolbarIconButton(
+				c,
+				"action-settings",
+				controls.Glyph("Settings"),
+				func() string { return i18n.For(tb.state.Locale.Get()).SettingsLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).SettingsTooltip },
+				tb.state.SettingsOpen.Get,
+				false,
+				func() {
 					tb.state.PaletteOpen.Set(false)
 					tb.state.SettingsOpen.Set(!tb.state.SettingsOpen.Peek())
-				})
-			settingsBtn.Children(func() {
-				if icon := controls.Glyph("Settings"); icon != nil {
-					mygoui.Icon(icon).Style(style.Width(16), style.Height(16)).PassThrough(true)
-				}
-			})
+				},
+			)
 			tb.settings.Attach(c, settingsBtn)
 
-			// Theme toggle, Undo, Redo, Clear, Minimize, Quit via deziro-ui Toolbar.IconButton.
+			// Theme toggle button.
+			tb.renderToolbarIconButton(
+				c,
+				"action-theme",
+				controls.Glyph("Blend"),
+				func() string { return i18n.For(tb.state.Locale.Get()).ThemeLabel },
+				func() string {
+					loc := tb.state.Locale.Get()
+					mode := tb.theme.ModeSignal().Get()
+					return i18n.For(loc).ThemeTooltip(mode.LabelFor(loc))
+				},
+				nil,
+				false,
+				func() {
+					next := tb.theme.CycleMode()
+					if tb.cb.OnThemeChange != nil {
+						tb.cb.OnThemeChange(next, tb.theme.IsDark())
+					}
+				},
+			)
+
+			// Undo & Redo buttons react to CanUndo / CanRedo disabled states.
 			mygoui.Dynamic(func() {
-				_ = tb.theme.DarkSignal().Get()
-				mode := tb.theme.ModeSignal().Get()
 				canUndo := tb.state.CanUndo.Get()
 				canRedo := tb.state.CanRedo.Get()
-				bar := tb.theme.ToolbarPattern()
 
-				bar.IconButton(c, controls.Glyph("Blend"), "Theme", false, false).
-					Key("action-theme").
-					Tooltip(fmt.Sprintf("Theme: %s (Click to switch)", mode.Label())).
-					OnClick(func() {
-						next := tb.theme.CycleMode()
-						if tb.cb.OnThemeChange != nil {
-							tb.cb.OnThemeChange(next, tb.theme.IsDark())
-						}
-					})
-
-				bar.IconButton(c, controls.Glyph("RotateCcw"), "Undo", false, !canUndo).
-					Key("action-undo").
-					Tooltip("Undo (Ctrl+Z)").
-					OnClick(func() {
+				tb.renderToolbarIconButton(
+					c,
+					"action-undo",
+					controls.Glyph("RotateCcw"),
+					func() string { return i18n.For(tb.state.Locale.Get()).UndoLabel },
+					func() string { return i18n.For(tb.state.Locale.Get()).UndoTooltip },
+					nil,
+					!canUndo,
+					func() {
 						if tb.cb.OnUndo != nil {
 							tb.cb.OnUndo()
 						}
-					})
+					},
+				)
 
-				bar.IconButton(c, toolIcon("redo"), "Redo", false, !canRedo).
-					Key("action-redo").
-					Tooltip("Redo (Ctrl+Y)").
-					OnClick(func() {
+				tb.renderToolbarIconButton(
+					c,
+					"action-redo",
+					toolIcon("redo"),
+					func() string { return i18n.For(tb.state.Locale.Get()).RedoLabel },
+					func() string { return i18n.For(tb.state.Locale.Get()).RedoTooltip },
+					nil,
+					!canRedo,
+					func() {
 						if tb.cb.OnRedo != nil {
 							tb.cb.OnRedo()
 						}
-					})
-
-				bar.IconButton(c, controls.Glyph("Trash2"), "Clear", false, false).
-					Key("action-clear").
-					Tooltip("Clear Screen (Ctrl+Del)").
-					OnClick(func() {
-						if tb.cb.OnClear != nil {
-							tb.cb.OnClear()
-						}
-					})
-
-				bar.IconButton(c, controls.Glyph("Minus"), "Minimize", false, false).
-					Key("action-minimize").
-					Tooltip("Minimize").
-					OnClick(func() {
-						if tb.cb.OnMinimize != nil {
-							tb.cb.OnMinimize()
-						}
-					})
-
-				bar.IconButton(c, controls.Glyph("X"), "Quit", false, false).
-					Key("action-quit").
-					Tooltip("Quit DeziroCanvas").
-					OnClick(func() {
-						if tb.cb.OnQuit != nil {
-							tb.cb.OnQuit()
-						}
-					})
+					},
+				)
 			})
+
+			// Clear, Minimize, Quit buttons.
+			tb.renderToolbarIconButton(
+				c,
+				"action-clear",
+				controls.Glyph("Trash2"),
+				func() string { return i18n.For(tb.state.Locale.Get()).ClearLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).ClearTooltip },
+				nil,
+				false,
+				func() {
+					if tb.cb.OnClear != nil {
+						tb.cb.OnClear()
+					}
+				},
+			)
+
+			tb.renderToolbarIconButton(
+				c,
+				"action-minimize",
+				controls.Glyph("Minus"),
+				func() string { return i18n.For(tb.state.Locale.Get()).MinimizeLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).MinimizeTooltip },
+				nil,
+				false,
+				func() {
+					if tb.cb.OnMinimize != nil {
+						tb.cb.OnMinimize()
+					}
+				},
+			)
+
+			tb.renderToolbarIconButton(
+				c,
+				"action-quit",
+				controls.Glyph("X"),
+				func() string { return i18n.For(tb.state.Locale.Get()).QuitLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).QuitTooltip },
+				nil,
+				false,
+				func() {
+					if tb.cb.OnQuit != nil {
+						tb.cb.OnQuit()
+					}
+				},
+			)
 		})
 }
 
@@ -720,7 +1065,7 @@ func (tb *Toolbar) renderDivider(c *mygoui.Context) {
 		style.Height(20),
 		style.Dynamic(func() style.Attr {
 			_ = tb.theme.DarkSignal().Get()
-			return style.Background(tb.theme.Kit().Theme(c).Border)
+			return style.Background(tb.theme.DynamicKit().Theme(c).Border)
 		}),
 	)
 }
@@ -734,9 +1079,8 @@ func normalizeTriggerKey(key ink.HoldKey) ink.HoldKey {
 	}
 }
 
-// Lucide-compatible 24x24 stroke icons for drawing tools not bundled in
-// deziro-ui's default clipboard glyph set, rendered through deziro-ui's
-// patterns.Toolbar.IconButton.
+// Lucide-compatible 24x24 stroke icons for drawing tools and palette actions
+// not bundled in deziro-ui's default glyph set.
 var (
 	svgPointer = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>`))
@@ -748,6 +1092,8 @@ var (
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 21h13"/><path d="M5.5 16.5L15 7a2.12 2.12 0 0 1 3 3l-8.5 8.5a2 2 0 0 1-2.83 0l-1.17-1.17a2 2 0 0 1 0-2.83z"/></svg>`))
 	svgRedo = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>`))
+	svgPalette = mygoui.MustParseSVG([]byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.12-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.96 6.01 17.46 2 12 2z"/></svg>`))
 )
 
 func toolIcon(name string) *mygoui.SVG {
@@ -764,6 +1110,11 @@ func toolIcon(name string) *mygoui.SVG {
 		return svgEraser
 	case "redo":
 		return svgRedo
+	case "palette":
+		if g := controls.Glyph("Palette"); g != nil {
+			return g
+		}
+		return svgPalette
 	default:
 		return controls.Glyph(name)
 	}

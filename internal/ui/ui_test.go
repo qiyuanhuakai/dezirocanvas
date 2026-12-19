@@ -4,8 +4,10 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
 
@@ -13,6 +15,21 @@ func TestThemeManagerModesAndSystemFollow(t *testing.T) {
 	tm := NewThemeManager(ThemeSystem, false)
 	if tm.Mode() != ThemeSystem || tm.IsDark() || tm.ResolvedMode() != "light" {
 		t.Fatalf("initial state = (%v, dark=%v, resolved=%q), want (system, false, light)", tm.Mode(), tm.IsDark(), tm.ResolvedMode())
+	}
+
+	// Verify ButtonRadius matches deziro-ui Mica button radius (8px).
+	if r := tm.ButtonRadius(nil); r != 8 {
+		t.Fatalf("ButtonRadius(nil) = %v, want 8", r)
+	}
+
+	// Verify localized ThemeMode labels across all 3 locales.
+	if ThemeLight.LabelFor(i18n.LocaleZhCN) != "浅色" ||
+		ThemeDark.LabelFor(i18n.LocaleEn) != "Dark" ||
+		ThemeSystem.LabelFor(i18n.LocaleEo) != "Sistemo" {
+		t.Fatalf("unexpected ThemeMode.LabelFor results: zh=%q en=%q eo=%q",
+			ThemeLight.LabelFor(i18n.LocaleZhCN),
+			ThemeDark.LabelFor(i18n.LocaleEn),
+			ThemeSystem.LabelFor(i18n.LocaleEo))
 	}
 
 	var events []string
@@ -111,6 +128,9 @@ func TestColorPresetsAndEncoding(t *testing.T) {
 		if PackRGBA(r, g, b, a) != p.RGBA {
 			t.Fatalf("PackRGBA roundtrip failed for %s", p.ID)
 		}
+		if gotHex := FormatHexRGB(p.RGBA); gotHex != p.Hex {
+			t.Fatalf("FormatHexRGB(0x%08X) = %q, want %q", p.RGBA, gotHex, p.Hex)
+		}
 		c := ColorFromRGBA(p.RGBA)
 		if c.R != r || c.G != g || c.B != b || c.A != a {
 			t.Fatalf("ColorFromRGBA mismatch for %s: got %+v", p.ID, c)
@@ -118,6 +138,11 @@ func TestColorPresetsAndEncoding(t *testing.T) {
 		found, ok := PresetByRGBA(p.RGBA)
 		if !ok || found.ID != p.ID {
 			t.Fatalf("PresetByRGBA(0x%08X) = (%+v, %v), want %s", p.RGBA, found, ok, p.ID)
+		}
+		for _, loc := range i18n.SupportedLocales() {
+			if strings.TrimSpace(p.LocalizedName(loc)) == "" {
+				t.Fatalf("preset %s has empty localized name for %q", p.ID, loc)
+			}
 		}
 	}
 
@@ -129,7 +154,38 @@ func TestColorPresetsAndEncoding(t *testing.T) {
 	}
 }
 
-func TestSmoothingToOneEuroMapping(t *testing.T) {
+func TestSettingsClampingFormattingAndSmoothing(t *testing.T) {
+	// Verify tuned defaults match ink-tuner & ZoomBox specs.
+	if DefaultStrokeWidth != 3.5 {
+		t.Fatalf("DefaultStrokeWidth = %v, want 3.5", DefaultStrokeWidth)
+	}
+	if DefaultThinning != 0.25 {
+		t.Fatalf("DefaultThinning = %v, want 0.25", DefaultThinning)
+	}
+	if DefaultPrecisionScale != 0.50 {
+		t.Fatalf("DefaultPrecisionScale = %v, want 0.50", DefaultPrecisionScale)
+	}
+	if DefaultZoomScale != 2.5 {
+		t.Fatalf("DefaultZoomScale = %v, want 2.5", DefaultZoomScale)
+	}
+	if DefaultZoomDwellMs != 1500 {
+		t.Fatalf("DefaultZoomDwellMs = %v, want 1500", DefaultZoomDwellMs)
+	}
+
+	// Verify Spring-Mass-Damper smoothing mapping matches ink.SpringConfigFromSmoothing.
+	springLow := SmoothingToSpring(0.0)
+	springMid := SmoothingToSpring(0.5)
+	springHigh := SmoothingToSpring(1.0)
+	if springMid != ink.SpringConfigFromSmoothing(0.5) {
+		t.Fatalf("SmoothingToSpring(0.5) = %+v, want %+v", springMid, ink.SpringConfigFromSmoothing(0.5))
+	}
+	if !(springLow.Stiffness > springMid.Stiffness && springMid.Stiffness > springHigh.Stiffness) {
+		t.Fatalf("unexpected Spring stiffness order: low=%v mid=%v high=%v", springLow.Stiffness, springMid.Stiffness, springHigh.Stiffness)
+	}
+	if !springMid.CornerPreservation || springMid.Damping <= 0 {
+		t.Fatalf("invalid SpringConfig: %+v", springMid)
+	}
+
 	low := SmoothingToOneEuro(0.0)
 	mid := SmoothingToOneEuro(0.5)
 	high := SmoothingToOneEuro(1.0)
@@ -162,11 +218,8 @@ func TestSmoothingToOneEuroMapping(t *testing.T) {
 	}
 
 	// Clamping & NaN safety.
-	if SmoothingToOneEuro(-5) != low {
-		t.Fatal("negative smoothing did not clamp to 0.0")
-	}
-	if SmoothingToOneEuro(99) != high {
-		t.Fatal("smoothing > 1 did not clamp to 1.0")
+	if SmoothingToOneEuro(-5) != low || SmoothingToOneEuro(99) != high {
+		t.Fatal("SmoothingToOneEuro clamping failed")
 	}
 	if ClampSmoothing(math.NaN()) != DefaultSmoothing {
 		t.Fatal("NaN smoothing did not fallback to DefaultSmoothing")
@@ -174,30 +227,77 @@ func TestSmoothingToOneEuroMapping(t *testing.T) {
 	if ClampStrokeWidth(0) != MinStrokeWidth || ClampStrokeWidth(100) != MaxStrokeWidth || ClampStrokeWidth(math.NaN()) != DefaultStrokeWidth {
 		t.Fatal("ClampStrokeWidth failed edge cases")
 	}
+	if ClampThinning(-1) != MinThinning || ClampThinning(5) != MaxThinning || ClampThinning(math.NaN()) != DefaultThinning {
+		t.Fatal("ClampThinning failed edge cases")
+	}
+	if ClampPrecisionScale(0.1) != MinPrecisionScale || ClampPrecisionScale(2.0) != MaxPrecisionScale || ClampPrecisionScale(math.NaN()) != DefaultPrecisionScale {
+		t.Fatal("ClampPrecisionScale failed edge cases")
+	}
+	if ClampZoomScale(0.5) != MinZoomScale || ClampZoomScale(9.0) != MaxZoomScale || ClampZoomScale(math.NaN()) != DefaultZoomScale {
+		t.Fatal("ClampZoomScale failed edge cases")
+	}
+	if ClampZoomDwellMs(100) != MinZoomDwellMs || ClampZoomDwellMs(9000) != MaxZoomDwellMs || ClampZoomDwellMs(math.NaN()) != DefaultZoomDwellMs {
+		t.Fatal("ClampZoomDwellMs failed edge cases")
+	}
 
-	if got := FormatStrokeWidth(6); got != "6.0 px" {
-		t.Fatalf("FormatStrokeWidth(6) = %q, want %q", got, "6.0 px")
+	if got := FormatStrokeWidth(3.5); got != "3.5 px" {
+		t.Fatalf("FormatStrokeWidth(3.5) = %q, want %q", got, "3.5 px")
+	}
+	if got := FormatThinning(0.25); got != "25%" {
+		t.Fatalf("FormatThinning(0.25) = %q, want %q", got, "25%")
+	}
+	if got := FormatPrecisionScale(0.50); got != "0.50×" {
+		t.Fatalf("FormatPrecisionScale(0.50) = %q, want %q", got, "0.50×")
+	}
+	if got := FormatZoomScale(2.5); got != "2.5×" {
+		t.Fatalf("FormatZoomScale(2.5) = %q, want %q", got, "2.5×")
+	}
+	if got := FormatZoomDwellMs(1500); got != "1.5 s" {
+		t.Fatalf("FormatZoomDwellMs(1500) = %q, want %q", got, "1.5 s")
 	}
 	summary := FormatSmoothingSummary(0.5)
-	if !strings.Contains(summary, "50%") || !strings.Contains(summary, "Hz") {
-		t.Fatalf("unexpected FormatSmoothingSummary(0.5): %q", summary)
+	if !strings.Contains(summary, "50%") || !strings.Contains(summary, "k=") || !strings.Contains(summary, "d=") {
+		t.Fatalf("unexpected Spring FormatSmoothingSummary(0.5): %q", summary)
 	}
 }
 
-func TestToolbarStateOpacityStatusAndEdgeDocking(t *testing.T) {
+func TestToolbarStateDefaultsI18nOpacityStatusAndEdgeDocking(t *testing.T) {
 	st := NewToolbarState()
 
-	// Default pass-through status.
-	if st.Mode.Peek() != ink.ToolPassThrough || st.StatusActive() || st.StatusText() != "Pass-through" {
-		t.Fatalf("unexpected initial toolbar state: mode=%v active=%v text=%q", st.Mode.Peek(), st.StatusActive(), st.StatusText())
+	// Default mode MUST be ToolPen (Draw Mode) and default locale zh-CN!
+	if st.Mode.Peek() != ink.ToolPen || !st.StatusActive() {
+		t.Fatalf("unexpected initial toolbar state: mode=%v active=%v", st.Mode.Peek(), st.StatusActive())
+	}
+	if st.Locale.Peek() != i18n.LocaleZhCN {
+		t.Fatalf("initial locale = %q, want %q", st.Locale.Peek(), i18n.LocaleZhCN)
+	}
+	if st.StrokeWidth.Peek() != 3.5 || st.Thinning.Peek() != 0.25 || st.ZoomScale.Peek() != 2.5 || st.ZoomDwellDuration() != 1500*time.Millisecond {
+		t.Fatalf("unexpected tuned defaults: width=%v thinning=%v zoomScale=%v dwell=%v",
+			st.StrokeWidth.Peek(), st.Thinning.Peek(), st.ZoomScale.Peek(), st.ZoomDwellDuration())
+	}
+	if !st.SniperSlowdown.Peek() || st.PrecisionScale.Peek() != 0.50 || !st.BeautifyEnabled.Peek() || !st.PredictionEnabled.Peek() {
+		t.Fatalf("unexpected handwriting-feel defaults: sniper=%v scale=%v beautify=%v predict=%v",
+			st.SniperSlowdown.Peek(), st.PrecisionScale.Peek(), st.BeautifyEnabled.Peek(), st.PredictionEnabled.Peek())
+	}
+	if st.SpringConfig() != SmoothingToSpring(DefaultSmoothing) {
+		t.Fatalf("SpringConfig() mismatch: got %+v", st.SpringConfig())
+	}
+	if !strings.Contains(st.StatusText(), "画笔") || !strings.Contains(st.StatusText(), "空格") {
+		t.Fatalf("unexpected zh-CN initial StatusText: %q", st.StatusText())
 	}
 
-	// TogglePassThrough restores LastDrawMode (Pen by default), then remembers Highlighter.
-	if next := st.TogglePassThrough(); next != ink.ToolPen {
-		t.Fatalf("first TogglePassThrough() = %v, want Pen", next)
+	// Switch to English and test status text transitions.
+	st.SetLocale(i18n.LocaleEn)
+	if !strings.Contains(st.StatusText(), "Hold Space") {
+		t.Fatalf("unexpected en Pen status: %q", st.StatusText())
 	}
-	if !st.StatusActive() || !strings.Contains(st.StatusText(), "Hold Space") {
-		t.Fatalf("unexpected Pen status: active=%v text=%q", st.StatusActive(), st.StatusText())
+
+	// TogglePassThrough switches Pen -> PassThrough -> Pen.
+	if next := st.TogglePassThrough(); next != ink.ToolPassThrough || st.StatusActive() || st.StatusText() != "Pass-through" {
+		t.Fatalf("first TogglePassThrough() = (%v, active=%v, text=%q)", next, st.StatusActive(), st.StatusText())
+	}
+	if next := st.TogglePassThrough(); next != ink.ToolPen || !st.StatusActive() {
+		t.Fatalf("second TogglePassThrough() = (%v, active=%v), want Pen", next, st.StatusActive())
 	}
 
 	st.SetHoldKey(ink.HoldKeyZ)
@@ -209,6 +309,12 @@ func TestToolbarStateOpacityStatusAndEdgeDocking(t *testing.T) {
 		t.Fatalf("expected Draw in status text when HoldToDraw=false, got %q", st.StatusText())
 	}
 
+	// Switch to Esperanto and verify localized status text.
+	st.SetLocale(i18n.LocaleEo)
+	if !strings.Contains(st.StatusText(), "Plumo") || !strings.Contains(st.StatusText(), "Desegni") {
+		t.Fatalf("unexpected Esperanto status text: %q", st.StatusText())
+	}
+
 	st.SetMode(ink.ToolHighlighter)
 	if next := st.TogglePassThrough(); next != ink.ToolPassThrough {
 		t.Fatalf("expected ToolPassThrough, got %v", next)
@@ -218,8 +324,17 @@ func TestToolbarStateOpacityStatusAndEdgeDocking(t *testing.T) {
 	}
 
 	st.SetDrawing(true)
-	if !strings.Contains(st.StatusText(), "Inking") {
-		t.Fatalf("expected Inking status while drawing, got %q", st.StatusText())
+	if !strings.Contains(st.StatusText(), "Skribanta") {
+		t.Fatalf("expected Esperanto Inking status while drawing, got %q", st.StatusText())
+	}
+
+	// RGB bidirectional sync on ToolbarState.
+	rgba := st.SetRGB(18, 52, 86)
+	if rgba != PackRGBA(18, 52, 86, 255) || st.Color.Peek() != rgba {
+		t.Fatalf("SetRGB returned 0x%08X, state=0x%08X", rgba, st.Color.Peek())
+	}
+	if st.ColorR.Peek() != 18 || st.ColorG.Peek() != 52 || st.ColorB.Peek() != 86 {
+		t.Fatalf("RGB signals out of sync: R=%v G=%v B=%v", st.ColorR.Peek(), st.ColorG.Peek(), st.ColorB.Peek())
 	}
 
 	// Opacity rules: dimmed while drawing, full on hover or popover open.
@@ -240,7 +355,7 @@ func TestToolbarStateOpacityStatusAndEdgeDocking(t *testing.T) {
 	}
 
 	// Edge docking calculations on a 1920x1080 screen.
-	const screenW, screenH, tbW, tbH, margin float32 = 1920, 1080, 760, 48, 16
+	const screenW, screenH, tbW, tbH, margin float32 = 1920, 1080, 800, 48, 16
 	if _, edge := SnapToEdge(mygoui.Point{X: 0, Y: 10}, tbW, tbH, screenW, screenH, margin); edge != DockTop {
 		t.Fatalf("near top snapped to %v, want top", edge)
 	}
@@ -255,37 +370,53 @@ func TestToolbarStateOpacityStatusAndEdgeDocking(t *testing.T) {
 	}
 }
 
-func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
+func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	tm := NewThemeManager(ThemeLight, false)
 	st := NewToolbarState()
 	st.SetHistoryState(true, true)
 
 	var (
-		modeChanges    []ink.ToolMode
-		colorChanges   []uint32
-		widthChanges   []float64
-		smoothChanges  []float64
-		smoothConfigs  []ink.OneEuroConfig
-		holdToDrawVals []bool
-		holdKeyVals    []ink.HoldKey
-		snapVals       []bool
-		themeChanges   []ThemeMode
-		zoomToggles    int
-		undoClicks     int
-		redoClicks     int
-		clearClicks    int
-		minimizeClicks int
-		quitClicks     int
+		localeChanges    []i18n.Locale
+		modeChanges      []ink.ToolMode
+		colorChanges     []uint32
+		widthChanges     []float64
+		thinningChanges  []float64
+		smoothChanges    []float64
+		smoothConfigs    []ink.OneEuroConfig
+		sniperVals       []bool
+		precisionScales  []float64
+		beautifyVals     []bool
+		predictionVals   []bool
+		zoomScaleChanges []float64
+		zoomDwellChanges []time.Duration
+		holdToDrawVals   []bool
+		holdKeyVals      []ink.HoldKey
+		snapVals         []bool
+		themeChanges     []ThemeMode
+		zoomToggles      int
+		undoClicks       int
+		redoClicks       int
+		clearClicks      int
+		minimizeClicks   int
+		quitClicks       int
 	)
 
 	cb := ToolbarCallbacks{
+		OnLocaleChange:      func(l i18n.Locale) { localeChanges = append(localeChanges, l) },
 		OnModeChange:        func(m ink.ToolMode) { modeChanges = append(modeChanges, m) },
 		OnColorChange:       func(c uint32) { colorChanges = append(colorChanges, c) },
 		OnStrokeWidthChange: func(w float64) { widthChanges = append(widthChanges, w) },
+		OnThinningChange:    func(th float64) { thinningChanges = append(thinningChanges, th) },
 		OnSmoothingChange: func(s float64, cfg ink.OneEuroConfig) {
 			smoothChanges = append(smoothChanges, s)
 			smoothConfigs = append(smoothConfigs, cfg)
 		},
+		OnSniperSlowdownChange: func(v bool) { sniperVals = append(sniperVals, v) },
+		OnPrecisionScaleChange: func(sc float64) { precisionScales = append(precisionScales, sc) },
+		OnBeautifyChange:       func(v bool) { beautifyVals = append(beautifyVals, v) },
+		OnPredictionChange:     func(v bool) { predictionVals = append(predictionVals, v) },
+		OnZoomScaleChange:      func(sc float64) { zoomScaleChanges = append(zoomScaleChanges, sc) },
+		OnZoomDwellChange:     func(d time.Duration) { zoomDwellChanges = append(zoomDwellChanges, d) },
 		OnHoldToDrawChange:    func(v bool) { holdToDrawVals = append(holdToDrawVals, v) },
 		OnHoldKeyChange:       func(k ink.HoldKey) { holdKeyVals = append(holdKeyVals, k) },
 		OnShapeSnappingChange: func(v bool) { snapVals = append(snapVals, v) },
@@ -304,19 +435,19 @@ func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
 		MountToolbar(c, tm, st, cb)
 	}, 1280, 720)
 
-	// 1. Mode switcher buttons.
+	// 1. Default locale is zh-CN: verify Chinese mode switcher labels work immediately.
 	for _, tc := range []struct {
 		label string
 		want  ink.ToolMode
 	}{
-		{"Pen", ink.ToolPen},
-		{"Highlighter", ink.ToolHighlighter},
-		{"Laser", ink.ToolLaser},
-		{"Eraser", ink.ToolEraser},
-		{"Pass-through", ink.ToolPassThrough},
+		{"荧光笔", ink.ToolHighlighter},
+		{"激光笔", ink.ToolLaser},
+		{"橡皮擦", ink.ToolEraser},
+		{"穿透", ink.ToolPassThrough},
+		{"画笔", ink.ToolPen},
 	} {
 		if err := view.Click(tc.label); err != nil {
-			t.Fatalf("Click(%q): %v", tc.label, err)
+			t.Fatalf("Click(%q) in zh-CN: %v", tc.label, err)
 		}
 		if st.Mode.Peek() != tc.want {
 			t.Fatalf("after clicking %q, mode = %v, want %v", tc.label, st.Mode.Peek(), tc.want)
@@ -326,32 +457,59 @@ func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
 		t.Fatalf("expected 5 mode callbacks, got %v", modeChanges)
 	}
 
-	// 2. Quick color swatch click.
-	if err := view.Click("Bright Yellow"); err != nil {
-		t.Fatalf("Click(Bright Yellow): %v", err)
+	// 2. Quick color swatch click (localized zh-CN label) syncs RGB signals.
+	if err := view.Click("亮黄色"); err != nil {
+		t.Fatalf("Click(亮黄色): %v", err)
 	}
 	wantYellow := ColorPresets()[1].RGBA
 	if st.Color.Peek() != wantYellow || len(colorChanges) != 1 || colorChanges[0] != wantYellow {
 		t.Fatalf("color = 0x%08X (cb=%v), want 0x%08X", st.Color.Peek(), colorChanges, wantYellow)
 	}
+	yr, yg, yb, _ := UnpackRGBA(wantYellow)
+	if uint8(st.ColorR.Peek()) != yr || uint8(st.ColorG.Peek()) != yg || uint8(st.ColorB.Peek()) != yb {
+		t.Fatalf("RGB sliders not synced to Bright Yellow: (%v,%v,%v) want (%d,%d,%d)",
+			st.ColorR.Peek(), st.ColorG.Peek(), st.ColorB.Peek(), yr, yg, yb)
+	}
 
-	// 3. Expanded color palette popover.
-	if err := view.Click("More Colors"); err != nil {
-		t.Fatalf("Click(More Colors): %v", err)
+	// 3. Expanded color palette + RGB custom color picker.
+	if err := view.Click("更多颜色"); err != nil {
+		t.Fatalf("Click(更多颜色): %v", err)
 	}
 	if !st.PaletteOpen.Peek() {
-		t.Fatal("expected PaletteOpen=true after clicking More Colors")
+		t.Fatal("expected PaletteOpen=true after clicking 更多颜色")
 	}
-	if err := view.Click("Emerald Green"); err != nil {
-		t.Fatalf("Click(Emerald Green): %v", err)
+
+	// Adjust Blue slider up from 0 (Bright Yellow #FFD600) via keyboard -> live color update & popover stays open.
+	if err := view.Focus("蓝色通道 (B)"); err != nil {
+		t.Fatalf("Focus(蓝色通道 (B)): %v", err)
+	}
+	view.Key(0, mygoui.KeyRight)
+	if !st.PaletteOpen.Peek() {
+		t.Fatal("expected PaletteOpen to remain true while adjusting RGB sliders")
+	}
+	_, _, gotB, _ := UnpackRGBA(st.Color.Peek())
+	if gotB == 0 {
+		t.Fatalf("expected Blue channel > 0 after stepping slider right, color=0x%08X", st.Color.Peek())
+	}
+	if len(colorChanges) < 2 || colorChanges[len(colorChanges)-1] != st.Color.Peek() {
+		t.Fatalf("expected OnColorChange from RGB slider, got %v", colorChanges)
+	}
+
+	// Pick an expanded preset ("祖母绿") -> closes popover and updates RGB sliders.
+	if err := view.Click("祖母绿"); err != nil {
+		t.Fatalf("Click(祖母绿): %v", err)
 	}
 	wantEmerald := ExpandedColorPresets()[0].RGBA
 	if st.Color.Peek() != wantEmerald || st.PaletteOpen.Peek() {
-		t.Fatalf("after picking Emerald Green: color=0x%08X paletteOpen=%v", st.Color.Peek(), st.PaletteOpen.Peek())
+		t.Fatalf("after picking 祖母绿: color=0x%08X paletteOpen=%v", st.Color.Peek(), st.PaletteOpen.Peek())
+	}
+	er, eg, eb, _ := UnpackRGBA(wantEmerald)
+	if uint8(st.ColorR.Peek()) != er || uint8(st.ColorG.Peek()) != eg || uint8(st.ColorB.Peek()) != eb {
+		t.Fatalf("RGB sliders not synced after picking 祖母绿: (%v,%v,%v)", st.ColorR.Peek(), st.ColorG.Peek(), st.ColorB.Peek())
 	}
 
-	// 4. Auxiliary actions: Zoom Box, Theme, Undo, Redo, Clear, Minimize, Quit.
-	for _, label := range []string{"Zoom Box", "Theme", "Undo", "Redo", "Clear", "Minimize", "Quit"} {
+	// 4. Auxiliary actions in zh-CN: Zoom Box, Theme, Undo, Redo, Clear, Minimize, Quit.
+	for _, label := range []string{"放大书写盒", "主题", "撤销", "重做", "清屏", "最小化", "退出"} {
 		if err := view.Click(label); err != nil {
 			t.Fatalf("Click(%q): %v", label, err)
 		}
@@ -367,21 +525,58 @@ func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
 		t.Fatalf("expected Theme cycle Light->Dark, got mode=%v dark=%v cb=%v", tm.Mode(), tm.IsDark(), themeChanges)
 	}
 
-	// 5. Open Settings Popover and interact with Switches + Segmented Choices.
-	if err := view.Click("Settings"); err != nil {
-		t.Fatalf("Click(Settings): %v", err)
+	// 5. Open Settings Popover in zh-CN, scroll down to Language row on 1280x720,
+	// switch Language -> English, and verify popover stays open with updated labels!
+	if err := view.Click("设置"); err != nil {
+		t.Fatalf("Click(设置): %v", err)
 	}
 	if !st.SettingsOpen.Peek() {
-		t.Fatal("expected SettingsOpen=true after clicking Settings")
+		t.Fatal("expected SettingsOpen=true after clicking 设置")
 	}
 
-	// Interact with deziro-ui Stroke Width & Smoothing sliders via keyboard.
+	// Helper to scroll the Settings Popover body on 1280x720 so both top and bottom rows are reachable.
+	scrollSettings := func(dy float32) {
+		var bounds mygoui.Rect
+		var ok bool
+		for _, name := range []string{"笔迹与手感设置", "Pen & Feel Settings", "Agordoj pri plumo kaj sento"} {
+			if bounds, ok = view.Find(name); ok {
+				break
+			}
+		}
+		if !ok {
+			t.Fatal("could not find Settings panel bounds")
+		}
+		center := mygoui.Point{X: bounds.X + bounds.W/2, Y: bounds.Y + bounds.H/2}
+		view.Scroll(center, 0, dy)
+	}
+
+	scrollSettings(400)
+	if err := view.Click("English"); err != nil {
+		t.Fatalf("Click(English) in Settings: %v", err)
+	}
+	if st.Locale.Peek() != i18n.LocaleEn || len(localeChanges) != 1 || localeChanges[0] != i18n.LocaleEn {
+		t.Fatalf("locale switch to en failed: locale=%q cb=%v", st.Locale.Peek(), localeChanges)
+	}
+	if !st.SettingsOpen.Peek() {
+		t.Fatal("expected Settings popover to stay open after switching language")
+	}
+
+	// 6. Scroll back to top and interact with ALL sliders & new handwriting-feel controls in English.
+	scrollSettings(-600)
 	if err := view.Focus("Stroke Width Slider"); err != nil {
 		t.Fatalf("Focus(Stroke Width Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
 	if st.StrokeWidth.Peek() <= DefaultStrokeWidth || len(widthChanges) == 0 {
 		t.Fatalf("Stroke Width slider did not step up: val=%v cb=%v", st.StrokeWidth.Peek(), widthChanges)
+	}
+
+	if err := view.Focus("Pressure Thinning Slider"); err != nil {
+		t.Fatalf("Focus(Pressure Thinning Slider): %v", err)
+	}
+	view.Key(0, mygoui.KeyRight)
+	if st.Thinning.Peek() <= DefaultThinning || len(thinningChanges) == 0 {
+		t.Fatalf("Thinning slider did not step up: val=%v cb=%v", st.Thinning.Peek(), thinningChanges)
 	}
 
 	if err := view.Focus("Smoothing Slider"); err != nil {
@@ -395,7 +590,54 @@ func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
 		t.Fatalf("expected stricter MinCutoff after increasing smoothing, got %+v", smoothConfigs[0])
 	}
 
-	// Switch trigger key to Z while Hold-to-Draw is enabled.
+	// New handwriting-feel controls: Slowdown Ratio slider, Precision Slowdown, Post-Stroke Beautify, 1-Frame Prediction.
+	if err := view.Focus("Slowdown Ratio Slider"); err != nil {
+		t.Fatalf("Focus(Slowdown Ratio Slider): %v", err)
+	}
+	view.Key(0, mygoui.KeyRight)
+	if st.PrecisionScale.Peek() <= DefaultPrecisionScale || len(precisionScales) == 0 {
+		t.Fatalf("Slowdown Ratio slider did not step up: val=%v cb=%v", st.PrecisionScale.Peek(), precisionScales)
+	}
+
+	if err := view.Click("Precision Slowdown"); err != nil {
+		t.Fatalf("Click(Precision Slowdown): %v", err)
+	}
+	if st.SniperSlowdown.Peek() || len(sniperVals) != 1 || sniperVals[0] {
+		t.Fatalf("SniperSlowdown = %v (cb=%v), want false", st.SniperSlowdown.Peek(), sniperVals)
+	}
+
+	if err := view.Click("Post-Stroke Beautify"); err != nil {
+		t.Fatalf("Click(Post-Stroke Beautify): %v", err)
+	}
+	if st.BeautifyEnabled.Peek() || len(beautifyVals) != 1 || beautifyVals[0] {
+		t.Fatalf("BeautifyEnabled = %v (cb=%v), want false", st.BeautifyEnabled.Peek(), beautifyVals)
+	}
+
+	if err := view.Click("1-Frame Prediction"); err != nil {
+		t.Fatalf("Click(1-Frame Prediction): %v", err)
+	}
+	if st.PredictionEnabled.Peek() || len(predictionVals) != 1 || predictionVals[0] {
+		t.Fatalf("PredictionEnabled = %v (cb=%v), want false", st.PredictionEnabled.Peek(), predictionVals)
+	}
+
+	if err := view.Focus("Zoom Box Scale Slider"); err != nil {
+		t.Fatalf("Focus(Zoom Box Scale Slider): %v", err)
+	}
+	view.Key(0, mygoui.KeyRight)
+	if st.ZoomScale.Peek() <= DefaultZoomScale || len(zoomScaleChanges) == 0 {
+		t.Fatalf("Zoom Scale slider did not step up: val=%v cb=%v", st.ZoomScale.Peek(), zoomScaleChanges)
+	}
+
+	if err := view.Focus("Zoom Box Dwell Delay Slider"); err != nil {
+		t.Fatalf("Focus(Zoom Box Dwell Delay Slider): %v", err)
+	}
+	view.Key(0, mygoui.KeyRight)
+	if st.ZoomDwellMs.Peek() <= DefaultZoomDwellMs || len(zoomDwellChanges) == 0 || zoomDwellChanges[0] <= 1500*time.Millisecond {
+		t.Fatalf("Zoom Dwell slider did not step up: val=%v cb=%v", st.ZoomDwellMs.Peek(), zoomDwellChanges)
+	}
+
+	// 7. Scroll down for Trigger Key, Hold-to-Draw, Dwell Shape Snapping, Theme, and Language in English.
+	scrollSettings(500)
 	if err := view.Click("Z"); err != nil {
 		t.Fatalf("Click(Z): %v", err)
 	}
@@ -403,7 +645,6 @@ func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
 		t.Fatalf("HoldKey = %v (cb=%v), want Z", st.HoldKey.Peek(), holdKeyVals)
 	}
 
-	// Toggle Hold-to-Draw and Dwell Shape Snapping switches.
 	if err := view.Click("Hold-to-Draw (Keyboard Pen)"); err != nil {
 		t.Fatalf("Click(Hold-to-Draw): %v", err)
 	}
@@ -418,12 +659,51 @@ func TestToolbarAndSettingsHeadlessInteraction(t *testing.T) {
 		t.Fatalf("ShapeSnapping = %v (cb=%v), want false", st.ShapeSnapping.Peek(), snapVals)
 	}
 
-	// Switch theme to Light right inside Settings Popover and verify popover stays open.
 	if err := view.Click("Light"); err != nil {
 		t.Fatalf("Click(Light): %v", err)
 	}
 	if tm.Mode() != ThemeLight || tm.IsDark() || !st.SettingsOpen.Peek() {
 		t.Fatalf("after clicking Light inside Settings: mode=%v dark=%v settingsOpen=%v", tm.Mode(), tm.IsDark(), st.SettingsOpen.Peek())
+	}
+
+	// 8. Switch Language -> Esperanto right inside Settings Popover and verify Esperanto labels!
+	scrollSettings(200)
+	if err := view.Click("Esperanto"); err != nil {
+		t.Fatalf("Click(Esperanto): %v", err)
+	}
+	if st.Locale.Peek() != i18n.LocaleEo || len(localeChanges) != 2 || localeChanges[1] != i18n.LocaleEo {
+		t.Fatalf("locale switch to eo failed: locale=%q cb=%v", st.Locale.Peek(), localeChanges)
+	}
+
+	// Verify Esperanto handwriting-feel switch label is live inside Settings.
+	scrollSettings(-400)
+	if err := view.Click("Post-streka beligo"); err != nil {
+		t.Fatalf("Click(Post-streka beligo) in Esperanto: %v", err)
+	}
+	if !st.BeautifyEnabled.Peek() || len(beautifyVals) != 2 || !beautifyVals[1] {
+		t.Fatalf("BeautifyEnabled after Esperanto click = %v (cb=%v), want true", st.BeautifyEnabled.Peek(), beautifyVals)
+	}
+
+	// Close Settings via its Esperanto label ("Agordoj"), then click Esperanto mode & action labels.
+	if err := view.Click("Agordoj"); err != nil {
+		t.Fatalf("Click(Agordoj) to close settings: %v", err)
+	}
+	if st.SettingsOpen.Peek() {
+		t.Fatal("expected SettingsOpen=false after clicking Agordoj")
+	}
+	if err := view.Click("Markilo"); err != nil {
+		t.Fatalf("Click(Markilo) in Esperanto: %v", err)
+	}
+	if st.Mode.Peek() != ink.ToolHighlighter {
+		t.Fatalf("after clicking Markilo, mode = %v, want Highlighter", st.Mode.Peek())
+	}
+
+	// Open Palette in Esperanto and verify Red slider label exists.
+	if err := view.Click("Pli da koloroj"); err != nil {
+		t.Fatalf("Click(Pli da koloroj) in Esperanto: %v", err)
+	}
+	if err := view.Focus("Ruĝa kanalo (R)"); err != nil {
+		t.Fatalf("Focus(Ruĝa kanalo (R)) in Esperanto: %v", err)
 	}
 
 	// Render a final frame after all state mutations to ensure zero paint/layout panics.

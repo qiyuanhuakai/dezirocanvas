@@ -1,0 +1,129 @@
+package i18n
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestSupportedLocalesAndParsing(t *testing.T) {
+	supported := SupportedLocales()
+	if len(supported) != 3 {
+		t.Fatalf("len(SupportedLocales()) = %d, want 3", len(supported))
+	}
+	if supported[0] != LocaleZhCN || supported[1] != LocaleEn || supported[2] != LocaleEo {
+		t.Fatalf("unexpected SupportedLocales order: %v", supported)
+	}
+
+	if LocaleDisplayName(LocaleZhCN) != "简体中文" ||
+		LocaleDisplayName(LocaleEn) != "English" ||
+		LocaleDisplayName(LocaleEo) != "Esperanto" {
+		t.Fatalf("unexpected display names: %q %q %q",
+			LocaleDisplayName(LocaleZhCN), LocaleDisplayName(LocaleEn), LocaleDisplayName(LocaleEo))
+	}
+
+	cases := []struct {
+		raw  string
+		want Locale
+	}{
+		{"", LocaleZhCN},
+		{"zh", LocaleZhCN},
+		{"zh-CN", LocaleZhCN},
+		{"zh_CN", LocaleZhCN},
+		{"zh-Hans", LocaleZhCN},
+		{"简体中文", LocaleZhCN},
+		{"en", LocaleEn},
+		{"en-US", LocaleEn},
+		{"en_GB", LocaleEn},
+		{"English", LocaleEn},
+		{"eo", LocaleEo},
+		{"eo-001", LocaleEo},
+		{"Esperanto", LocaleEo},
+		{"世界语", LocaleEo},
+		{"unknown-xx", DefaultLocale},
+	}
+	for _, tc := range cases {
+		if got := ParseLocale(tc.raw); got != tc.want {
+			t.Errorf("ParseLocale(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestAllCatalogFieldsPopulatedAndDistinct(t *testing.T) {
+	expectedPresetIDs := []string{
+		"vermilion", "yellow", "deep-blue", "white", "black",
+		"emerald", "orange", "purple", "cyan", "magenta",
+		"lime", "crimson", "indigo", "amber", "slate",
+	}
+
+	for _, loc := range SupportedLocales() {
+		cat := For(loc)
+		if cat.Locale != loc {
+			t.Fatalf("For(%q).Locale = %q", loc, cat.Locale)
+		}
+
+		// Verify every string field in Strings is non-empty.
+		v := reflect.ValueOf(cat)
+		typ := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			if f.Kind() == reflect.String && strings.TrimSpace(f.String()) == "" {
+				t.Errorf("locale %q has empty string field %s", loc, typ.Field(i).Name)
+			}
+		}
+
+		// Verify all 15 color presets have translations.
+		for _, id := range expectedPresetIDs {
+			name := cat.ColorPresetName(id, "")
+			if name == "" || name == cat.ColorPresetUnknownLbl {
+				t.Errorf("locale %q missing color preset name for %q", loc, id)
+			}
+		}
+
+		// Verify format helpers produce valid strings without fmt errors.
+		formatted := []string{
+			cat.ZoomBoxTitle(2.5),
+			cat.ZoomBoxScaleBadge(2.5),
+			cat.ZoomBoxDwellBadge(1.5),
+			cat.ZoomBoxDwellHint(1.5),
+			cat.ZoomBoxStatusIdle(100, 200, 1.5),
+			cat.ZoomBoxStatusPending(1, 100, 200, 1.5),
+			cat.ZoomBoxStatusPending(3, 100, 200, 1.5),
+			cat.ZoomBoxTooltip(2.5),
+			cat.ThemeTooltip(cat.ThemeLightLabel),
+			cat.FormatStatusInking(cat.ModePenLabel),
+			cat.FormatStatusHold(cat.ModePenLabel, cat.KeySpaceLabel),
+			cat.FormatStatusDraw(cat.ModePenLabel),
+			cat.FormatSpringSummary(50, 260, 24.0),
+		}
+		for _, s := range formatted {
+			if strings.Contains(s, "%!") || strings.TrimSpace(s) == "" {
+				t.Errorf("locale %q malformed formatted string: %q", loc, s)
+			}
+		}
+	}
+
+	// Ensure Esperanto catalog contains authentic Esperanto diacritics.
+	eo := For(LocaleEo)
+	if !strings.Contains(eo.DrawingModesGroup, "ĝ") ||
+		!strings.Contains(eo.DragToolbarTooltip, "ĉ") ||
+		!strings.Contains(eo.ZoomBoxTooltip(2.5), "Ŝ") ||
+		!strings.Contains(eo.SmoothingLabel, "ŭ") {
+		t.Fatalf("Esperanto catalog missing expected diacritics: %+v", eo)
+	}
+
+	// Ensure the 3 catalogs actually differ in key labels.
+	zh := For(LocaleZhCN)
+	en := For(LocaleEn)
+	if zh.SettingsLabel == en.SettingsLabel || en.SettingsLabel == eo.SettingsLabel || zh.SettingsLabel == eo.SettingsLabel {
+		t.Fatalf("SettingsLabel not distinct across locales: zh=%q en=%q eo=%q", zh.SettingsLabel, en.SettingsLabel, eo.SettingsLabel)
+	}
+	if zh.ZoomBoxCommitLabel == en.ZoomBoxCommitLabel || en.ZoomBoxCommitLabel == eo.ZoomBoxCommitLabel {
+		t.Fatalf("ZoomBoxCommitLabel not distinct across locales")
+	}
+	if zh.SniperSlowdownLabel == en.SniperSlowdownLabel || en.SniperSlowdownLabel == eo.SniperSlowdownLabel ||
+		zh.BeautifyEnabledLabel == en.BeautifyEnabledLabel || en.BeautifyEnabledLabel == eo.BeautifyEnabledLabel ||
+		zh.PredictionEnabledLabel == en.PredictionEnabledLabel || en.PredictionEnabledLabel == eo.PredictionEnabledLabel {
+		t.Fatalf("handwriting-feel labels not distinct across locales")
+	}
+}
