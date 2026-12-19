@@ -1,0 +1,581 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"sync"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
+	uipkg "github.com/qiyuanhuakai/dezirocanvas/internal/ui"
+)
+
+// Version is the application version (overridden via -ldflags in release builds).
+var Version = "0.0.1"
+
+// Default global shortcut accelerators for toggling Pass-through <-> Draw Mode.
+var DefaultGlobalShortcuts = []string{
+	"Alt+D",
+	"Ctrl+Shift+D",
+}
+
+// overlayHost abstracts MyGo's OS window/screen/theme/shortcut integration so
+// AppController can be tested headlessly in CI without a live GUI session.
+type overlayHost interface {
+	CursorScreenPoint() mygo.Point
+	DisplayNearestPoint(p mygo.Point) mygo.Display
+	PrimaryDisplay() mygo.Display
+	SystemIsDark() bool
+	SetThemeSource(src mygo.ThemeSource)
+	RegisterGlobalShortcut(acc string, fn func()) error
+	UnregisterAllShortcuts()
+	SetBounds(r mygo.Rectangle)
+	SetIgnoreMouseEvents(ignore bool)
+	ShowInactive()
+	Hide()
+	Update(fn func())
+	Quit()
+}
+
+// AppController coordinates the transparent system overlay window, multi-screen
+// DPI follow, global pass-through toggle, keyboard shortcuts, dual-layer GPU
+// canvas, 2.5x ZoomBox, floating deziro-ui toolbar, settings popover, and theme.
+type AppController struct {
+	mu sync.Mutex
+
+	host overlayHost
+	doc  *ink.Document
+
+	themeMgr     *uipkg.ThemeManager
+	toolbarState *uipkg.ToolbarState
+	canvasCtrl   *canvas.Controller
+	toolbar      *uipkg.Toolbar
+
+	uiCtx  *ui.Context
+	rootEl ui.Element
+
+	activeDisplay mygo.Display
+	hidden        bool
+	syncingMode   bool
+}
+
+// NormalizeDisplay guarantees a valid non-zero Display rectangle and positive
+// DPI scale factor even if the platform reports an empty display in headless mode.
+func NormalizeDisplay(d, fallback mygo.Display) mygo.Display {
+	if d.Bounds.Width <= 0 || d.Bounds.Height <= 0 {
+		d = fallback
+	}
+	if d.Bounds.Width <= 0 || d.Bounds.Height <= 0 {
+		d.Bounds = mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080}
+	}
+	if d.ScaleFactor <= 0 {
+		d.ScaleFactor = 1.0
+	}
+	return d
+}
+
+// BuildWindowOptions constructs the MyGo Native WindowOptions matching Spec §3.1:
+// full-screen, frameless, transparent, always-on-top, skip-taskbar, non-activating
+// Panel, and initially mouse-pass-through so PPT presentations remain uninterrupted.
+func BuildWindowOptions(disp mygo.Display, content mygo.Content) mygo.WindowOptions {
+	disp = NormalizeDisplay(disp, mygo.Display{})
+	pos := mygo.Point{X: disp.Bounds.X, Y: disp.Bounds.Y}
+	return mygo.WindowOptions{
+		Title:             "DeziroCanvas",
+		Width:             disp.Bounds.Width,
+		Height:            disp.Bounds.Height,
+		Position:          &pos,
+		Frameless:         true,
+		Transparent:       true,
+		AlwaysOnTop:       true,
+		SkipTaskbar:       true,
+		Panel:             true,
+		IgnoreMouseEvents: true,
+		DisableShadow:     true,
+		DisableResize:     true,
+		DisableMove:       true,
+		BackgroundColor:   "transparent",
+		Content:           content,
+	}
+}
+
+// NewAppController constructs and wires together internal/ink, internal/canvas,
+// internal/ui, and the platform overlayHost.
+func NewAppController(host overlayHost) *AppController {
+	doc := ink.NewDocument()
+	sysDark := false
+	if host != nil {
+		sysDark = host.SystemIsDark()
+	}
+	themeMgr := uipkg.NewThemeManager(uipkg.ThemeSystem, sysDark)
+	toolbarState := uipkg.NewToolbarState()
+
+	a := &AppController{
+		host:         host,
+		doc:          doc,
+		themeMgr:     themeMgr,
+		toolbarState: toolbarState,
+	}
+
+	mouseFallback := true
+	a.canvasCtrl = canvas.NewController(canvas.Config{
+		Document:      doc,
+		Mode:          toolbarState.Mode.Peek(),
+		Color:         toolbarState.Color.Peek(),
+		BaseWidth:     toolbarState.StrokeWidth.Peek(),
+		Smoothing:     toolbarState.Smoothing.Peek(),
+		HoldToDraw:    toolbarState.HoldToDraw.Peek(),
+		HoldKey:       toolbarState.HoldKey.Peek(),
+		MouseFallback: &mouseFallback,
+		ShapeSnapping: toolbarState.ShapeSnapping.Peek(),
+		IsDark:        themeMgr.IsDark,
+		OnDrawingChanged: func(drawing bool) {
+			toolbarState.SetDrawing(drawing)
+		},
+		OnHistoryChanged: func(canUndo, canRedo bool) {
+			toolbarState.SetHistoryState(canUndo, canRedo)
+		},
+		OnZoomBoxChanged: func(open bool) {
+			toolbarState.ZoomBoxOpen.Set(open)
+		},
+		OnModeChanged: func(mode ink.ToolMode) {
+			a.applyModeFromCanvas(mode)
+		},
+	})
+
+	a.toolbar = uipkg.NewToolbar(themeMgr, toolbarState, uipkg.ToolbarCallbacks{
+		OnModeChange: func(mode ink.ToolMode) {
+			a.SetMode(mode)
+		},
+		OnColorChange: func(rgba uint32) {
+			a.canvasCtrl.SetColor(rgba)
+			if !toolbarState.SettingsOpen.Peek() && !toolbarState.PaletteOpen.Peek() {
+				a.focusRoot()
+			}
+		},
+		OnStrokeWidthChange: func(width float64) {
+			a.canvasCtrl.SetBaseWidth(width)
+		},
+		OnSmoothingChange: func(smoothing float64, _ ink.OneEuroConfig) {
+			a.canvasCtrl.SetSmoothing(smoothing)
+		},
+		OnHoldToDrawChange: func(enabled bool) {
+			a.canvasCtrl.SetHoldToDraw(enabled)
+		},
+		OnHoldKeyChange: func(key ink.HoldKey) {
+			a.canvasCtrl.SetHoldKey(key)
+		},
+		OnShapeSnappingChange: func(enabled bool) {
+			a.canvasCtrl.SetShapeSnapping(enabled)
+		},
+		OnThemeChange: func(mode uipkg.ThemeMode, _ bool) {
+			a.applyThemeMode(mode)
+		},
+		OnToggleZoomBox: func() {
+			a.ToggleZoomBox()
+		},
+		OnUndo: func() {
+			a.canvasCtrl.Undo()
+			a.focusRoot()
+		},
+		OnRedo: func() {
+			a.canvasCtrl.Redo()
+			a.focusRoot()
+		},
+		OnClear: func() {
+			a.canvasCtrl.Clear()
+			a.focusRoot()
+		},
+		OnMinimize: func() {
+			a.Minimize()
+		},
+		OnQuit: func() {
+			a.Quit()
+		},
+	})
+
+	// Seed initial display geometry if a host is attached.
+	if host != nil {
+		disp := a.resolveCursorDisplay()
+		a.activeDisplay = disp
+		a.canvasCtrl.SetDisplaySize(disp.Bounds.Width, disp.Bounds.Height, disp.ScaleFactor)
+	}
+
+	return a
+}
+
+// resolveCursorDisplay queries the monitor currently under the OS cursor
+// (Spec §3.2: DisplayNearestPoint(CursorScreenPoint())) with a safe fallback.
+func (a *AppController) resolveCursorDisplay() mygo.Display {
+	if a.host == nil {
+		return NormalizeDisplay(mygo.Display{}, mygo.Display{})
+	}
+	pt := a.host.CursorScreenPoint()
+	disp := a.host.DisplayNearestPoint(pt)
+	return NormalizeDisplay(disp, a.host.PrimaryDisplay())
+}
+
+// SyncToCursorDisplay aligns the overlay window and offscreen GPU canvas to
+// whichever display currently holds the mouse cursor, adapting to its DPI scale.
+func (a *AppController) SyncToCursorDisplay() mygo.Display {
+	disp := a.resolveCursorDisplay()
+	a.mu.Lock()
+	a.activeDisplay = disp
+	a.mu.Unlock()
+
+	if a.host != nil {
+		a.host.SetBounds(disp.Bounds)
+	}
+	a.canvasCtrl.SetDisplaySize(disp.Bounds.Width, disp.Bounds.Height, disp.ScaleFactor)
+	return disp
+}
+
+// RegisterGlobalShortcuts binds the default global hotkeys (`Alt+D`, `Ctrl+Shift+D`)
+// to toggle between Pass-through Mode and Draw Mode. Returns the list of registered
+// accelerators and an error only if none could be registered.
+func (a *AppController) RegisterGlobalShortcuts() ([]string, error) {
+	if a.host == nil {
+		return nil, nil
+	}
+	var registered []string
+	var lastErr error
+	for _, acc := range DefaultGlobalShortcuts {
+		shortcut := acc
+		err := a.host.RegisterGlobalShortcut(shortcut, func() {
+			a.TogglePassThrough()
+		})
+		if err != nil {
+			lastErr = err
+			log.Printf("deziro-canvas: global shortcut %q unavailable: %v", shortcut, err)
+			continue
+		}
+		registered = append(registered, shortcut)
+	}
+	if len(registered) == 0 && lastErr != nil {
+		return nil, fmt.Errorf("register global shortcuts: %w", lastErr)
+	}
+	return registered, nil
+}
+
+// TogglePassThrough toggles between Pass-through Mode and the last active Draw Mode
+// (defaulting to Pen), following the presenter's cursor across monitors and DPIs.
+func (a *AppController) TogglePassThrough() ink.ToolMode {
+	if a.toolbarState.Mode.Peek() == ink.ToolPassThrough {
+		next := a.toolbarState.LastDrawMode.Peek()
+		if next == ink.ToolPassThrough {
+			next = ink.ToolPen
+		}
+		a.SetMode(next)
+		return next
+	}
+	a.SetMode(ink.ToolPassThrough)
+	return ink.ToolPassThrough
+}
+
+// SetMode switches the active ToolMode across ToolbarState, Canvas Controller,
+// and the OS window pass-through state (`SetIgnoreMouseEvents`).
+func (a *AppController) SetMode(mode ink.ToolMode) {
+	a.mu.Lock()
+	if a.syncingMode {
+		a.mu.Unlock()
+		return
+	}
+	a.syncingMode = true
+	a.mu.Unlock()
+
+	defer func() {
+		a.mu.Lock()
+		a.syncingMode = false
+		a.mu.Unlock()
+	}()
+
+	wasPassThrough := a.toolbarState.Mode.Peek() == ink.ToolPassThrough
+	a.toolbarState.SetMode(mode)
+	a.canvasCtrl.SetMode(mode)
+
+	if mode == ink.ToolPassThrough {
+		a.toolbarState.SettingsOpen.Set(false)
+		a.toolbarState.PaletteOpen.Set(false)
+		if a.canvasCtrl.ZoomBoxOpen() {
+			a.canvasCtrl.ToggleZoomBox()
+		}
+		a.canvasCtrl.HandleFocusLost()
+		if a.host != nil {
+			a.host.SetIgnoreMouseEvents(true)
+		}
+		return
+	}
+
+	// Entering or switching within Draw Mode: follow cursor display & enable input.
+	if wasPassThrough || a.isHidden() {
+		a.SyncToCursorDisplay()
+	}
+	if a.host != nil {
+		a.host.SetIgnoreMouseEvents(false)
+		a.host.ShowInactive()
+		a.mu.Lock()
+		a.hidden = false
+		a.mu.Unlock()
+		a.focusRoot()
+	}
+}
+
+func (a *AppController) applyModeFromCanvas(mode ink.ToolMode) {
+	a.mu.Lock()
+	syncing := a.syncingMode
+	a.mu.Unlock()
+	if syncing {
+		return
+	}
+	a.SetMode(mode)
+}
+
+// ToggleZoomBox opens or closes the 2.5x Local Zoom Box. Opening it from
+// Pass-through Mode automatically enters Pen Draw Mode so the user can write immediately.
+func (a *AppController) ToggleZoomBox() {
+	if !a.canvasCtrl.ZoomBoxOpen() && a.toolbarState.Mode.Peek() == ink.ToolPassThrough {
+		a.SetMode(ink.ToolPen)
+	}
+	a.canvasCtrl.ToggleZoomBox()
+	if a.canvasCtrl.ZoomBoxOpen() {
+		a.focusRoot()
+	}
+}
+
+// OnSystemThemeUpdated refreshes deziro-ui theme tokens whenever the OS switches
+// between Light and Dark appearance.
+func (a *AppController) OnSystemThemeUpdated(dark bool) {
+	a.themeMgr.SetSystemDark(dark)
+	a.applyContextTheme()
+}
+
+func (a *AppController) applyThemeMode(mode uipkg.ThemeMode) {
+	if a.host != nil {
+		switch mode {
+		case uipkg.ThemeLight:
+			a.host.SetThemeSource(mygo.ThemeLight)
+		case uipkg.ThemeDark:
+			a.host.SetThemeSource(mygo.ThemeDark)
+		default:
+			a.host.SetThemeSource(mygo.ThemeSystem)
+		}
+	}
+	a.applyContextTheme()
+}
+
+func (a *AppController) applyContextTheme() {
+	a.mu.Lock()
+	ctx := a.uiCtx
+	a.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	if a.host != nil {
+		a.host.Update(func() {
+			a.themeMgr.ApplyContext(ctx)
+		})
+		return
+	}
+	a.themeMgr.ApplyContext(ctx)
+}
+
+// OnDisplaysChanged updates the overlay geometry and offscreen DPI canvas when
+// monitors are plugged/unplugged or DPI scaling changes.
+func (a *AppController) OnDisplaysChanged() {
+	if a.host == nil {
+		return
+	}
+	a.SyncToCursorDisplay()
+}
+
+// OnWindowBlur releases any held Hold-to-Draw keys/mouse buttons cleanly.
+func (a *AppController) OnWindowBlur() {
+	a.canvasCtrl.HandleFocusLost()
+}
+
+// Minimize switches cleanly back to Pass-through Mode and hides the overlay until
+// the presenter reactivates it with the global hotkey (Alt+D / Ctrl+Shift+D).
+func (a *AppController) Minimize() {
+	a.SetMode(ink.ToolPassThrough)
+	a.mu.Lock()
+	a.hidden = true
+	a.mu.Unlock()
+	if a.host != nil {
+		a.host.Hide()
+	}
+}
+
+// Quit unregisters global shortcuts, releases active strokes, and terminates the app.
+func (a *AppController) Quit() {
+	a.canvasCtrl.HandleFocusLost()
+	if a.host != nil {
+		a.host.UnregisterAllShortcuts()
+		a.host.Quit()
+	}
+}
+
+func (a *AppController) isHidden() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.hidden
+}
+
+func (a *AppController) focusRoot() {
+	a.mu.Lock()
+	root := a.rootEl
+	a.mu.Unlock()
+	if !root.Valid() {
+		return
+	}
+	if a.host != nil {
+		a.host.Update(func() {
+			if root.Valid() {
+				root.Focus()
+			}
+		})
+		return
+	}
+	root.Focus()
+}
+
+// HandleKeyDown routes in-window keyboard shortcuts (`Tab`, `Ctrl+Z`, `Ctrl+Y`,
+// `Ctrl+Shift+Z`, `Ctrl+Del`) and delegates Hold-to-Draw (`Space`/`Z`) and ZoomBox
+// (`Enter`/`Esc`) keys to the canvas controller.
+func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
+	key := e.Key
+	if key == ui.KeyUnknown {
+		key = e.Physical
+	}
+	mods := e.Mods
+	primaryMod := (mods&ui.Ctrl != 0) || (mods&ui.Cmd != 0)
+	hasAlt := mods&ui.Alt != 0
+	hasShift := mods&ui.Shift != 0
+
+	// Undo / Redo / Clear shortcuts.
+	if primaryMod && !hasAlt {
+		switch key {
+		case ui.KeyZ:
+			if hasShift {
+				a.canvasCtrl.Redo()
+			} else {
+				a.canvasCtrl.Undo()
+			}
+			return true
+		case ui.KeyY:
+			if !hasShift {
+				a.canvasCtrl.Redo()
+				return true
+			}
+		case ui.KeyDelete:
+			if !hasShift {
+				a.canvasCtrl.Clear()
+				return true
+			}
+		}
+	}
+
+	// Escape closes open popovers or ZoomBox first, and in Draw Mode always
+	// consumes Escape so MyGo's default focus-clear (setFocus(0)) cannot disable
+	// Hold-to-Draw (Space/Z) or Tab shortcuts.
+	if key == ui.KeyEscape && mods == 0 {
+		if a.toolbarState.SettingsOpen.Peek() || a.toolbarState.PaletteOpen.Peek() {
+			a.toolbarState.SettingsOpen.Set(false)
+			a.toolbarState.PaletteOpen.Set(false)
+			a.focusRoot()
+			return true
+		}
+		if a.canvasCtrl.ZoomBoxOpen() {
+			handled := a.canvasCtrl.HandleKeyDown(e)
+			a.focusRoot()
+			return handled || true
+		}
+		if a.toolbarState.Mode.Peek() != ink.ToolPassThrough {
+			a.focusRoot()
+			return true
+		}
+	}
+
+	// Tab toggles the 2.5x Local Zoom Box (unless a toolbar popover is open for focus navigation).
+	if key == ui.KeyTab && mods == 0 && !e.Repeat {
+		if !a.toolbarState.SettingsOpen.Peek() && !a.toolbarState.PaletteOpen.Peek() {
+			a.ToggleZoomBox()
+			return true
+		}
+	}
+
+	return a.canvasCtrl.HandleKeyDown(e)
+}
+
+// HandleKeyUp delegates key release events for Hold-to-Draw pen-up.
+func (a *AppController) HandleKeyUp(e ui.KeyEvent) bool {
+	return a.canvasCtrl.HandleKeyUp(e)
+}
+
+// Mount builds the full-screen MyGo Native UI tree inside ui.View:
+//   - Bottom Z-layer: Dual-layer GPU Canvas (Static ui.Canvas + Active Box) + 2.5x ZoomBox card
+//   - Top Z-layer: Floating deziro-ui Toolbar + Settings & Palette Popovers
+func (a *AppController) Mount(c *ui.Context) ui.Element {
+	a.mu.Lock()
+	a.uiCtx = c
+	a.mu.Unlock()
+
+	a.themeMgr.ApplyContext(c)
+
+	// Window-level fallback shortcuts ensure Ctrl+Z / Ctrl+Y / Ctrl+Del still work
+	// even if focus sits outside the root element.
+	ui.Shortcut(ui.Cmd, ui.KeyZ, func() {
+		a.canvasCtrl.Undo()
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyY, func() {
+		a.canvasCtrl.Redo()
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() {
+		a.canvasCtrl.Redo()
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyDelete, func() {
+		a.canvasCtrl.Clear()
+	})
+
+	root := ui.ZStack().
+		Focusable().
+		FocusRing(false).
+		Style(
+			style.Size(style.Fill, style.Fill),
+			style.Background(style.Transparent),
+		).
+		OnKey(a.HandleKeyDown).
+		OnKeyUp(a.HandleKeyUp).
+		Children(func() {
+			a.canvasCtrl.Mount(c)
+			a.toolbar.Mount(c)
+		})
+
+	a.mu.Lock()
+	a.rootEl = root
+	a.mu.Unlock()
+
+	// If Draw Mode was already enabled before Mount (e.g. --draw flag), focus the
+	// root element immediately so Hold-to-Draw (Space/Z) and Tab work from frame 1.
+	if a.toolbarState.Mode.Peek() != ink.ToolPassThrough {
+		root.Focus()
+		if c != nil {
+			c.Post(func() {
+				if a.toolbarState.Mode.Peek() != ink.ToolPassThrough {
+					a.focusRoot()
+				}
+			})
+		}
+	}
+
+	return root
+}
+
+// View returns the mygo.Content suitable for mygo.WindowOptions.Content.
+func (a *AppController) View() *ui.Content {
+	return ui.View(func() {
+		a.Mount(ui.Current())
+	})
+}
