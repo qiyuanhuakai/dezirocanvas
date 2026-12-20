@@ -13,7 +13,7 @@ import (
 	"golang.org/x/image/math/fixed"
 )
 
-//go:embed fonts/LXGWWenKaiLite-Regular.ttf
+//go:embed fonts/LongCang-Regular.ttf
 var embeddedFontTTF []byte
 
 //go:embed fonts/OFL.txt
@@ -22,27 +22,63 @@ var embeddedFontLicense string
 const (
 	// DefaultFontSize is the default logical font size in canvas pixels.
 	DefaultFontSize = 32.0
-	// DefaultBaselineJitterPx is the default per-character vertical baseline
-	// jitter amplitude (±1.5 px).
-	DefaultBaselineJitterPx = 1.5
+	// DefaultBaselineJitterPx is the default total vertical baseline jitter
+	// amplitude (±4.5 px = ±2.5 px correlated writing-line undulation plus
+	// ±2.0 px per-character micro-offset).
+	DefaultBaselineJitterPx = 4.5
 	// DefaultTiltJitterDeg is the default per-character tilt rotation jitter
-	// amplitude (±2.0 degrees).
-	DefaultTiltJitterDeg = 2.0
+	// amplitude (±4.5 degrees, layered over a subtle -3.5° natural pen slant).
+	DefaultTiltJitterDeg = 4.5
 	// DefaultSpacingJitterPx is the default per-character horizontal spacing
-	// micro-jitter amplitude (±0.6 px).
-	DefaultSpacingJitterPx = 0.6
+	// rhythm jitter amplitude (±2.2 px at 32px, ~±7% of font size).
+	DefaultSpacingJitterPx = 2.2
 	// DefaultLineHeightRatio is the default line-advance multiplier relative
 	// to FontSize.
 	DefaultLineHeightRatio = 1.38
 
-	defaultTabSpaces = 4
+	defaultPenSlantDeg = -3.5
+	defaultTabSpaces   = 4
 )
 
-// Options controls sizing, line spacing, and organic handwriting micro-jitter.
+type diacriticKind uint8
+
+const (
+	diacriticNone diacriticKind = iota
+	diacriticCircumflex
+	diacriticBreve
+)
+
+type diacriticSpec struct {
+	base       rune
+	kind       diacriticKind
+	stripDot   bool
+	alignUpper bool
+}
+
+// esperantoDiacritics maps precomposed Esperanto runes to their base Latin
+// letter and diacritic mark so fonts without precomposed Esperanto glyphs
+// synthesize matching handwritten diacritics seamlessly.
+var esperantoDiacritics = map[rune]diacriticSpec{
+	'Ĉ': {base: 'C', kind: diacriticCircumflex},
+	'Ĝ': {base: 'G', kind: diacriticCircumflex},
+	'Ĥ': {base: 'H', kind: diacriticCircumflex},
+	'Ĵ': {base: 'J', kind: diacriticCircumflex},
+	'Ŝ': {base: 'S', kind: diacriticCircumflex},
+	'Ŭ': {base: 'U', kind: diacriticBreve},
+	'ĉ': {base: 'c', kind: diacriticCircumflex},
+	'ĝ': {base: 'g', kind: diacriticCircumflex},
+	'ĥ': {base: 'h', kind: diacriticCircumflex, alignUpper: true},
+	'ĵ': {base: 'j', kind: diacriticCircumflex, stripDot: true, alignUpper: true},
+	'ŝ': {base: 's', kind: diacriticCircumflex},
+	'ŭ': {base: 'u', kind: diacriticBreve},
+}
+
+// Options controls sizing, line spacing, and organic handwriting synthesis.
 //
-// Zero values use the package defaults (32px font, ±1.5px baseline jitter,
-// ±2.0° tilt jitter, ±0.6px spacing jitter, 1.38 line height ratio). To
-// explicitly disable a jitter axis, pass a negative value (which clamps to 0).
+// Zero values use the package defaults (32px font, ±4.5px baseline flow/jitter,
+// ±4.5° tilt jitter with -3.5° natural slant, ±2.2px horizontal rhythm jitter,
+// 1.38 line height ratio). To explicitly disable a jitter axis, pass a negative
+// value (which clamps to 0).
 type Options struct {
 	FontSize         float64
 	BaselineJitterPx float64
@@ -145,14 +181,15 @@ func (r *RenderedText) FontName() string {
 	return r.fontName
 }
 
-// Engine renders Unicode text into organically jittered handwritten vector
+// Engine renders Unicode text into organically synthesized handwritten vector
 // contours using an SFNT TrueType/OpenType font. Engine is safe for concurrent
 // use across goroutines.
 type Engine struct {
-	font     *sfnt.Font
-	fontName string
-	license  string
-	bufPool  sync.Pool
+	font              *sfnt.Font
+	fontName          string
+	license           string
+	latinOpticalScale float64
+	bufPool           sync.Pool
 }
 
 var (
@@ -162,7 +199,7 @@ var (
 )
 
 // DefaultEngine returns the lazy-initialized singleton Engine backed by the
-// embedded SIL OFL 1.1 LXGW WenKai Lite TrueType font.
+// embedded SIL OFL 1.1 Long Cang authentic Chinese handwriting TrueType font.
 func DefaultEngine() (*Engine, error) {
 	defaultOnce.Do(func() {
 		defaultEngine, defaultErr = NewEngineFromTTF(embeddedFontTTF)
@@ -191,9 +228,24 @@ func NewEngineFromTTF(ttfData []byte) (*Engine, error) {
 		name = "Unknown Handwriting Font"
 	}
 
+	// Calibrate Latin/digit optical scale against CJK height so handwriting
+	// fonts whose Latin glyphs sit smaller than CJK stay balanced in mixed
+	// Chinese/English/Esperanto whiteboard lines.
+	latinScale := 1.0
+	refPPEM := fixed.I(100)
+	if hIdx, err := f.GlyphIndex(&buf, 'H'); err == nil && hIdx != 0 {
+		if hb, _, err := f.GlyphBounds(&buf, hIdx, refPPEM, font.HintingNone); err == nil {
+			hRatio := fixedToFloat(hb.Max.Y-hb.Min.Y) / 100.0
+			if hRatio > 0.25 && hRatio < 0.58 {
+				latinScale = clampRange(0.60/hRatio, 1.0, 1.24)
+			}
+		}
+	}
+
 	e := &Engine{
-		font:     f,
-		fontName: strings.TrimSpace(name),
+		font:              f,
+		fontName:          strings.TrimSpace(name),
+		latinOpticalScale: latinScale,
 	}
 	e.bufPool.New = func() any {
 		return &sfnt.Buffer{}
@@ -217,7 +269,9 @@ func (e *Engine) License() string {
 	return e.license
 }
 
-// HasRune reports whether the underlying font defines a non-missing glyph for r.
+// HasRune reports whether the engine can render a real glyph for r, either
+// directly from the embedded font or via matched handwritten diacritic
+// composition (e.g. Esperanto ĈĜĤĴŜŬĉĝĥĵŝŭ).
 func (e *Engine) HasRune(r rune) bool {
 	if e == nil || e.font == nil {
 		return false
@@ -225,8 +279,15 @@ func (e *Engine) HasRune(r rune) bool {
 	buf := e.getBuffer()
 	defer e.putBuffer(buf)
 
-	idx, err := e.font.GlyphIndex(buf, r)
-	return err == nil && idx != 0
+	if idx, err := e.font.GlyphIndex(buf, r); err == nil && idx != 0 {
+		return true
+	}
+	if spec, ok := esperantoDiacritics[r]; ok {
+		if baseIdx, err := e.font.GlyphIndex(buf, spec.base); err == nil && baseIdx != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) getBuffer() *sfnt.Buffer {
@@ -240,15 +301,18 @@ func (e *Engine) putBuffer(b *sfnt.Buffer) {
 }
 
 // RenderText lays out text starting at top-left canvas anchor (anchorX, anchorY)
-// and returns flattened, organically jittered closed polygon contours.
+// and returns flattened, organically synthesized closed polygon contours.
 //
 // The first line's nominal baseline sits at anchorY + font ascent; subsequent
 // lines advance by FontSize * LineHeightRatio, and NextLineY gives the top-left
 // Y coordinate suitable for chaining a following RenderText call.
 //
-// Per-character baseline offset, tilt angle, and spacing jitter are generated
-// deterministically from (opts.Seed, runeIndex), so identical inputs always
-// yield bit-for-bit identical contours.
+// All handwriting realism layers (correlated writing-line undulation, per-char
+// vertical micro-offset, natural pen slant + per-char tilt, independent X/Y
+// scale proportion variance, organic horizontal spacing rhythm, and smooth 2D
+// sinusoidal contour hand-tremor warping) are deterministically seeded from
+// (opts.Seed, lineIndex, charIndex), guaranteeing 1:1 bit-identical live
+// preview and baked stroke contours.
 func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options) (*RenderedText, error) {
 	if e == nil || e.font == nil {
 		return nil, errors.New("handwrite: nil engine")
@@ -265,6 +329,10 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 	if ppem <= 0 {
 		ppem = fixed.I(int(DefaultFontSize))
 	}
+	latinPPEM := fixed.Int26_6(math.Round(cfg.FontSize * e.latinOpticalScale * 64.0))
+	if latinPPEM <= 0 {
+		latinPPEM = ppem
+	}
 
 	buf := e.getBuffer()
 	defer e.putBuffer(buf)
@@ -280,9 +348,32 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 	lineHeight := cfg.FontSize * cfg.LineHeightRatio
 	tol := flattenTolerance(cfg.FontSize)
 
+	// Determine whether organic stroke synthesis (scale variance, natural pen
+	// slant, and smooth 2D contour hand-tremor warp) is active. Passing negative
+	// values for all three jitter axes disables organic distortion cleanly.
+	organicIntensity := 0.0
+	if cfg.BaselineJitterPx > 0 || cfg.TiltJitterDeg > 0 || cfg.SpacingJitterPx > 0 {
+		// Normalize intensity around default settings, clamped to [0.35, 1.25]
+		// so moderate custom jitter keeps realistic organic texture without
+		// turning wild.
+		bNorm := cfg.BaselineJitterPx / DefaultBaselineJitterPx
+		tNorm := cfg.TiltJitterDeg / DefaultTiltJitterDeg
+		sNorm := cfg.SpacingJitterPx / DefaultSpacingJitterPx
+		avg := (bNorm + tNorm + sNorm) / 3.0
+		organicIntensity = clampRange(avg, 0.35, 1.25)
+	}
+	maxEdge := 0.0
+	if organicIntensity > 0 {
+		maxEdge = cfg.FontSize * 0.14
+	}
+	penSlantShear := 0.0
+	if cfg.TiltJitterDeg > 0 {
+		penSlantShear = math.Tan(defaultPenSlantDeg * math.Pi / 180.0)
+	}
+
 	spaceAdv := cfg.FontSize * 0.35
 	if spaceIdx, err := e.font.GlyphIndex(buf, ' '); err == nil && spaceIdx != 0 {
-		if adv, err := e.font.GlyphAdvance(buf, spaceIdx, ppem, font.HintingNone); err == nil && adv > 0 {
+		if adv, err := e.font.GlyphAdvance(buf, spaceIdx, latinPPEM, font.HintingNone); err == nil && adv > 0 {
 			spaceAdv = fixedToFloat(adv)
 		}
 	}
@@ -291,13 +382,13 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 	lines := strings.Split(normalizedText, "\n")
 
 	res := &RenderedText{
-		Text:     text,
-		AnchorX:  anchorX,
-		AnchorY:  anchorY,
-		FontSize: cfg.FontSize,
-		Seed:     cfg.Seed,
+		Text:      text,
+		AnchorX:   anchorX,
+		AnchorY:   anchorY,
+		FontSize:  cfg.FontSize,
+		Seed:      cfg.Seed,
 		NextLineY: anchorY + float64(len(lines))*lineHeight,
-		fontName: e.fontName,
+		fontName:  e.fontName,
 	}
 
 	overallMinX := math.Inf(1)
@@ -311,6 +402,7 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 		penX := anchorX
 		lineBaselineY := anchorY + ascent + float64(lineIdx)*lineHeight
 		var prevGlyph sfnt.GlyphIndex
+		prevWasLatin := false
 		hasPrevGlyph := false
 
 		for _, r := range line {
@@ -333,77 +425,149 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 				continue
 			}
 
-			glyphIdx, err := e.font.GlyphIndex(buf, r)
-			if err != nil {
+			isLatin := isLatinLike(r)
+			glyphPPEM := ppem
+			glyphFontSize := cfg.FontSize
+			if isLatin && e.latinOpticalScale != 1.0 {
+				glyphPPEM = latinPPEM
+				glyphFontSize = cfg.FontSize * e.latinOpticalScale
+			}
+
+			contours, baseGlyphIdx, adv, okGlyph := e.loadGlyphContours(buf, r, glyphPPEM, glyphFontSize, tol, maxEdge)
+			if !okGlyph {
 				hasPrevGlyph = false
 				continue
 			}
-			if hasPrevGlyph {
-				if kern, err := e.font.Kern(buf, prevGlyph, glyphIdx, ppem, font.HintingNone); err == nil {
+
+			if hasPrevGlyph && prevWasLatin == isLatin && baseGlyphIdx != 0 {
+				if kern, err := e.font.Kern(buf, prevGlyph, baseGlyphIdx, glyphPPEM, font.HintingNone); err == nil {
 					penX += fixedToFloat(kern)
 				}
 			}
 
-			adv := e.glyphAdvance(buf, glyphIdx, ppem, cfg.FontSize)
+			// Horizontal distance along the line in em units drives smooth
+			// correlated human arm/wrist drift across the whiteboard.
+			linePosEm := (penX - anchorX) / cfg.FontSize
 
-			baselineOffset := clampRange(
-				jitterSignedUnit(cfg.Seed, idx, 0)*cfg.BaselineJitterPx,
-				-cfg.BaselineJitterPx,
-				cfg.BaselineJitterPx,
-			)
-			tiltDeg := clampRange(
-				jitterSignedUnit(cfg.Seed, idx, 1)*cfg.TiltJitterDeg,
-				-cfg.TiltJitterDeg,
-				cfg.TiltJitterDeg,
-			)
-			spacingJitter := clampRange(
-				jitterSignedUnit(cfg.Seed, idx, 2)*cfg.SpacingJitterPx,
-				-cfg.SpacingJitterPx,
-				cfg.SpacingJitterPx,
-			)
+			// (a) Correlated human writing-line undulation (±2.5px at default)
+			//     + per-character vertical micro-offset (±2.0px at default).
+			baselineOffset := 0.0
+			if cfg.BaselineJitterPx > 0 {
+				driftAmp := cfg.BaselineJitterPx * (2.5 / 4.5)
+				microAmp := cfg.BaselineJitterPx * (2.0 / 4.5)
+				drift := lineBaselineWave(cfg.Seed, lineIdx, linePosEm) * driftAmp
+				micro := jitterBellUnit(cfg.Seed, idx, 0, 10) * microAmp
+				baselineOffset = clampRange(drift+micro, -cfg.BaselineJitterPx, cfg.BaselineJitterPx)
+			}
 
-			segs, err := e.font.LoadGlyph(buf, glyphIdx, ppem, nil)
-			if err == nil && len(segs) > 0 {
-				contours := flattenSegments(segs, tol)
-				if len(contours) > 0 {
-					lMinX, lMinY, lMaxX, lMaxY, ok := contoursBounds(contours)
-					if ok {
-						cx := 0.5 * (lMinX + lMaxX)
-						cy := 0.5 * (lMinY + lMaxY)
-						tiltRad := tiltDeg * math.Pi / 180.0
-						bounds := transformContours(contours, cx, cy, tiltRad, penX, lineBaselineY+baselineOffset)
+			// (b) Subtle wrist-angle drift + wider per-character tilt rotation.
+			tiltDeg := 0.0
+			if cfg.TiltJitterDeg > 0 {
+				wristTilt := lineRhythmWave(cfg.Seed, lineIdx, linePosEm, 1) * cfg.TiltJitterDeg * 0.28
+				charTilt := jitterBellUnit(cfg.Seed, idx, 1, 11) * cfg.TiltJitterDeg * 0.92
+				tiltDeg = clampRange(wristTilt+charTilt, -cfg.TiltJitterDeg, cfg.TiltJitterDeg)
+			}
 
-						res.Glyphs = append(res.Glyphs, GlyphOutline{
-							Rune:           r,
-							Contours:       contours,
-							BaselineOffset: baselineOffset,
-							TiltDeg:        tiltDeg,
-							Bounds:         bounds,
-						})
+			// (c) Per-character organic independent X/Y proportion variance:
+			//     scaleX ∈ [0.92, 1.08], scaleY ∈ [0.91, 1.09] at default.
+			scaleX := 1.0
+			scaleY := 1.0
+			if organicIntensity > 0 {
+				scaleX = 1.0 + jitterBellUnit(cfg.Seed, idx, 4, 14)*0.08*organicIntensity
+				scaleY = 1.0 + jitterBellUnit(cfg.Seed, idx, 5, 15)*0.09*organicIntensity
+				scaleX = clampRange(scaleX, 0.92, 1.08)
+				scaleY = clampRange(scaleY, 0.91, 1.09)
+			}
 
-						if bounds[0] < overallMinX {
-							overallMinX = bounds[0]
-						}
-						if bounds[1] < overallMinY {
-							overallMinY = bounds[1]
-						}
-						if bounds[2] > overallMaxX {
-							overallMaxX = bounds[2]
-						}
-						if bounds[3] > overallMaxY {
-							overallMaxY = bounds[3]
-						}
-						hasBounds = true
+			// (d) Organic horizontal spacing rhythm (±7% of fontSize at default)
+			//     plus gentle contextual flow and natural punctuation tightening.
+			spacingJitter := 0.0
+			if cfg.SpacingJitterPx > 0 {
+				scaleFactor := cfg.FontSize / DefaultFontSize
+				effSpacingAmp := cfg.SpacingJitterPx * scaleFactor
+				rhythmDrift := lineRhythmWave(cfg.Seed, lineIdx, linePosEm, 2) * effSpacingAmp * 0.35
+				charSpace := jitterBellUnit(cfg.Seed, idx, 2, 12) * effSpacingAmp * 0.78
+				spacingJitter = clampRange(rhythmDrift+charSpace, -effSpacingAmp, effSpacingAmp)
+			}
+
+			// Tighten overly spacious full-width CJK punctuation so commas,
+			// colons, and exclamation marks flow naturally like marker notes.
+			punctLeftShift := 0.0
+			punctAdvScale := 1.0
+			if isLooseCJKPunct(r) {
+				punctLeftShift = -cfg.FontSize * 0.14
+				punctAdvScale = 0.70
+			}
+
+			// Add subtle natural breathing room at CJK <-> Latin transitions.
+			if hasPrevGlyph && prevWasLatin != isLatin {
+				penX += cfg.FontSize * 0.08
+			}
+
+			if len(contours) > 0 {
+				lMinX, lMinY, lMaxX, lMaxY, ok := contoursBounds(contours)
+				if ok {
+					cx := 0.5 * (lMinX + lMaxX)
+					cy := 0.5 * (lMinY + lMaxY)
+					halfW := math.Max(0.5*(lMaxX-lMinX), cfg.FontSize*0.25)
+					halfH := math.Max(0.5*(lMaxY-lMinY), cfg.FontSize*0.25)
+
+					// (e) Per-character smooth 2D sinusoidal contour hand-tremor warp.
+					warpAmp, fx, fy, phx, phy, wAmp := makeContourWarp(cfg.Seed, idx, cfg.FontSize, organicIntensity)
+
+					bounds := transformContoursOrganic(contours, organicTransformParams{
+						cx:       cx,
+						cy:       cy,
+						invHalfW: 1.0 / halfW,
+						invHalfH: 1.0 / halfH,
+						scaleX:   scaleX,
+						scaleY:   scaleY,
+						shearX:   penSlantShear,
+						tiltRad:  tiltDeg * math.Pi / 180.0,
+						tx:       penX + punctLeftShift,
+						ty:       lineBaselineY + baselineOffset,
+						warpAmp:  warpAmp,
+						fx:       fx,
+						fy:       fy,
+						phx:      phx,
+						phy:      phy,
+						wAmp:     wAmp,
+					})
+
+					res.Glyphs = append(res.Glyphs, GlyphOutline{
+						Rune:           r,
+						Contours:       contours,
+						BaselineOffset: baselineOffset,
+						TiltDeg:        tiltDeg,
+						Bounds:         bounds,
+					})
+
+					if bounds[0] < overallMinX {
+						overallMinX = bounds[0]
 					}
+					if bounds[1] < overallMinY {
+						overallMinY = bounds[1]
+					}
+					if bounds[2] > overallMaxX {
+						overallMaxX = bounds[2]
+					}
+					if bounds[3] > overallMaxY {
+						overallMaxY = bounds[3]
+					}
+					hasBounds = true
 				}
 			}
 
-			step := adv + spacingJitter
+			// Couple advance gently with per-char horizontal scale so wider
+			// strokes don't crowd neighbors and narrower strokes tuck in naturally.
+			scaledAdv := adv * punctAdvScale * (1.0 + (scaleX-1.0)*0.55)
+			step := scaledAdv + spacingJitter
 			if adv > 0 && step < adv*0.25 {
 				step = adv * 0.25
 			}
 			penX += step
-			prevGlyph = glyphIdx
+			prevGlyph = baseGlyphIdx
+			prevWasLatin = isLatin
 			hasPrevGlyph = true
 		}
 
@@ -425,6 +589,114 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 	}
 
 	return res, nil
+}
+
+// loadGlyphContours loads flattened contours for r, falling back to matched
+// handwritten diacritic composition for Esperanto characters when the font
+// lacks precomposed codepoints.
+func (e *Engine) loadGlyphContours(
+	buf *sfnt.Buffer,
+	r rune,
+	ppem fixed.Int26_6,
+	fontSize float64,
+	tol, maxEdge float64,
+) (contours [][][2]float64, glyphIdx sfnt.GlyphIndex, adv float64, ok bool) {
+	gi, err := e.font.GlyphIndex(buf, r)
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	if gi != 0 {
+		adv = e.glyphAdvance(buf, gi, ppem, fontSize)
+		segs, err := e.font.LoadGlyph(buf, gi, ppem, nil)
+		if err == nil && len(segs) > 0 {
+			contours = flattenSegmentsWithMaxEdge(segs, tol, maxEdge)
+		}
+		return contours, gi, adv, true
+	}
+
+	spec, isComposed := esperantoDiacritics[r]
+	if !isComposed {
+		// Fall back to font's .notdef glyph if present.
+		adv = e.glyphAdvance(buf, 0, ppem, fontSize)
+		segs, err := e.font.LoadGlyph(buf, 0, ppem, nil)
+		if err == nil && len(segs) > 0 {
+			contours = flattenSegmentsWithMaxEdge(segs, tol, maxEdge)
+		}
+		return contours, 0, adv, true
+	}
+
+	baseIdx, err := e.font.GlyphIndex(buf, spec.base)
+	if err != nil || baseIdx == 0 {
+		return nil, 0, 0, false
+	}
+	adv = e.glyphAdvance(buf, baseIdx, ppem, fontSize)
+	baseSegs, err := e.font.LoadGlyph(buf, baseIdx, ppem, nil)
+	if err != nil || len(baseSegs) == 0 {
+		return nil, baseIdx, adv, true
+	}
+	baseContours := flattenSegmentsWithMaxEdge(baseSegs, tol, maxEdge)
+	if spec.stripDot {
+		baseContours = stripTopDotContour(baseContours)
+	}
+
+	accentContours := e.loadDiacriticContours(buf, spec.kind, ppem, fontSize, tol, maxEdge)
+	if len(accentContours) > 0 {
+		gap := fontSize * 0.055
+		baseContours = placeDiacriticAbove(baseContours, accentContours, gap, spec.alignUpper)
+	}
+	return baseContours, baseIdx, adv, true
+}
+
+func (e *Engine) loadDiacriticContours(
+	buf *sfnt.Buffer,
+	kind diacriticKind,
+	ppem fixed.Int26_6,
+	fontSize float64,
+	tol, maxEdge float64,
+) [][][2]float64 {
+	var candidates []rune
+	switch kind {
+	case diacriticCircumflex:
+		candidates = []rune{'\u02C6', '^'}
+	case diacriticBreve:
+		candidates = []rune{'\u02D8'}
+	}
+	for _, cr := range candidates {
+		gi, err := e.font.GlyphIndex(buf, cr)
+		if err != nil || gi == 0 {
+			continue
+		}
+		segs, err := e.font.LoadGlyph(buf, gi, ppem, nil)
+		if err != nil || len(segs) == 0 {
+			continue
+		}
+		if c := flattenSegmentsWithMaxEdge(segs, tol, maxEdge); len(c) > 0 {
+			return c
+		}
+	}
+	if kind == diacriticBreve {
+		return [][][2]float64{
+			synthBreveContour(fontSize*0.26, fontSize*0.105, fontSize*0.044),
+		}
+	}
+	return nil
+}
+
+func isLatinLike(r rune) bool {
+	if r < 0x0250 {
+		return true
+	}
+	_, ok := esperantoDiacritics[r]
+	return ok
+}
+
+func isLooseCJKPunct(r rune) bool {
+	switch r {
+	case '，', '。', '！', '？', '：', '；', '、':
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Engine) runeAdvance(buf *sfnt.Buffer, r rune, ppem fixed.Int26_6, spaceAdv, fontSize float64) float64 {

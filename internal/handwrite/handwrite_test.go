@@ -1,13 +1,20 @@
 package handwrite
 
 import (
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
+	"golang.org/x/image/vector"
 )
 
 func TestDefaultEngineLoadsEmbeddedFont(t *testing.T) {
@@ -375,5 +382,190 @@ func TestFlattenSegmentsQuadAndCube(t *testing.T) {
 	last := contours[0][len(contours[0])-1]
 	if distSq2(first, last) <= dedupEpsilonSq {
 		t.Errorf("trailing duplicate vertex was not trimmed: first=%v last=%v", first, last)
+	}
+}
+
+func TestRepeatedCharactersHaveUniqueOrganicShapes(t *testing.T) {
+	eng, err := DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine() error: %v", err)
+	}
+
+	rt, err := eng.RenderText("好好哈哈测试测试", 40, 80, Options{FontSize: 44, Seed: 2026})
+	if err != nil {
+		t.Fatalf("RenderText error: %v", err)
+	}
+	if len(rt.Glyphs) != 8 {
+		t.Fatalf("expected 8 glyphs, got %d", len(rt.Glyphs))
+	}
+
+	// Compare normalized contour shapes (centered at each glyph's bbox center)
+	// of identical adjacent characters: '好' vs '好', '哈' vs '哈', '测' vs '测'.
+	pairs := [][2]int{{0, 1}, {2, 3}, {4, 6}, {5, 7}}
+	for _, p := range pairs {
+		gA, gB := rt.Glyphs[p[0]], rt.Glyphs[p[1]]
+		if gA.Rune != gB.Rune {
+			t.Fatalf("expected identical runes at %d and %d", p[0], p[1])
+		}
+		if len(gA.Contours) != len(gB.Contours) {
+			t.Fatalf("contour count mismatch for %q: %d vs %d", gA.Rune, len(gA.Contours), len(gB.Contours))
+		}
+		cxA := 0.5 * (gA.Bounds[0] + gA.Bounds[2])
+		cyA := 0.5 * (gA.Bounds[1] + gA.Bounds[3])
+		cxB := 0.5 * (gB.Bounds[0] + gB.Bounds[2])
+		cyB := 0.5 * (gB.Bounds[1] + gB.Bounds[3])
+
+		maxDelta := 0.0
+		for ci := range gA.Contours {
+			if len(gA.Contours[ci]) != len(gB.Contours[ci]) {
+				continue
+			}
+			for pi := range gA.Contours[ci] {
+				ax := gA.Contours[ci][pi][0] - cxA
+				ay := gA.Contours[ci][pi][1] - cyA
+				bx := gB.Contours[ci][pi][0] - cxB
+				by := gB.Contours[ci][pi][1] - cyB
+				d := math.Hypot(ax-bx, ay-by)
+				if d > maxDelta {
+					maxDelta = d
+				}
+			}
+		}
+		if maxDelta < 0.8 {
+			t.Errorf("repeated character %q (%d vs %d) looks too stamp-identical: max centered vertex delta=%.3fpx",
+				gA.Rune, p[0], p[1], maxDelta)
+		}
+		t.Logf("Repeated %q (%d vs %d): max centered vertex delta=%.2fpx, base=%.2f vs %.2f, tilt=%.2f° vs %.2f°",
+			gA.Rune, p[0], p[1], maxDelta, gA.BaselineOffset, gB.BaselineOffset, gA.TiltDeg, gB.TiltDeg)
+	}
+}
+
+func TestRasterizeNonZeroAndOptionalPreviewPNG(t *testing.T) {
+	eng, err := DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine() error: %v", err)
+	}
+
+	const W, H = 1360, 880
+	dst := image.NewRGBA(image.Rect(0, 0, W, H))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{color.RGBA{252, 252, 249, 255}}, image.Point{}, draw.Src)
+	for y := 40; y < H; y += 40 {
+		for x := 40; x < W; x += 40 {
+			dst.SetRGBA(x, y, color.RGBA{228, 232, 238, 255})
+		}
+	}
+
+	rasterize := func(contours [][][2]float64, col color.RGBA) int {
+		ras := vector.NewRasterizer(W, H)
+		ras.DrawOp = draw.Over
+		for _, c := range contours {
+			if len(c) < 3 {
+				continue
+			}
+			ras.MoveTo(float32(c[0][0]), float32(c[0][1]))
+			for _, pt := range c[1:] {
+				ras.LineTo(float32(pt[0]), float32(pt[1]))
+			}
+			ras.ClosePath()
+		}
+		ras.Draw(dst, dst.Bounds(), &image.Uniform{col}, image.Point{})
+		return len(contours)
+	}
+
+	// Block 1: Main PPT teaching whiteboard text (44px, dark marker ink)
+	sample1 := "演示白板：好好学习，天天向上！\n重点：手写体速打测试 123\nHello PPT! Ĉiuj homoj, ŝajne ĝuste!"
+	opts1 := DefaultOptions()
+	opts1.FontSize = 44
+	opts1.Seed = 202604
+	rt1, err := eng.RenderText(sample1, 56, 48, opts1)
+	if err != nil {
+		t.Fatalf("RenderText block 1 error: %v", err)
+	}
+	rasterize(rt1.AllContours(), color.RGBA{24, 30, 44, 255})
+
+	// Block 2: Repeated characters closeup (54px, red whiteboard marker ink)
+	sample2 := "重复字对比：好好好 哈哈哈哈 测试测试 天天天"
+	opts2 := DefaultOptions()
+	opts2.FontSize = 54
+	opts2.Seed = 9001
+	rt2, err := eng.RenderText(sample2, 56, 290, opts2)
+	if err != nil {
+		t.Fatalf("RenderText block 2 error: %v", err)
+	}
+	rasterize(rt2.AllContours(), color.RGBA{196, 36, 44, 255})
+
+	// Block 3: Default 32px whiteboard notes + full Esperanto diacritics (blue ink)
+	sample3 := "关键结论：自然手写抖动 + 行基线起伏 + 字形微形变 (32px 默认字号)\nEsperanto: ĈĜĤĴŜŬ ĉĝĥĵŝŭ — La suno brilas hodiaŭ!\n公式标注：y = ax + b，注意边界条件 (n >= 100)"
+	opts3 := DefaultOptions()
+	opts3.FontSize = 32
+	opts3.Seed = 4242
+	rt3, err := eng.RenderText(sample3, 56, 408, opts3)
+	if err != nil {
+		t.Fatalf("RenderText block 3 error: %v", err)
+	}
+	rasterize(rt3.AllContours(), color.RGBA{26, 78, 168, 255})
+
+	// Block 4: Zero-jitter reference vs Organic synthesis (36px)
+	sample4a := "关闭抖动参照：好好学习，天天向上！Hello 123"
+	rt4a, err := eng.RenderText(sample4a, 56, 608, Options{
+		FontSize:         36,
+		BaselineJitterPx: -1,
+		TiltJitterDeg:    -1,
+		SpacingJitterPx:  -1,
+		Seed:             777,
+	})
+	if err != nil {
+		t.Fatalf("RenderText block 4a error: %v", err)
+	}
+	rasterize(rt4a.AllContours(), color.RGBA{130, 136, 148, 255})
+
+	sample4b := "开启拟真手写：好好学习，天天向上！Hello 123"
+	opts4b := DefaultOptions()
+	opts4b.FontSize = 36
+	opts4b.Seed = 777
+	rt4b, err := eng.RenderText(sample4b, 56, 678, opts4b)
+	if err != nil {
+		t.Fatalf("RenderText block 4b error: %v", err)
+	}
+	rasterize(rt4b.AllContours(), color.RGBA{22, 118, 72, 255})
+
+	// Block 5: Large 64px presentation title
+	sample5 := "核心重点：白板手写速打 V2！"
+	opts5 := DefaultOptions()
+	opts5.FontSize = 64
+	opts5.Seed = 1337
+	rt5, err := eng.RenderText(sample5, 56, 756, opts5)
+	if err != nil {
+		t.Fatalf("RenderText block 5 error: %v", err)
+	}
+	rasterize(rt5.AllContours(), color.RGBA{24, 30, 44, 255})
+
+	// Sanity check that real non-background ink pixels were rasterized.
+	inkPixels := 0
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			off := dst.PixOffset(x, y)
+			if dst.Pix[off] < 200 || dst.Pix[off+1] < 200 || dst.Pix[off+2] < 200 {
+				inkPixels++
+			}
+		}
+	}
+	if inkPixels < 15000 {
+		t.Fatalf("expected rich rasterized ink coverage, got only %d ink pixels", inkPixels)
+	}
+
+	if outPath := strings.TrimSpace(os.Getenv("HANDWRITE_PREVIEW_PNG")); outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q) error: %v", outPath, err)
+		}
+		f, err := os.Create(outPath)
+		if err != nil {
+			t.Fatalf("Create(%q) error: %v", outPath, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, dst); err != nil {
+			t.Fatalf("png.Encode error: %v", err)
+		}
+		t.Logf("Wrote visual verification preview PNG (%d ink px) to %s", inkPixels, outPath)
 	}
 }
