@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the application version (overridden via -ldflags in release builds).
-var Version = "0.0.2"
+var Version = "0.0.3"
 
 // Default global shortcut accelerators for toggling Pass-through <-> Draw Mode.
 var DefaultGlobalShortcuts = []string{
