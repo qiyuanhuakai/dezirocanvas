@@ -120,9 +120,10 @@ type ToolbarState struct {
 	TouchpadTarget        *mygoui.Signal[string]
 	TouchpadSuppressMouse *mygoui.Signal[bool]
 
-	IsDrawing    *mygoui.Signal[bool]
-	Hovered      *mygoui.Signal[bool]
-	ZoomBoxOpen  *mygoui.Signal[bool]
+	IsDrawing      *mygoui.Signal[bool]
+	Hovered        *mygoui.Signal[bool]
+	WhiteboardMode *mygoui.Signal[bool]
+	ZoomBoxOpen    *mygoui.Signal[bool]
 	SettingsOpen *mygoui.Signal[bool]
 	PaletteOpen  *mygoui.Signal[bool]
 	CanUndo      *mygoui.Signal[bool]
@@ -169,6 +170,7 @@ func NewToolbarState() *ToolbarState {
 		TouchpadSuppressMouse: mygoui.NewSignal(true),
 		IsDrawing:           mygoui.NewSignal(false),
 		Hovered:             mygoui.NewSignal(false),
+		WhiteboardMode:      mygoui.NewSignal(false),
 		ZoomBoxOpen:         mygoui.NewSignal(false),
 		SettingsOpen:        mygoui.NewSignal(false),
 		PaletteOpen:         mygoui.NewSignal(false),
@@ -352,6 +354,20 @@ func (s *ToolbarState) SetTouchpadSuppressMouse(suppress bool) {
 	s.TouchpadSuppressMouse.Set(suppress)
 }
 
+// SetWhiteboardMode toggles the opaque Whiteboard / Blackboard canvas backdrop
+// (false = 100% transparent screen overlay, true = opaque theme-aware board).
+func (s *ToolbarState) SetWhiteboardMode(enabled bool) {
+	s.WhiteboardMode.Set(enabled)
+}
+
+// ToggleWhiteboardMode flips WhiteboardMode between transparent overlay and
+// opaque whiteboard backdrop, returning the new active state.
+func (s *ToolbarState) ToggleWhiteboardMode() bool {
+	next := !s.WhiteboardMode.Peek()
+	s.WhiteboardMode.Set(next)
+	return next
+}
+
 // SetDrawing notifies the toolbar whether a stroke is actively being drawn.
 func (s *ToolbarState) SetDrawing(active bool) {
 	s.IsDrawing.Set(active)
@@ -508,7 +524,8 @@ type ToolbarCallbacks struct {
 	OnTouchpadTargetChange        func(target string)
 	OnTouchpadSuppressMouseChange func(suppress bool)
 	OnThemeChange                 func(mode ThemeMode, dark bool)
-	OnToggleZoomBox       func()
+	OnWhiteboardModeChange        func(enabled bool)
+	OnToggleZoomBox               func()
 	OnUndo                func()
 	OnRedo                func()
 	OnClear               func()
@@ -629,7 +646,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			style.PaddingTop(DefaultDockMargin),
 		)
 
-	const approxToolbarW float32 = 840
+	const approxToolbarW float32 = 880
 	const approxToolbarH float32 = 48
 
 	var capsule mygoui.Element
@@ -681,7 +698,13 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 		capsule.Draggable(tb.state.ToolbarOffset, mygoui.DraggableOptions{
 			Snap: func(pos mygoui.Point) mygoui.Point {
 				sz := c.Size().Peek()
-				snapped, edge := SnapToEdge(pos, approxToolbarW, approxToolbarH, sz.Width, sz.Height, DefaultDockMargin)
+				tbW, tbH := approxToolbarW, approxToolbarH
+				if capsule.Valid() {
+					if b := capsule.Bounds(); b.W > 0 && b.H > 0 {
+						tbW, tbH = b.W, b.H
+					}
+				}
+				snapped, edge := SnapToEdge(pos, tbW, tbH, sz.Width, sz.Height, DefaultDockMargin)
 				tb.state.DockedEdge.Set(edge)
 				if tb.cb.OnDockChange != nil {
 					tb.cb.OnDockChange(edge, snapped)
@@ -726,7 +749,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			tb.renderColorGroup(c)
 			tb.renderDivider(c)
 
-			// 4. Auxiliary action buttons (Zoom Box, Settings, Theme, Undo, Redo, Clear, Minimize, Quit).
+			// 4. Auxiliary action buttons (Zoom Box, Whiteboard, Settings, Theme, Undo, Redo, Clear, Minimize, Quit).
 			tb.renderActionGroup(c)
 			tb.renderDivider(c)
 
@@ -1101,6 +1124,23 @@ func (tb *Toolbar) renderActionGroup(c *mygoui.Context) {
 				},
 			).Role(mygoui.RoleToggleButton).Checked(tb.state.ZoomBoxOpen.Get)
 
+			// Whiteboard / Transparent backdrop toggle button (B).
+			tb.renderToolbarIconButton(
+				c,
+				"action-whiteboard",
+				toolIcon("whiteboard"),
+				func() string { return i18n.For(tb.state.Locale.Get()).WhiteboardModeLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).WhiteboardToggleTooltip },
+				tb.state.WhiteboardMode.Get,
+				false,
+				func() {
+					next := tb.state.ToggleWhiteboardMode()
+					if tb.cb.OnWhiteboardModeChange != nil {
+						tb.cb.OnWhiteboardModeChange(next)
+					}
+				},
+			).Role(mygoui.RoleToggleButton).Checked(tb.state.WhiteboardMode.Get)
+
 			// Settings Popover trigger (stable anchor so theme/locale changes
 			// inside settings never dismiss the open popover). Attach directly
 			// here so panel bounds stay tracked for Pass-through Mode's input region.
@@ -1279,6 +1319,8 @@ var (
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>`))
 	svgPalette = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.12-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.96 6.01 17.46 2 12 2z"/></svg>`))
+	svgWhiteboard = mygoui.MustParseSVG([]byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="M7 21l5-5 5 5"/></svg>`))
 )
 
 func toolIcon(name string) *mygoui.SVG {
@@ -1302,6 +1344,8 @@ func toolIcon(name string) *mygoui.SVG {
 			return g
 		}
 		return svgPalette
+	case "whiteboard":
+		return svgWhiteboard
 	default:
 		return controls.Glyph(name)
 	}

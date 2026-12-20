@@ -560,6 +560,16 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						}
 					})
 
+				// 17.5. Whiteboard / Transparent backdrop toggle (deziro-ui Switch).
+				form.Toggle(c, sp.state.WhiteboardMode, str.WhiteboardModeLabel).
+					Tooltip(str.WhiteboardToggleTooltip).
+					OnChange(func() {
+						enabled := sp.state.WhiteboardMode.Peek()
+						if sp.cb.OnWhiteboardModeChange != nil {
+							sp.cb.OnWhiteboardModeChange(enabled)
+						}
+					})
+
 				// 18. Theme Mode selector (System / Light / Dark) using deziro-ui segmented choices.
 				form.Row(c, patterns.FormRowOptions{}).Children(func() {
 					form.Label(c, str.ThemeSectionLabel)

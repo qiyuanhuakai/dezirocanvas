@@ -106,9 +106,11 @@ type Strings struct {
 	HandwriteInputHint        string
 
 	// Toolbar actions
-	ZoomBoxLabel      string
-	ZoomBoxTooltipFmt string // fmt: scale float64
-	SettingsLabel     string
+	ZoomBoxLabel            string
+	ZoomBoxTooltipFmt       string // fmt: scale float64
+	WhiteboardModeLabel     string
+	WhiteboardToggleTooltip string
+	SettingsLabel           string
 	SettingsTooltip   string
 	ThemeLabel        string
 	ThemeTooltipFmt   string // fmt: themeModeLabel
@@ -323,9 +325,11 @@ var catalogZhCN = Strings{
 	HandwriteInputPlaceholder: "输入文字，Enter 落笔 / Esc 取消",
 	HandwriteInputHint:        "Enter 落笔 · Shift+Enter 换行 · Esc 取消",
 
-	ZoomBoxLabel:      "放大书写盒",
-	ZoomBoxTooltipFmt: "切换 %.1f× 放大书写盒 (Tab)",
-	SettingsLabel:     "设置",
+	ZoomBoxLabel:            "放大书写盒",
+	ZoomBoxTooltipFmt:       "切换 %.1f× 放大书写盒 (Tab)",
+	WhiteboardModeLabel:     "白板背景",
+	WhiteboardToggleTooltip: "切换白板 / 透明背景 (B)",
+	SettingsLabel:           "设置",
 	SettingsTooltip:   "笔迹与手感设置",
 	ThemeLabel:        "主题",
 	ThemeTooltipFmt:   "主题：%s（点击切换）",
@@ -460,9 +464,11 @@ var catalogEn = Strings{
 	HandwriteInputPlaceholder: "Type text, Enter to commit / Esc to cancel",
 	HandwriteInputHint:        "Enter to commit · Shift+Enter newline · Esc cancel",
 
-	ZoomBoxLabel:      "Zoom Box",
-	ZoomBoxTooltipFmt: "Toggle %.1fx Zoom Box (Tab)",
-	SettingsLabel:     "Settings",
+	ZoomBoxLabel:            "Zoom Box",
+	ZoomBoxTooltipFmt:       "Toggle %.1fx Zoom Box (Tab)",
+	WhiteboardModeLabel:     "Whiteboard",
+	WhiteboardToggleTooltip: "Toggle Whiteboard / Transparent (B)",
+	SettingsLabel:           "Settings",
 	SettingsTooltip:   "Pen & Feel Settings",
 	ThemeLabel:        "Theme",
 	ThemeTooltipFmt:   "Theme: %s (Click to switch)",
@@ -597,9 +603,11 @@ var catalogEo = Strings{
 	HandwriteInputPlaceholder: "Tajpu tekston, Enter por skribi / Esc por nuligi",
 	HandwriteInputHint:        "Enter por skribi · Shift+Enter novlinio · Esc nuligi",
 
-	ZoomBoxLabel:      "Zoma skribujo",
-	ZoomBoxTooltipFmt: "Ŝalti %.1f× zoman skribujon (Tab)",
-	SettingsLabel:     "Agordoj",
+	ZoomBoxLabel:            "Zoma skribujo",
+	ZoomBoxTooltipFmt:       "Ŝalti %.1f× zoman skribujon (Tab)",
+	WhiteboardModeLabel:     "Blanktabulo",
+	WhiteboardToggleTooltip: "Ŝalti blanktabulon / travideblon (B)",
+	SettingsLabel:           "Agordoj",
 	SettingsTooltip:   "Agordoj pri plumo kaj aspekto",
 	ThemeLabel:        "Etoso",
 	ThemeTooltipFmt:   "Etoso: %s (klaku por ŝanĝi)",

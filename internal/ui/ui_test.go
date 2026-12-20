@@ -316,6 +316,23 @@ func TestToolbarStateDefaultsI18nOpacityStatusAndEdgeDocking(t *testing.T) {
 		t.Fatal("SetTouchpadSuppressMouse(false) did not update signal")
 	}
 	st.SetTouchpadSuppressMouse(true)
+	if st.WhiteboardMode.Peek() {
+		t.Fatal("expected WhiteboardMode=false by default")
+	}
+	if !st.ToggleWhiteboardMode() || !st.WhiteboardMode.Peek() {
+		t.Fatal("expected ToggleWhiteboardMode() to enable WhiteboardMode")
+	}
+	if st.ToggleWhiteboardMode() || st.WhiteboardMode.Peek() {
+		t.Fatal("expected second ToggleWhiteboardMode() to disable WhiteboardMode")
+	}
+	st.SetWhiteboardMode(true)
+	if !st.WhiteboardMode.Peek() {
+		t.Fatal("SetWhiteboardMode(true) did not update signal")
+	}
+	st.SetWhiteboardMode(false)
+	if toolIcon("whiteboard") == nil {
+		t.Fatal("expected non-nil whiteboard SVG icon")
+	}
 	if st.SpringConfig() != SmoothingToSpring(DefaultSmoothing) {
 		t.Fatalf("SpringConfig() mismatch: got %+v", st.SpringConfig())
 	}
@@ -462,6 +479,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		tpTargetVals     []string
 		tpSuppressVals   []bool
 		themeChanges     []ThemeMode
+		whiteboardVals   []bool
 		zoomToggles      int
 		undoClicks       int
 		redoClicks       int
@@ -495,7 +513,8 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		OnTouchpadTargetChange:        func(target string) { tpTargetVals = append(tpTargetVals, target) },
 		OnTouchpadSuppressMouseChange: func(v bool) { tpSuppressVals = append(tpSuppressVals, v) },
 		OnThemeChange:                 func(m ThemeMode, _ bool) { themeChanges = append(themeChanges, m) },
-		OnToggleZoomBox:       func() { zoomToggles++ },
+		OnWhiteboardModeChange:        func(v bool) { whiteboardVals = append(whiteboardVals, v) },
+		OnToggleZoomBox:               func() { zoomToggles++ },
 		OnUndo:                func() { undoClicks++ },
 		OnRedo:                func() { redoClicks++ },
 		OnClear:               func() { clearClicks++ },
@@ -583,14 +602,17 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("RGB sliders not synced after picking 祖母绿: (%v,%v,%v)", st.ColorR.Peek(), st.ColorG.Peek(), st.ColorB.Peek())
 	}
 
-	// 4. Auxiliary actions in zh-CN: Zoom Box, Theme, Undo, Redo, Clear, Minimize, Quit.
-	for _, label := range []string{"放大书写盒", "主题", "撤销", "重做", "清屏", "最小化", "退出"} {
+	// 4. Auxiliary actions in zh-CN: Zoom Box, Whiteboard, Theme, Undo, Redo, Clear, Minimize, Quit.
+	for _, label := range []string{"放大书写盒", "白板背景", "主题", "撤销", "重做", "清屏", "最小化", "退出"} {
 		if err := view.Click(label); err != nil {
 			t.Fatalf("Click(%q): %v", label, err)
 		}
 	}
 	if !st.ZoomBoxOpen.Peek() || zoomToggles != 1 {
 		t.Fatalf("Zoom Box state=(%v, %d), want (true, 1)", st.ZoomBoxOpen.Peek(), zoomToggles)
+	}
+	if !st.WhiteboardMode.Peek() || len(whiteboardVals) != 1 || !whiteboardVals[0] {
+		t.Fatalf("WhiteboardMode state=(%v, cb=%v), want (true, [true])", st.WhiteboardMode.Peek(), whiteboardVals)
 	}
 	if undoClicks != 1 || redoClicks != 1 || clearClicks != 1 || minimizeClicks != 1 || quitClicks != 1 {
 		t.Fatalf("unexpected action counts: undo=%d redo=%d clear=%d min=%d quit=%d",
@@ -875,4 +897,86 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 
 	// Render a final frame after all state mutations to ensure zero paint/layout panics.
 	view.Frame()
+}
+
+func TestToolbarWidthFits1280AndSettingsWhiteboardToggle(t *testing.T) {
+	tm := NewThemeManager(ThemeLight, false)
+	st := NewToolbarState()
+
+	var wbEvents []bool
+	cb := ToolbarCallbacks{
+		OnWhiteboardModeChange: func(v bool) {
+			wbEvents = append(wbEvents, v)
+		},
+	}
+
+	tb := NewToolbar(tm, st, cb)
+	view := mygoui.NewTester(func() {
+		c := mygoui.Current()
+		tm.ApplyContext(c)
+		tb.Mount(c)
+	}, 1280, 720)
+	defer view.Close()
+
+	// Verify floating toolbar fits comfortably inside 1280x720 across all 3 locales
+	// and InteractiveRects stays accurate.
+	for _, loc := range i18n.SupportedLocales() {
+		st.SetLocale(loc)
+		view.Frame()
+		view.Frame()
+
+		rects := tb.InteractiveRects()
+		if len(rects) != 1 {
+			t.Fatalf("locale %q: expected 1 interactive toolbar rect, got %#v", loc, rects)
+		}
+		capRect := rects[0]
+		if capRect.W <= 0 || capRect.H <= 0 {
+			t.Fatalf("locale %q: empty toolbar rect %+v", loc, capRect)
+		}
+		if capRect.X < 0 || capRect.X+capRect.W > 1280 {
+			t.Fatalf("locale %q: toolbar overflows 1280px width: rect=%+v", loc, capRect)
+		}
+		wbRect, ok := view.Find(i18n.For(loc).WhiteboardModeLabel)
+		if !ok {
+			t.Fatalf("locale %q: Whiteboard toolbar button not found", loc)
+		}
+		if wbRect.X < capRect.X || wbRect.X+wbRect.W > capRect.X+capRect.W {
+			t.Fatalf("locale %q: Whiteboard button %+v outside toolbar capsule %+v", loc, wbRect, capRect)
+		}
+	}
+
+	// Verify Whiteboard toggle inside SettingsPopover directly (standalone SettingsPopover mount).
+	st.SetLocale(i18n.LocaleEn)
+	sp := NewSettingsPopover(tm, st, cb)
+	spView := mygoui.NewTester(func() {
+		c := mygoui.Current()
+		tm.ApplyContext(c)
+		mygoui.Box().Style().Children(func() {
+			sp.RenderContent(c)
+		})
+	}, 420, 720)
+	defer spView.Close()
+	spView.Frame()
+
+	// Scroll settings body down until Whiteboard switch is visible and click it.
+	clicked := false
+	for i := 0; i < 30; i++ {
+		if err := spView.Click("Whiteboard"); err == nil {
+			clicked = true
+			break
+		}
+		spView.Scroll(mygoui.Point{X: 180, Y: 260}, 0, 100)
+	}
+	if !clicked {
+		t.Fatal("could not click Whiteboard toggle inside SettingsPopover")
+	}
+	if !st.WhiteboardMode.Peek() || len(wbEvents) != 1 || !wbEvents[0] {
+		t.Fatalf("SettingsPopover Whiteboard toggle failed: state=%v events=%v", st.WhiteboardMode.Peek(), wbEvents)
+	}
+	if err := spView.Click("Whiteboard"); err != nil {
+		t.Fatalf("second Click(Whiteboard) inside SettingsPopover: %v", err)
+	}
+	if st.WhiteboardMode.Peek() || len(wbEvents) != 2 || wbEvents[1] {
+		t.Fatalf("second SettingsPopover Whiteboard toggle failed: state=%v events=%v", st.WhiteboardMode.Peek(), wbEvents)
+	}
 }

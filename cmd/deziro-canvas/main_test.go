@@ -1487,3 +1487,207 @@ func TestPassThroughToolbarClickableAndPopoverInputRegion(t *testing.T) {
 		t.Fatalf("expected Space Hold-to-Draw after Pass-through -> Pen toolbar click to commit 2nd stroke, got %d", app.doc.Count())
 	}
 }
+
+func TestWhiteboardToggleShortcutPassThroughPixelAndToolbarFit(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+	app.SetLocale(i18n.LocaleEn)
+	app.themeMgr.SetMode(uipkg.ThemeLight)
+	app.applyThemeMode(uipkg.ThemeLight)
+
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+	tester.Frame()
+
+	str := i18n.For(i18n.LocaleEn)
+
+	// 1. Toolbar fits cleanly within 1280x720 and InteractiveRects covers Whiteboard button.
+	rects := app.toolbar.InteractiveRects()
+	if len(rects) != 1 {
+		t.Fatalf("expected 1 toolbar interactive rect, got %#v", rects)
+	}
+	if rects[0].X < 0 || rects[0].X+rects[0].W > 1280 {
+		t.Fatalf("toolbar capsule overflows 1280px width: %+v", rects[0])
+	}
+	wbBtnRect, ok := tester.Find(str.WhiteboardModeLabel)
+	if !ok {
+		t.Fatal("Whiteboard toolbar button not found")
+	}
+	if wbBtnRect.X < rects[0].X || wbBtnRect.X+wbBtnRect.W > rects[0].X+rects[0].W {
+		t.Fatalf("Whiteboard button %+v outside toolbar capsule %+v", wbBtnRect, rects[0])
+	}
+
+	// Sample coordinates away from top-center floating toolbar and away from our test stroke.
+	samplePts := [][2]int{{16, 16}, {1260, 16}, {16, 700}, {1260, 700}, {900, 500}}
+
+	// 2. Default WhiteboardMode == false -> unpainted pixels A == 0.
+	if app.toolbarState.WhiteboardMode.Peek() || app.canvasCtrl.WhiteboardMode() {
+		t.Fatal("expected WhiteboardMode == false by default")
+	}
+	img := tester.Image()
+	for _, pt := range samplePts {
+		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
+			t.Fatalf("default transparent pixel (%d,%d) = %v, want A==0", pt[0], pt[1], c)
+		}
+	}
+
+	// 3. Draw a committed red stroke along y=360, x=260..520.
+	t0 := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	app.canvasCtrl.HandlePointerAt(ui.PointerPress, 260, 360, 0, t0)
+	for step := 1; step <= 13; step++ {
+		x := 260.0 + float64(step)*20.0
+		app.canvasCtrl.HandlePointerAt(ui.PointerMove, x, 360, 0, t0.Add(time.Duration(step)*16*time.Millisecond))
+	}
+	app.canvasCtrl.HandlePointerAt(ui.PointerRelease, 520, 360, 0, t0.Add(14*16*time.Millisecond))
+	tester.Frame()
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected 1 committed stroke, got %d", app.doc.Count())
+	}
+	checkStrokeVisible := func(label string) {
+		t.Helper()
+		im := tester.Image()
+		hit := false
+		for y := 350; y <= 370 && !hit; y++ {
+			for x := 300; x <= 480; x++ {
+				c := im.RGBAAt(x, y)
+				if c.A > 180 && c.R > 180 && c.G < 110 && c.B < 110 {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			t.Fatalf("%s: expected committed red stroke visible on top", label)
+		}
+	}
+
+	// 4. Press 'B' shortcut in Draw Mode -> enables Light whiteboard (#FAFAF8, A=255) with stroke on top.
+	rebakesBefore := app.canvasCtrl.RebakeCount()
+	if !app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB}) {
+		t.Fatal("expected 'B' shortcut handled in Draw Mode")
+	}
+	if !app.toolbarState.WhiteboardMode.Peek() || !app.canvasCtrl.WhiteboardMode() {
+		t.Fatal("expected WhiteboardMode == true after pressing 'B'")
+	}
+	tester.Frame()
+	if app.canvasCtrl.RebakeCount() != rebakesBefore {
+		t.Fatalf("toggling whiteboard unexpectedly rebaked static layer: %d -> %d", rebakesBefore, app.canvasCtrl.RebakeCount())
+	}
+	img = tester.Image()
+	for _, pt := range samplePts {
+		c := img.RGBAAt(pt[0], pt[1])
+		if c.R != 250 || c.G != 250 || c.B != 248 || c.A != 255 {
+			t.Fatalf("Light whiteboard pixel (%d,%d) = %v, want #FAFAF8", pt[0], pt[1], c)
+		}
+	}
+	checkStrokeVisible("Light+Whiteboard")
+
+	// 5. Switch to Dark theme -> unpainted pixels become matte blackboard (#181A1F, A=255), stroke visible.
+	app.themeMgr.SetMode(uipkg.ThemeDark)
+	app.applyThemeMode(uipkg.ThemeDark)
+	tester.Frame()
+	img = tester.Image()
+	for _, pt := range samplePts {
+		c := img.RGBAAt(pt[0], pt[1])
+		if c.R != 24 || c.G != 26 || c.B != 31 || c.A != 255 {
+			t.Fatalf("Dark blackboard pixel (%d,%d) = %v, want #181A1F", pt[0], pt[1], c)
+		}
+	}
+	checkStrokeVisible("Dark+Whiteboard")
+
+	// 6. Switch to ToolHighlighter, then to ToolPassThrough:
+	//    unpainted pixels MUST restore A == 0 transparent backdrop, and 'B' must NOT hijack Pass-through.
+	app.SetMode(ink.ToolHighlighter)
+	app.SetMode(ink.ToolPassThrough)
+	tester.Frame()
+	tester.Frame()
+	img = tester.Image()
+	for _, pt := range samplePts {
+		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
+			t.Fatalf("PassThrough pixel (%d,%d) = %v, want A==0", pt[0], pt[1], c)
+		}
+	}
+	checkStrokeVisible("PassThrough+WhiteboardPrefTrue")
+
+	if app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB}) {
+		t.Fatal("'B' must not be consumed in Pass-through Mode")
+	}
+
+	// Verify Whiteboard button lies inside Pass-through InputRegion.
+	_, region := host.snapshotInputRegion()
+	if !pointInAnyRect(region, wbBtnRect.X+wbBtnRect.W/2, wbBtnRect.Y+wbBtnRect.H/2) {
+		t.Fatalf("expected Whiteboard button (%v,%v) inside Pass-through InputRegion %#v",
+			wbBtnRect.X+wbBtnRect.W/2, wbBtnRect.Y+wbBtnRect.H/2, region)
+	}
+
+	// 7. Turn WhiteboardMode off while in Pass-through, then click Whiteboard toolbar button
+	//    from Pass-through -> MUST automatically switch back to LastDrawMode (ToolHighlighter),
+	//    clear SetInputRegion (nil), and render opaque blackboard!
+	app.SetWhiteboardMode(false)
+	tester.Frame()
+	if err := tester.Click(str.WhiteboardModeLabel); err != nil {
+		t.Fatalf("Click(Whiteboard) from Pass-through Mode failed: %v", err)
+	}
+	tester.Frame()
+	if !app.toolbarState.WhiteboardMode.Peek() || !app.canvasCtrl.WhiteboardMode() {
+		t.Fatal("expected WhiteboardMode == true after clicking Whiteboard button from Pass-through")
+	}
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolHighlighter {
+		t.Fatalf("expected clicking Whiteboard from Pass-through to restore LastDrawMode ToolHighlighter, got %v", got)
+	}
+	if ignore, reg := host.snapshotInputRegion(); ignore || reg != nil {
+		t.Fatalf("expected SetInputRegion cleared (nil) after Whiteboard click from Pass-through, got ignore=%v reg=%#v", ignore, reg)
+	}
+	img = tester.Image()
+	for _, pt := range samplePts {
+		c := img.RGBAAt(pt[0], pt[1])
+		if c.R != 24 || c.G != 26 || c.B != 31 || c.A != 255 {
+			t.Fatalf("Blackboard pixel (%d,%d) after Pass-through click = %v, want #181A1F", pt[0], pt[1], c)
+		}
+	}
+
+	// 8. 'B' shortcut guardrails:
+	//    - must NOT toggle on Repeat, modifier keys (Ctrl+B), open popover, or while IsTypingText().
+	if app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB, Repeat: true}) {
+		t.Fatal("repeat 'B' must not toggle WhiteboardMode")
+	}
+	if app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB, Mods: ui.Ctrl}) {
+		t.Fatal("Ctrl+B must not toggle WhiteboardMode")
+	}
+	app.toolbarState.SettingsOpen.Set(true)
+	if app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB}) {
+		t.Fatal("'B' must not toggle WhiteboardMode while Settings popover is open")
+	}
+	app.toolbarState.SettingsOpen.Set(false)
+
+	app.SetMode(ink.ToolText)
+	app.canvasCtrl.BeginTextInput(300, 260)
+	if !app.canvasCtrl.IsTypingText() {
+		t.Fatal("expected IsTypingText() == true")
+	}
+	if app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB}) {
+		t.Fatal("'B' must NOT hijack typing when IsTypingText() is true")
+	}
+	if !app.toolbarState.WhiteboardMode.Peek() {
+		t.Fatal("WhiteboardMode must stay unchanged when 'B' is pressed during text input")
+	}
+	app.canvasCtrl.CancelTextInput()
+
+	// 9. Bare 'B' in Draw Mode cleanly toggles WhiteboardMode OFF and restores A == 0 transparent overlay.
+	if !app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyB}) {
+		t.Fatal("expected bare 'B' in Draw Mode to toggle WhiteboardMode OFF")
+	}
+	if app.toolbarState.WhiteboardMode.Peek() || app.canvasCtrl.WhiteboardMode() {
+		t.Fatal("expected WhiteboardMode == false after second 'B'")
+	}
+	tester.Frame()
+	img = tester.Image()
+	for _, pt := range samplePts {
+		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
+			t.Fatalf("transparent pixel (%d,%d) after 'B' toggle off = %v, want A==0", pt[0], pt[1], c)
+		}
+	}
+}

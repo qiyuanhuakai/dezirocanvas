@@ -146,4 +146,17 @@ func TestAllCatalogFieldsPopulatedAndDistinct(t *testing.T) {
 		t.Fatalf("Esperanto new feature strings missing expected diacritics: %q %q %q",
 			eo.TouchpadEnabledLabel, eo.TouchpadSuppressLabel, eo.HandwriteFontSizeSliderLabel)
 	}
+	if zh.WhiteboardModeLabel != "白板背景" || en.WhiteboardModeLabel != "Whiteboard" || eo.WhiteboardModeLabel != "Blanktabulo" {
+		t.Fatalf("unexpected WhiteboardModeLabel across locales: zh=%q en=%q eo=%q",
+			zh.WhiteboardModeLabel, en.WhiteboardModeLabel, eo.WhiteboardModeLabel)
+	}
+	if zh.WhiteboardToggleTooltip != "切换白板 / 透明背景 (B)" ||
+		en.WhiteboardToggleTooltip != "Toggle Whiteboard / Transparent (B)" ||
+		eo.WhiteboardToggleTooltip != "Ŝalti blanktabulon / travideblon (B)" {
+		t.Fatalf("unexpected WhiteboardToggleTooltip across locales: zh=%q en=%q eo=%q",
+			zh.WhiteboardToggleTooltip, en.WhiteboardToggleTooltip, eo.WhiteboardToggleTooltip)
+	}
+	if !strings.Contains(eo.WhiteboardToggleTooltip, "Ŝ") {
+		t.Fatalf("Esperanto WhiteboardToggleTooltip missing expected diacritic: %q", eo.WhiteboardToggleTooltip)
+	}
 }

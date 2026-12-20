@@ -977,3 +977,159 @@ func TestMountedLigatureModeSilkThreadAlphaAndSnapSuppression(t *testing.T) {
 		t.Fatalf("expected ZoomBox committed SubStrokes to preserve both solid writing (>=0.9) and low-alpha silk-thread (<0.6) segments, got %+v", committed[0].SubStrokes)
 	}
 }
+
+func TestMountedWhiteboardBackdropLightDarkStrokesAndPassThrough(t *testing.T) {
+	lightCol := WhiteboardColor(false)
+	darkCol := WhiteboardColor(true)
+	if lightCol.R != 250 || lightCol.G != 250 || lightCol.B != 248 || lightCol.A != 255 {
+		t.Fatalf("WhiteboardColor(false) = %+v, want #FAFAF8 (250,250,248,255)", lightCol)
+	}
+	if darkCol.R != 24 || darkCol.G != 26 || darkCol.B != 31 || darkCol.A != 255 {
+		t.Fatalf("WhiteboardColor(true) = %+v, want #181A1F (24,26,31,255)", darkCol)
+	}
+
+	var darkMu sync.Mutex
+	isDark := false
+	setDark := func(d bool) {
+		darkMu.Lock()
+		isDark = d
+		darkMu.Unlock()
+	}
+
+	ctrl := NewController(Config{
+		Mode:          ink.ToolPen,
+		Color:         ink.RGB(0xE6, 0x39, 0x46), // red
+		BaseWidth:     8.0,
+		MouseFallback: boolPtr(true),
+		IsDark: func() bool {
+			darkMu.Lock()
+			defer darkMu.Unlock()
+			return isDark
+		},
+	})
+	if ctrl.WhiteboardMode() {
+		t.Fatal("expected WhiteboardMode() == false by default")
+	}
+
+	clock := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	ctrl.nowFunc = func() time.Time { return clock }
+
+	tester := ui.NewTester(func() {
+		ui.Current().Root().Style(style.Background(style.Transparent))
+		ctrl.Mount(ui.Current())
+	}, 640, 480)
+	defer tester.Close()
+
+	// 1. Draw a horizontal red stroke across y=240, x=140..460.
+	ctrl.HandlePointerAt(ui.PointerPress, 140, 240, 0, clock)
+	for i := 1; i <= 16; i++ {
+		clock = clock.Add(16 * time.Millisecond)
+		ctrl.HandlePointerAt(ui.PointerMove, 140+float64(i)*20.0, 240, 0, clock)
+	}
+	clock = clock.Add(16 * time.Millisecond)
+	ctrl.HandlePointerAt(ui.PointerRelease, 460, 240, 0, clock)
+	tester.Frame()
+
+	// Move cursor away from sample points so nib crosshair never touches sample coordinates.
+	ctrl.HandlePointerAt(ui.PointerMove, 600, 440, 0, clock.Add(16*time.Millisecond))
+	tester.Frame()
+
+	rebakesAfterStroke := ctrl.RebakeCount()
+	if rebakesAfterStroke == 0 {
+		t.Fatal("expected initial stroke to bake static layer")
+	}
+
+	samplePts := [][2]int{{20, 20}, {500, 40}, {80, 420}, {320, 100}}
+
+	// 2. WhiteboardMode == false -> unpainted pixels have A == 0, stroke visible.
+	img := tester.Image()
+	for _, pt := range samplePts {
+		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
+			t.Fatalf("transparent mode pixel (%d,%d) = %v, want A==0", pt[0], pt[1], c)
+		}
+	}
+	if reds := countRedPixels(img, 160, 225, 440, 255); reds == 0 {
+		t.Fatal("expected committed red stroke visible in transparent mode")
+	}
+
+	// 3. WhiteboardMode == true + Light theme -> unpainted pixels are #FAFAF8 (A=255),
+	// committed red stroke visible on top, and staticRGBA is NOT rebuilt!
+	ctrl.SetWhiteboardMode(true)
+	if !ctrl.WhiteboardMode() {
+		t.Fatal("expected WhiteboardMode() == true")
+	}
+	tester.Frame()
+	if ctrl.RebakeCount() != rebakesAfterStroke {
+		t.Fatalf("SetWhiteboardMode(true) unexpectedly rebuilt staticRGBA: rebakes %d -> %d", rebakesAfterStroke, ctrl.RebakeCount())
+	}
+	img = tester.Image()
+	for _, pt := range samplePts {
+		c := img.RGBAAt(pt[0], pt[1])
+		if c.R != 250 || c.G != 250 || c.B != 248 || c.A != 255 {
+			t.Fatalf("light whiteboard pixel (%d,%d) = %v, want {250 250 248 255}", pt[0], pt[1], c)
+		}
+	}
+	if reds := countRedPixels(img, 160, 225, 440, 255); reds == 0 {
+		t.Fatal("expected committed red stroke visible on top of light whiteboard")
+	}
+
+	// 4. WhiteboardMode == true + Dark theme -> unpainted pixels are #181A1F (A=255),
+	// committed red stroke visible on top, and staticRGBA is NOT rebuilt!
+	setDark(true)
+	ctrl.Repaint()
+	tester.Frame()
+	if ctrl.RebakeCount() != rebakesAfterStroke {
+		t.Fatalf("theme switch unexpectedly rebuilt staticRGBA: rebakes %d -> %d", rebakesAfterStroke, ctrl.RebakeCount())
+	}
+	img = tester.Image()
+	for _, pt := range samplePts {
+		c := img.RGBAAt(pt[0], pt[1])
+		if c.R != 24 || c.G != 26 || c.B != 31 || c.A != 255 {
+			t.Fatalf("dark blackboard pixel (%d,%d) = %v, want {24 26 31 255}", pt[0], pt[1], c)
+		}
+	}
+	if reds := countRedPixels(img, 160, 225, 440, 255); reds == 0 {
+		t.Fatal("expected committed red stroke visible on top of dark blackboard")
+	}
+
+	// 5. Pass-through Mode MUST restore A == 0 transparent backdrop even when WhiteboardMode == true,
+	// while keeping committed stroke visible!
+	ctrl.SetMode(ink.ToolPassThrough)
+	tester.Frame()
+	img = tester.Image()
+	for _, pt := range samplePts {
+		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
+			t.Fatalf("PassThrough pixel (%d,%d) = %v, want A==0 even when WhiteboardMode=true", pt[0], pt[1], c)
+		}
+	}
+	if reds := countRedPixels(img, 160, 225, 440, 255); reds == 0 {
+		t.Fatal("expected committed red stroke to remain visible in PassThrough mode")
+	}
+
+	// 6. Returning to Draw Mode immediately restores opaque blackboard without rebaking.
+	ctrl.SetMode(ink.ToolPen)
+	tester.Frame()
+	if ctrl.RebakeCount() != rebakesAfterStroke {
+		t.Fatalf("PassThrough->Draw unexpectedly rebuilt staticRGBA: rebakes %d -> %d", rebakesAfterStroke, ctrl.RebakeCount())
+	}
+	img = tester.Image()
+	for _, pt := range samplePts {
+		c := img.RGBAAt(pt[0], pt[1])
+		if c.R != 24 || c.G != 26 || c.B != 31 || c.A != 255 {
+			t.Fatalf("restored blackboard pixel (%d,%d) = %v, want {24 26 31 255}", pt[0], pt[1], c)
+		}
+	}
+
+	// 7. Turning WhiteboardMode off restores A == 0 transparent overlay without rebaking.
+	ctrl.SetWhiteboardMode(false)
+	tester.Frame()
+	if ctrl.RebakeCount() != rebakesAfterStroke {
+		t.Fatalf("SetWhiteboardMode(false) unexpectedly rebuilt staticRGBA: rebakes %d -> %d", rebakesAfterStroke, ctrl.RebakeCount())
+	}
+	img = tester.Image()
+	for _, pt := range samplePts {
+		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
+			t.Fatalf("disabled whiteboard pixel (%d,%d) = %v, want A==0", pt[0], pt[1], c)
+		}
+	}
+}

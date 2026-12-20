@@ -174,6 +174,7 @@ func NewAppController(host overlayHost) *AppController {
 		ZoomScale:         toolbarState.ZoomScale.Peek(),
 		ZoomDwellDuration: toolbarState.ZoomDwellDuration(),
 		HandwriteFontSize: toolbarState.HandwriteFontSize.Peek(),
+		WhiteboardMode:    toolbarState.WhiteboardMode.Peek(),
 		Locale:            toolbarState.Locale,
 		IsDark:            themeMgr.IsDark,
 		OnDrawingChanged: func(drawing bool) {
@@ -271,6 +272,9 @@ func NewAppController(host overlayHost) *AppController {
 		OnThemeChange: func(mode uipkg.ThemeMode, _ bool) {
 			a.applyThemeMode(mode)
 		},
+		OnWhiteboardModeChange: func(enabled bool) {
+			a.SetWhiteboardMode(enabled)
+		},
 		OnToggleZoomBox: func() {
 			a.ToggleZoomBox()
 		},
@@ -298,6 +302,11 @@ func NewAppController(host overlayHost) *AppController {
 		OnBoundsChange: func() {
 			a.OnToolbarBoundsChanged()
 		},
+	})
+
+	// Keep canvas backdrop synced whenever theme changes (e.g. Light whiteboard <-> Dark blackboard).
+	themeMgr.OnChange(func(_ uipkg.ThemeMode, _ bool) {
+		a.canvasCtrl.Repaint()
 	})
 
 	// Seed initial display geometry if a host is attached.
@@ -559,6 +568,36 @@ func (a *AppController) applyModeFromCanvas(mode ink.ToolMode) {
 		return
 	}
 	a.SetMode(mode)
+}
+
+// SetWhiteboardMode toggles the opaque Whiteboard / Blackboard backdrop.
+// Enabling Whiteboard while in Pass-through Mode automatically returns to the
+// last active Draw Mode (clearing SetInputRegion) so the presenter can draw
+// immediately on the whiteboard.
+func (a *AppController) SetWhiteboardMode(enabled bool) {
+	a.toolbarState.SetWhiteboardMode(enabled)
+	a.canvasCtrl.SetWhiteboardMode(enabled)
+	if enabled && a.toolbarState.Mode.Peek() == ink.ToolPassThrough {
+		next := a.toolbarState.LastDrawMode.Peek()
+		if next == ink.ToolPassThrough {
+			next = ink.ToolPen
+		}
+		a.SetMode(next)
+		return
+	}
+	if !a.toolbarState.SettingsOpen.Peek() &&
+		!a.toolbarState.PaletteOpen.Peek() &&
+		a.toolbarState.Mode.Peek() != ink.ToolPassThrough {
+		a.focusRoot()
+	}
+}
+
+// ToggleWhiteboardMode toggles between Transparent overlay and opaque
+// Whiteboard / Blackboard backdrop, returning the new active state.
+func (a *AppController) ToggleWhiteboardMode() bool {
+	next := !a.toolbarState.WhiteboardMode.Peek()
+	a.SetWhiteboardMode(next)
+	return next
 }
 
 // ToggleZoomBox opens or closes the 2.5x Local Zoom Box. Opening it from
@@ -823,7 +862,7 @@ func (a *AppController) focusRoot() {
 	root.Focus()
 }
 
-// HandleKeyDown routes in-window keyboard shortcuts (`T`, `Tab`, `Ctrl+Z`, `Ctrl+Y`,
+// HandleKeyDown routes in-window keyboard shortcuts (`B`, `T`, `Tab`, `Ctrl+Z`, `Ctrl+Y`,
 // `Ctrl+Shift+Z`, `Ctrl+Del`) and delegates Hold-to-Draw (`Space`/`Z`) and ZoomBox
 // (`Enter`/`Esc`) keys to the canvas controller. While inline handwritten text
 // input is active (`IsTypingText()`), all keys pass through untouched so native
@@ -890,6 +929,16 @@ func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
 	if key == ui.KeyTab && mods == 0 && !e.Repeat {
 		if !a.toolbarState.SettingsOpen.Peek() && !a.toolbarState.PaletteOpen.Peek() {
 			a.ToggleZoomBox()
+			return true
+		}
+	}
+
+	// B toggles Whiteboard / Transparent backdrop when in Draw Mode.
+	if key == ui.KeyB && mods == 0 && !e.Repeat {
+		if a.toolbarState.Mode.Peek() != ink.ToolPassThrough &&
+			!a.toolbarState.SettingsOpen.Peek() &&
+			!a.toolbarState.PaletteOpen.Peek() {
+			a.ToggleWhiteboardMode()
 			return true
 		}
 	}

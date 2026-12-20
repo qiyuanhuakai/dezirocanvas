@@ -102,6 +102,11 @@ type Config struct {
 	ZoomPadWidth      float64       // <= 0 defaults to DefaultZoomBoxWidth
 	ZoomPadHeight     float64       // <= 0 defaults to DefaultZoomBoxHeight
 
+	// WhiteboardMode enables an opaque theme-aware whiteboard (Light: #FAFAF8) /
+	// blackboard (Dark: #181A1F) backdrop behind ink while in Draw Mode.
+	// Defaults to false (100% transparent overlay).
+	WhiteboardMode bool
+
 	// HandwriteFontSize sets the initial handwritten quick-type font size in logical DIPs
 	// (<= 0 defaults to DefaultHandwriteFontSize = 32.0, clamped [16, 72]).
 	HandwriteFontSize float64
@@ -157,6 +162,7 @@ type Controller struct {
 	snapCfg           ink.SnapConfig
 	eraserRadius      float64
 	handwriteFontSize float64
+	whiteboardMode    bool
 
 	// Live handwritten quick-type state (ToolText).
 	textTyping        bool
@@ -336,6 +342,7 @@ func NewController(cfg Config) *Controller {
 		snapCfg:            snapCfg,
 		eraserRadius:       eraserRadius,
 		handwriteFontSize:  handwriteFontSize,
+		whiteboardMode:     cfg.WhiteboardMode,
 		touchpadFilter:     touchpad.NewFilterSingleFinger(),
 		staticDirty:        true,
 		staticGen:          1,
@@ -394,6 +401,44 @@ func (c *Controller) ZoomBox() *ZoomBox {
 	return c.zoom
 }
 
+// WhiteboardColor returns the opaque theme-aware board backdrop color painted
+// behind committed strokes when WhiteboardMode is active in Draw Mode:
+//   - Light theme: crisp paper-white whiteboard (#FAFAF8, A=255)
+//   - Dark theme: matte classroom blackboard (#181A1F, A=255)
+func WhiteboardColor(dark bool) style.Color {
+	if dark {
+		return style.RGB(24, 26, 31)
+	}
+	return style.RGB(250, 250, 248)
+}
+
+// WhiteboardMode reports whether the opaque Whiteboard / Blackboard backdrop is enabled.
+func (c *Controller) WhiteboardMode() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.whiteboardMode
+}
+
+// SetWhiteboardMode enables or disables the opaque Whiteboard / Blackboard backdrop,
+// triggering an immediate Static Layer repaint without rebaking staticRGBA.
+func (c *Controller) SetWhiteboardMode(enabled bool) {
+	c.mu.Lock()
+	if c.whiteboardMode == enabled {
+		c.mu.Unlock()
+		return
+	}
+	c.whiteboardMode = enabled
+	c.mu.Unlock()
+	c.requestRepaint(true, false)
+}
+
+// Repaint schedules a live repaint of both canvas layers without marking the
+// offscreen static stroke bitmap dirty (e.g. when switching Light/Dark theme
+// while WhiteboardMode is active).
+func (c *Controller) Repaint() {
+	c.requestRepaint(true, true)
+}
+
 // Mode returns the current active tool mode.
 func (c *Controller) Mode() ink.ToolMode {
 	c.mu.Lock()
@@ -414,8 +459,10 @@ func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
 		return
 	}
 	wasDrawing := c.input.IsDrawing()
+	prevMode := c.mode
 	res := c.input.SetMode(mode, now)
 	c.mode = mode
+	whiteboardVisibilityChanged := c.whiteboardMode && (prevMode == ink.ToolPassThrough) != (mode == ink.ToolPassThrough)
 
 	var bakedStatic bool
 	var histChanged bool
@@ -455,7 +502,7 @@ func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
 	if onMode != nil {
 		onMode(mode)
 	}
-	c.requestRepaint(bakedStatic, true)
+	c.requestRepaint(bakedStatic || whiteboardVisibilityChanged, true)
 }
 
 // Color returns the current stroke color packed as 0xRRGGBBAA.
@@ -1596,6 +1643,9 @@ func (c *Controller) drawStaticLayer(p *ui.Painter, r ui.Rect) {
 	needBake := c.staticDirty
 	bakeGen := c.staticGen
 	reason := c.lastBakeReason
+	whiteboard := c.whiteboardMode
+	mode := c.mode
+	isDarkFn := c.isDark
 	c.mu.Unlock()
 
 	if viewportChanged {
@@ -1659,6 +1709,18 @@ func (c *Controller) drawStaticLayer(p *ui.Painter, r ui.Rect) {
 		}
 		c.rebakeCount++
 		c.mu.Unlock()
+	}
+
+	// Paint opaque theme-aware whiteboard / blackboard backdrop BEFORE blitting
+	// staticBitmap so all strokes, handwritten text, laser trails, ZoomBox anchor,
+	// and nib crosshair draw cleanly ON TOP. In Pass-through Mode, never paint an
+	// opaque wall so the underlying desktop stays 100% visible (A == 0).
+	if whiteboard && mode != ink.ToolPassThrough {
+		dark := false
+		if isDarkFn != nil {
+			dark = isDarkFn()
+		}
+		p.Fill(r, WhiteboardColor(dark), 0)
 	}
 
 	if c.staticBitmap != nil {
