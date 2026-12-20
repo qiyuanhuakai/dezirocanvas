@@ -191,7 +191,7 @@ func (s *ToolbarState) SetLocale(loc i18n.Locale) {
 	s.Locale.Set(i18n.ParseLocale(string(loc)))
 }
 
-// SetSurface updates the active deziro-ui v0.8.0 MIT surface theme
+// SetSurface updates the active deziro-ui v0.8.1 surface theme
 // (SurfaceFlatWhite / 平白 or SurfaceLiquidGlass / 液态玻璃).
 func (s *ToolbarState) SetSurface(surface SurfaceTheme) {
 	s.Surface.Set(NormalizeSurfaceTheme(string(surface)))
@@ -698,7 +698,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			}
 		})
 
-		// Apply deziro-ui v0.8.0 MIT surface card styling (平白 / 液态玻璃) reactively
+		// Apply deziro-ui v0.8.1 surface card styling (平白 / 液态玻璃) reactively
 		// with concentric corner radius matching the inner rounded-square buttons.
 		tb.theme.PaintSurfaceCard(c, capsule, style.BoxShadow{Y: 4, Blur: 16, Color: style.RGBA(0, 0, 0, 0.18)})
 
@@ -761,12 +761,13 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			tb.renderActionGroup(c)
 			tb.renderDivider(c)
 
-			// 5. Subtle deziro-ui status badge showing active mode & Hold-to-Draw key.
+			// 5. Subtle deziro-ui status badge showing active mode & Hold-to-Draw key
+			// using the active recipe's authored StatusAppearance.
 			mygoui.Dynamic(func() {
 				_ = tb.theme.DarkSignal().Get()
 				_ = tb.theme.SurfaceSignal().Get()
 				_ = tb.state.Locale.Get()
-				patterns.StatusBadge(tb.state.StatusText(), tb.state.StatusActive())
+				tb.theme.FormPattern().StatusActions(tb.state.StatusText(), tb.state.StatusActive(), nil)
 			})
 		})
 	})

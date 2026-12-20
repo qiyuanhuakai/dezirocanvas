@@ -120,7 +120,7 @@ type Config struct {
 	// so ZoomBox UI strings update live across zh-CN / en / eo.
 	Locale *ui.Signal[i18n.Locale]
 
-	// SurfaceTheme optionally shares the reactive deziro-ui v0.8.0 MIT surface
+	// SurfaceTheme optionally shares the reactive deziro-ui v0.8.1 surface
 	// theme ID ("macos" for FlatWhite / 平白, "liquid-glass" for Liquid Glass / 液态玻璃)
 	// so ZoomBox and inline text input repaint live on surface switches.
 	SurfaceTheme *ui.Signal[string]
@@ -625,7 +625,7 @@ func (c *Controller) LocaleSignal() *ui.Signal[i18n.Locale] {
 	return c.zoom.LocaleSignal()
 }
 
-// SurfaceTheme returns the active deziro-ui v0.8.0 MIT surface theme ID
+// SurfaceTheme returns the active deziro-ui v0.8.1 surface theme ID
 // ("macos" for FlatWhite / 平白, "liquid-glass" for Liquid Glass / 液态玻璃).
 func (c *Controller) SurfaceTheme() string {
 	return c.zoom.SurfaceTheme()

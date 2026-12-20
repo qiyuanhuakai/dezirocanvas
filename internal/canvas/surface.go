@@ -8,7 +8,6 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/shader"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/desktop"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/patterns"
@@ -17,9 +16,9 @@ import (
 )
 
 const (
-	// SurfaceFlatWhiteID is deziro-ui v0.8.0's MIT FlatWhite (平白) recipe ID.
+	// SurfaceFlatWhiteID is deziro-ui v0.8.1's FlatWhite (平白) recipe ID.
 	SurfaceFlatWhiteID = "macos"
-	// SurfaceLiquidGlassID is deziro-ui v0.8.0's MIT Liquid Glass (液态玻璃) recipe ID.
+	// SurfaceLiquidGlassID is deziro-ui v0.8.1's Liquid Glass (液态玻璃) recipe ID.
 	SurfaceLiquidGlassID = "liquid-glass"
 )
 
@@ -40,17 +39,18 @@ type canvasSurfaceKey struct {
 }
 
 type canvasSurfaceSpec struct {
-	kit          controls.Kit
-	mode         string
-	dialogFill   style.Color
-	dialogBorder style.Color
-	dialogRadius float32
-	buttonRadius float32
-	opaqueFill   style.Color
-	textColor    style.Color
-	backdropBlur float32
-	blurStrength float32
-	saturation   float32
+	kit              controls.Kit
+	mode             string
+	dialogStyle      theme.WidgetStyle
+	dialogFill       style.Color
+	dialogBorder     style.Color
+	dialogRadius     float32
+	dialogShadows    []style.BoxShadow
+	buttonRadius     float32
+	opaqueFill       style.Color
+	textColor        style.Color
+	backdrop         desktop.Backdrop
+	hasGlassBackdrop bool
 }
 
 var (
@@ -58,17 +58,50 @@ var (
 	canvasSurfaces    map[canvasSurfaceKey]canvasSurfaceSpec
 )
 
+func canvasBoxShadows(shadows []theme.Shadow) []style.BoxShadow {
+	if len(shadows) == 0 {
+		return nil
+	}
+	out := make([]style.BoxShadow, 0, len(shadows))
+	for _, s := range shadows {
+		out = append(out, style.BoxShadow{
+			X:      s.Values[0],
+			Y:      s.Values[1],
+			Blur:   s.Values[2],
+			Spread: s.Values[3],
+			Color:  style.RGBA(s.Color[0], s.Color[1], s.Color[2], float32(s.Color[3])/255.0),
+			Inset:  s.Inset,
+		})
+	}
+	return out
+}
+
+func canvasColorFromBytes(c [4]uint8, fallback style.Color) style.Color {
+	if c == ([4]uint8{}) {
+		return fallback
+	}
+	return style.RGBA(c[0], c[1], c[2], float32(c[3])/255.0)
+}
+
 func loadCanvasSurfaces() map[canvasSurfaceKey]canvasSurfaceSpec {
 	canvasSurfaceOnce.Do(func() {
 		canvasSurfaces = make(map[canvasSurfaceKey]canvasSurfaceSpec, 4)
 		for _, id := range []string{SurfaceFlatWhiteID, SurfaceLiquidGlassID} {
 			raw, err := themes.Read(id)
 			if err != nil {
-				panic(fmt.Errorf("canvas: load deziro-ui MIT theme %q: %w", id, err))
+				panic(fmt.Errorf("canvas: load deziro-ui theme %q: %w", id, err))
 			}
 			compiled, err := controls.ReadCompiledTheme(bytes.NewReader(raw))
 			if err != nil {
-				panic(fmt.Errorf("canvas: parse deziro-ui MIT theme %q: %w", id, err))
+				panic(fmt.Errorf("canvas: parse deziro-ui theme %q: %w", id, err))
+			}
+			materialName := "blur"
+			if id == SurfaceLiquidGlassID {
+				materialName = "liquid-glass"
+			}
+			skin, err := desktop.CompileSkin(compiled, []byte(`{"material":"`+materialName+`"}`), nil)
+			if err != nil {
+				panic(fmt.Errorf("canvas: compile deziro-ui skin %q: %w", id, err))
 			}
 			for _, dark := range []bool{false, true} {
 				mode := "light"
@@ -77,41 +110,58 @@ func loadCanvasSurfaces() map[canvasSurfaceKey]canvasSurfaceSpec {
 				}
 				kit, err := compiled.Kit(mode)
 				if err != nil {
-					panic(fmt.Errorf("canvas: resolve deziro-ui MIT theme %q/%s: %w", id, mode, err))
+					panic(fmt.Errorf("canvas: resolve deziro-ui theme %q/%s: %w", id, mode, err))
 				}
 				compact := kit.WithCompactControls()
 				tokens := compact.DesktopTokens(theme.Select(mode))
 
-				dialogFill := canvasPaletteRole(compact, style.Hex(tokens.Panel), "dialogFill", "dialog", "popup", "surface")
-				dialogBorder := canvasPaletteRole(compact, style.Hex(tokens.Border), "dialogBorder", "menuBorder", "border")
+				appearance, err := skin.Appearance(mode)
+				if err != nil {
+					panic(fmt.Errorf("canvas: resolve deziro-ui appearance %q/%s: %w", id, mode, err))
+				}
+				backdrop, err := skin.Backdrop(mode, false)
+				if err != nil {
+					panic(fmt.Errorf("canvas: resolve deziro-ui backdrop %q/%s: %w", id, mode, err))
+				}
+				backdrop.OverImage = true
+
+				dialogAppearance := appearance.Dialog().Confirmation
+				dialogRecipe := compact.DesktopPaint("dialog", dialogAppearance, controls.DesktopState{})
+				dialogFill := canvasColorFromBytes(dialogAppearance.Fill, canvasColorFromBytes(dialogRecipe.Fill, style.Hex(tokens.Panel)))
+				dialogBorder := canvasColorFromBytes(dialogAppearance.Border, canvasColorFromBytes(dialogRecipe.Border, style.Hex(tokens.Border)))
 				opaqueFill := canvasPaletteRole(compact, style.Hex(tokens.Background), "popupFallback", "background")
 				opaqueFill.A = 255
 				textColor := canvasPaletteRole(compact, style.Hex(tokens.Text), "text")
 
-				dialogRadius := float32(14)
+				dialogRadius := dialogRecipe.Radius
+				if dialogRadius <= 0 {
+					dialogRadius = appearance.ScrollDialog().Panel.Radius
+				}
+				if dialogRadius <= 0 {
+					dialogRadius = 14
+				}
 				buttonRadius := float32(tokens.Radius)
 				if buttonRadius <= 0 {
 					buttonRadius = 8
 				}
-				if id == SurfaceLiquidGlassID {
-					dialogRadius = 16
-				}
 
 				winStyle := compact.DesktopWindow(true)
-				strength, sat := compact.DesktopBlur()
+				strength, _ := compact.DesktopBlur()
+				hasGlassBackdrop := winStyle.BackdropBlur > 0 && strength > 0
 
 				canvasSurfaces[canvasSurfaceKey{id: id, dark: dark}] = canvasSurfaceSpec{
-					kit:          compact,
-					mode:         mode,
-					dialogFill:   dialogFill,
-					dialogBorder: dialogBorder,
-					dialogRadius: dialogRadius,
-					buttonRadius: buttonRadius,
-					opaqueFill:   opaqueFill,
-					textColor:    textColor,
-					backdropBlur: winStyle.BackdropBlur,
-					blurStrength: strength,
-					saturation:   sat,
+					kit:              compact,
+					mode:             mode,
+					dialogStyle:      dialogAppearance,
+					dialogFill:       dialogFill,
+					dialogBorder:     dialogBorder,
+					dialogRadius:     dialogRadius,
+					dialogShadows:    canvasBoxShadows(dialogAppearance.Shadows),
+					buttonRadius:     buttonRadius,
+					opaqueFill:       opaqueFill,
+					textColor:        textColor,
+					backdrop:         backdrop,
+					hasGlassBackdrop: hasGlassBackdrop,
 				}
 			}
 		}
@@ -144,48 +194,6 @@ func compiledSurfaceInputs(surfaceID string, dark bool) *patterns.Inputs {
 	return desktop.FromRecipe(spec.kit, theme.Select(spec.mode), desktop.Options{}, nil).Inputs()
 }
 
-var canvasFrostedShader = shader.MustCompile(`package main
-var Strength float
-var Saturation float
-
-func Fragment(dst vec4, pos vec2) vec4 {
-	pixel := backdropSample(pos)
-	gray := dot(pixel.rgb, vec3(0.213, 0.715, 0.072))
-	rgb := clamp(mix(vec3(gray), pixel.rgb, Saturation), vec3(0.0), vec3(pixel.a))
-	return vec4(rgb, pixel.a) * Strength
-}
-`)
-
-type canvasFrostedMaterial struct {
-	blur             float32
-	strength         float32
-	saturation       float32
-	tint             style.Color
-	opaqueFallback   style.Color
-	contrastFallback style.Color
-}
-
-func (m canvasFrostedMaterial) PaintMaterial(p *ui.Painter, bounds ui.Rect, radii [4]float32) {
-	prefs := p.Preferences()
-	if prefs.HighContrast && m.contrastFallback.A == 255 {
-		p.Fill(bounds, m.contrastFallback, radii[0])
-		return
-	}
-	if prefs.ReduceTransparency && m.opaqueFallback.A == 255 {
-		p.Fill(bounds, m.opaqueFallback, radii[0])
-		return
-	}
-	canvasFrostedShader.Draw(p, bounds, shader.Options{
-		Radius:       radii[0],
-		BackdropBlur: m.blur,
-		Uniforms: map[string]any{
-			"Strength":   m.strength,
-			"Saturation": m.saturation,
-		},
-	})
-	p.Fill(bounds, m.tint, radii[0])
-}
-
 func canvasContrastBackground(dark bool) style.Color {
 	if dark {
 		return style.Hex("#000000")
@@ -194,9 +202,10 @@ func canvasContrastBackground(dark bool) style.Color {
 }
 
 // buildFloatingSurfaceCard returns a reactive floating panel container styled
-// with the active deziro-ui v0.8.0 MIT surface theme (FlatWhite / 平白 or
-// Liquid Glass / 液态玻璃) so ZoomBox and the inline text box repaint live when
-// surface style or light/dark theme changes.
+// with the active deziro-ui v0.8.1 surface theme (FlatWhite / 平白 or
+// Liquid Glass / 液态玻璃) using deziro-ui's official desktop.Backdrop frosted
+// material and authored shadows so ZoomBox and the inline text box repaint live
+// when surface style or light/dark theme changes.
 func buildFloatingSurfaceCard(
 	ctx *ui.Context,
 	surfaceSig *ui.Signal[string],
@@ -227,31 +236,33 @@ func buildFloatingSurfaceCard(
 					fill = canvasContrastBackground(dark)
 					border = spec.textColor
 				} else if prefs.ReduceTransparency {
-					fill = spec.opaqueFill
+					overlay := spec.kit.DesktopOverlay("dialog", spec.dialogStyle, true)
+					fill = canvasColorFromBytes(overlay.Fill, spec.opaqueFill)
 				}
 			}
-			return style.Of(
+			attrs := []style.Attr{
 				style.Background(fill),
 				style.TextColor(spec.textColor),
 				style.Radius(spec.dialogRadius),
 				style.BorderWidth(1),
 				style.BorderColor(border),
-			)
+			}
+			if len(spec.dialogShadows) > 0 {
+				attrs = append(attrs, style.Shadow(spec.dialogShadows))
+			}
+			return style.Of(attrs...)
 		}),
 	)
-	col.MaterialFunc(func() ui.Material {
-		spec, dark := currentSpec()
-		if spec.backdropBlur > 0 && spec.blurStrength > 0 && spec.dialogFill.A < 255 {
-			return canvasFrostedMaterial{
-				blur:             spec.backdropBlur,
-				strength:         spec.blurStrength,
-				saturation:       spec.saturation,
-				tint:             spec.dialogFill,
-				opaqueFallback:   spec.opaqueFill,
-				contrastFallback: canvasContrastBackground(dark),
-			}
+	ui.Effect(func() {
+		spec, _ := currentSpec()
+		if !col.Valid() {
+			return
 		}
-		return nil
+		if spec.hasGlassBackdrop {
+			col.Material(spec.backdrop)
+			return
+		}
+		col.Material(nil)
 	})
 	return col
 }

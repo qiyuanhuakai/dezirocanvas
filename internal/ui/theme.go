@@ -9,7 +9,6 @@ import (
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/shader"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/desktop"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/patterns"
@@ -18,21 +17,21 @@ import (
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 )
 
-// SurfaceTheme selects one of the two official MIT surface themes bundled in
-// deziro-ui v0.8.0 (packages/ui-native/themes):
+// SurfaceTheme selects one of the two official surface themes bundled in
+// deziro-ui v0.8.1 (packages/ui-native/themes):
 //   - SurfaceFlatWhite ("macos"): FlatWhite / 平白
 //   - SurfaceLiquidGlass ("liquid-glass"): Liquid Glass / 液态玻璃
 type SurfaceTheme string
 
 const (
-	// SurfaceFlatWhite maps to deziro-ui v0.8.0's MIT FlatWhite ("macos") recipe.
+	// SurfaceFlatWhite maps to deziro-ui v0.8.1's FlatWhite ("macos") recipe.
 	SurfaceFlatWhite SurfaceTheme = "macos"
-	// SurfaceLiquidGlass maps to deziro-ui v0.8.0's MIT Liquid Glass ("liquid-glass") recipe.
+	// SurfaceLiquidGlass maps to deziro-ui v0.8.1's Liquid Glass ("liquid-glass") recipe.
 	SurfaceLiquidGlass SurfaceTheme = "liquid-glass"
 
 	// DefaultSurfaceTheme is 平白 (FlatWhite).
 	DefaultSurfaceTheme SurfaceTheme = SurfaceFlatWhite
-	// DefaultPresetID is the canonical deziro-ui v0.8.0 MIT recipe ID for the default surface.
+	// DefaultPresetID is the canonical deziro-ui v0.8.1 recipe ID for the default surface.
 	DefaultPresetID = string(DefaultSurfaceTheme)
 )
 
@@ -54,7 +53,7 @@ func NormalizeSurfaceTheme(raw string) SurfaceTheme {
 	}
 }
 
-// RecipeID returns the exact deziro-ui v0.8.0 ui-native/themes recipe identifier.
+// RecipeID returns the exact deziro-ui v0.8.1 ui-native/themes recipe identifier.
 func (s SurfaceTheme) RecipeID() string {
 	return string(NormalizeSurfaceTheme(string(s)))
 }
@@ -223,19 +222,22 @@ type surfaceVariantKey struct {
 }
 
 type surfaceVariant struct {
-	kit          controls.Kit
-	tokens       theme.Tokens
-	uiTheme      *mygoui.Theme
-	cardFill     style.Color
-	cardBorder   style.Color
-	cardRadius   float32
-	dialogFill   style.Color
-	dialogBorder style.Color
-	dialogRadius float32
-	opaqueFill   style.Color
-	backdropBlur float32
-	blurStrength float32
-	saturation   float32
+	kit              controls.Kit
+	tokens           theme.Tokens
+	uiTheme          *mygoui.Theme
+	floatingPanel    theme.FloatingPanelAppearance
+	cardFill         style.Color
+	cardBorder       style.Color
+	cardRadius       float32
+	cardHighlights   []style.BoxShadow
+	dialogStyle      theme.WidgetStyle
+	dialogFill       style.Color
+	dialogBorder     style.Color
+	dialogRadius     float32
+	dialogShadows    []style.BoxShadow
+	opaqueFill       style.Color
+	backdrop         desktop.Backdrop
+	hasGlassBackdrop bool
 }
 
 var (
@@ -243,17 +245,43 @@ var (
 	surfaceCatalog     map[surfaceVariantKey]surfaceVariant
 )
 
+func boxShadowsFromTheme(shadows []theme.Shadow) []style.BoxShadow {
+	if len(shadows) == 0 {
+		return nil
+	}
+	out := make([]style.BoxShadow, 0, len(shadows))
+	for _, s := range shadows {
+		out = append(out, style.BoxShadow{
+			X:      s.Values[0],
+			Y:      s.Values[1],
+			Blur:   s.Values[2],
+			Spread: s.Values[3],
+			Color:  style.RGBA(s.Color[0], s.Color[1], s.Color[2], float32(s.Color[3])/255.0),
+			Inset:  s.Inset,
+		})
+	}
+	return out
+}
+
 func loadSurfaceCatalog() map[surfaceVariantKey]surfaceVariant {
 	surfaceCatalogOnce.Do(func() {
 		surfaceCatalog = make(map[surfaceVariantKey]surfaceVariant, 4)
 		for _, surf := range SupportedSurfaceThemes() {
 			raw, err := themes.Read(surf.RecipeID())
 			if err != nil {
-				panic(fmt.Errorf("load deziro-ui MIT theme %q: %w", surf.RecipeID(), err))
+				panic(fmt.Errorf("load deziro-ui theme %q: %w", surf.RecipeID(), err))
 			}
 			compiled, err := controls.ReadCompiledTheme(bytes.NewReader(raw))
 			if err != nil {
-				panic(fmt.Errorf("parse deziro-ui MIT theme %q: %w", surf.RecipeID(), err))
+				panic(fmt.Errorf("parse deziro-ui theme %q: %w", surf.RecipeID(), err))
+			}
+			materialName := "blur"
+			if surf == SurfaceLiquidGlass {
+				materialName = "liquid-glass"
+			}
+			skin, err := desktop.CompileSkin(compiled, []byte(`{"material":"`+materialName+`"}`), nil)
+			if err != nil {
+				panic(fmt.Errorf("compile deziro-ui skin %q: %w", surf.RecipeID(), err))
 			}
 			for _, dark := range []bool{false, true} {
 				mode := "light"
@@ -262,11 +290,21 @@ func loadSurfaceCatalog() map[surfaceVariantKey]surfaceVariant {
 				}
 				kit, err := compiled.Kit(mode)
 				if err != nil {
-					panic(fmt.Errorf("resolve deziro-ui MIT theme %q/%s: %w", surf.RecipeID(), mode, err))
+					panic(fmt.Errorf("resolve deziro-ui theme %q/%s: %w", surf.RecipeID(), mode, err))
 				}
 				compactKit := kit.WithCompactControls()
 				tokens := compactKit.DesktopTokens(theme.Select(mode))
 				uiTheme := buildUITheme(compactKit, tokens, dark)
+
+				appearance, err := skin.Appearance(mode)
+				if err != nil {
+					panic(fmt.Errorf("resolve deziro-ui appearance %q/%s: %w", surf.RecipeID(), mode, err))
+				}
+				backdrop, err := skin.Backdrop(mode, false)
+				if err != nil {
+					panic(fmt.Errorf("resolve deziro-ui backdrop %q/%s: %w", surf.RecipeID(), mode, err))
+				}
+				backdrop.OverImage = true
 
 				cardStyle := compactKit.DesktopPaint("card", theme.WidgetStyle{Opacity: 1}, controls.DesktopState{})
 				cardFill := colorFromBytes(cardStyle.Fill, uiTheme.Surface)
@@ -276,32 +314,55 @@ func loadSurfaceCatalog() map[surfaceVariantKey]surfaceVariant {
 					cardRadius = uiTheme.Radius + 6
 				}
 
-				dialogFill := paletteRoleColor(compactKit, uiTheme.Surface, "dialogFill", "dialog", "popup", "surface")
-				dialogBorder := paletteRoleColor(compactKit, uiTheme.Border, "dialogBorder", "menuBorder", "border")
-				dialogRadius := float32(14)
-				if surf == SurfaceLiquidGlass {
-					dialogRadius = 16
+				// Extract inset specular highlights authored by deziro-ui v0.8.1's
+				// Native desktop toolbar/card design (e.g. Liquid Glass rim light).
+				var cardHighlights []style.BoxShadow
+				for _, sh := range boxShadowsFromTheme(appearance.Toolbar().Frame.Shadows) {
+					if sh.Inset {
+						cardHighlights = append(cardHighlights, sh)
+					}
 				}
+
+				dialogAppearance := appearance.Dialog().Confirmation
+				dialogStyle := compactKit.DesktopPaint("dialog", dialogAppearance, controls.DesktopState{})
+				dialogFill := colorFromBytes(dialogAppearance.Fill, colorFromBytes(dialogStyle.Fill, uiTheme.Surface))
+				dialogBorder := colorFromBytes(dialogAppearance.Border, colorFromBytes(dialogStyle.Border, uiTheme.Border))
+				dialogRadius := dialogStyle.Radius
+				if dialogRadius <= 0 {
+					dialogRadius = appearance.ScrollDialog().Panel.Radius
+				}
+				if dialogRadius <= 0 {
+					dialogRadius = 14
+				}
+				dialogShadows := boxShadowsFromTheme(dialogAppearance.Shadows)
+				if len(dialogShadows) == 0 {
+					dialogShadows = []style.BoxShadow{{Y: 8, Blur: 24, Spread: -4, Color: style.RGBA(0, 0, 0, 0.22)}}
+				}
+
 				opaqueFill := paletteRoleColor(compactKit, uiTheme.Background, "popupFallback", "background")
 				opaqueFill.A = 255
 
 				winStyle := compactKit.DesktopWindow(true)
-				strength, sat := compactKit.DesktopBlur()
+				strength, _ := compactKit.DesktopBlur()
+				hasGlassBackdrop := winStyle.BackdropBlur > 0 && strength > 0
 
 				surfaceCatalog[surfaceVariantKey{surface: surf, dark: dark}] = surfaceVariant{
-					kit:          compactKit,
-					tokens:       tokens,
-					uiTheme:      uiTheme,
-					cardFill:     cardFill,
-					cardBorder:   cardBorder,
-					cardRadius:   cardRadius,
-					dialogFill:   dialogFill,
-					dialogBorder: dialogBorder,
-					dialogRadius: dialogRadius,
-					opaqueFill:   opaqueFill,
-					backdropBlur: winStyle.BackdropBlur,
-					blurStrength: strength,
-					saturation:   sat,
+					kit:              compactKit,
+					tokens:           tokens,
+					uiTheme:          uiTheme,
+					floatingPanel:    appearance.FloatingPanel(),
+					cardFill:         cardFill,
+					cardBorder:       cardBorder,
+					cardRadius:       cardRadius,
+					cardHighlights:   cardHighlights,
+					dialogStyle:      dialogAppearance,
+					dialogFill:       dialogFill,
+					dialogBorder:     dialogBorder,
+					dialogRadius:     dialogRadius,
+					dialogShadows:    dialogShadows,
+					opaqueFill:       opaqueFill,
+					backdrop:         backdrop,
+					hasGlassBackdrop: hasGlassBackdrop,
 				}
 			}
 		}
@@ -326,69 +387,19 @@ func colorFromBytes(c [4]uint8, fallback style.Color) style.Color {
 }
 
 func buildUITheme(kit controls.Kit, tokens theme.Tokens, dark bool) *mygoui.Theme {
+	// In deziro-ui v0.8.1, DesktopTokens already projects the authored opaque
+	// window palette from desktoprecipe.Design.Window (Surface, Border, Radius,
+	// FontFamilies). Preserve those opaque host window roles and only fill in
+	// extra semantic roles absent from theme.Tokens.
 	t := theme.Window(tokens, dark)
-	t.Background = paletteRoleColor(kit, t.Background, "background")
-	t.Surface = paletteRoleColor(kit, t.Surface, "surface")
-	t.Text = paletteRoleColor(kit, t.Text, "text")
-	t.TextMuted = paletteRoleColor(kit, t.TextMuted, "muted")
-	t.Accent = paletteRoleColor(kit, t.Accent, "accent")
 	t.AccentText = paletteRoleColor(kit, t.AccentText, "onAccent")
-	t.Selection = paletteRoleColor(kit, t.Selection, "selected")
-	t.Border = paletteRoleColor(kit, t.Border, "border")
 	t.Focus = paletteRoleColor(kit, t.Focus, "focus")
 	t.Success = paletteRoleColor(kit, t.Success, "success")
 	t.Warning = paletteRoleColor(kit, t.Warning, "warning")
 	t.Danger = paletteRoleColor(kit, t.Danger, "danger")
-	t.SurfaceHover = paletteRoleColor(kit, t.Selection, "buttonHover", "selected")
-	t.SurfacePressed = t.Selection
 	t.Inverse, t.InverseText = t.Text, t.Background
 	t.Inverse.A, t.InverseText.A = 255, 255
 	return t
-}
-
-// frostedGlassShader mirrors deziro-ui v0.8.0's MIT frosted backdrop shader so
-// Liquid Glass panels update their blur/tint reactively via Element.MaterialFunc
-// without unmounting open popovers.
-var frostedGlassShader = shader.MustCompile(`package main
-var Strength float
-var Saturation float
-
-func Fragment(dst vec4, pos vec2) vec4 {
-	pixel := backdropSample(pos)
-	gray := dot(pixel.rgb, vec3(0.213, 0.715, 0.072))
-	rgb := clamp(mix(vec3(gray), pixel.rgb, Saturation), vec3(0.0), vec3(pixel.a))
-	return vec4(rgb, pixel.a) * Strength
-}
-`)
-
-type frostedMaterial struct {
-	blur             float32
-	strength         float32
-	saturation       float32
-	tint             style.Color
-	opaqueFallback   style.Color
-	contrastFallback style.Color
-}
-
-func (m frostedMaterial) PaintMaterial(p *mygoui.Painter, bounds mygoui.Rect, radii [4]float32) {
-	prefs := p.Preferences()
-	if prefs.HighContrast && m.contrastFallback.A == 255 {
-		p.Fill(bounds, m.contrastFallback, radii[0])
-		return
-	}
-	if prefs.ReduceTransparency && m.opaqueFallback.A == 255 {
-		p.Fill(bounds, m.opaqueFallback, radii[0])
-		return
-	}
-	frostedGlassShader.Draw(p, bounds, shader.Options{
-		Radius:       radii[0],
-		BackdropBlur: m.blur,
-		Uniforms: map[string]any{
-			"Strength":   m.strength,
-			"Saturation": m.saturation,
-		},
-	})
-	p.Fill(bounds, m.tint, radii[0])
 }
 
 func contrastBackground(dark bool) style.Color {
@@ -398,8 +409,8 @@ func contrastBackground(dark bool) style.Color {
 	return style.Hex("#ffffff")
 }
 
-// ThemeManager binds the global deziro-ui v0.8.0 theme context and manages
-// Light / Dark / System color modes alongside the two MIT surface themes
+// ThemeManager binds the global deziro-ui v0.8.1 theme context and manages
+// Light / Dark / System color modes alongside the two official surface themes
 // (FlatWhite / 平白 and Liquid Glass / 液态玻璃).
 type ThemeManager struct {
 	mu              sync.RWMutex
@@ -417,9 +428,9 @@ type ThemeManager struct {
 	boundCtx        *mygoui.Context
 }
 
-// NewThemeManager initializes a deziro-ui v0.8.0 ThemeManager with the
+// NewThemeManager initializes a deziro-ui v0.8.1 ThemeManager with the
 // requested initial color mode, system dark-mode preference, and default
-// FlatWhite (平白) MIT surface theme.
+// FlatWhite (平白) surface theme.
 func NewThemeManager(initial ThemeMode, systemDark bool) *ThemeManager {
 	if initial != ThemeLight && initial != ThemeDark && initial != ThemeSystem {
 		initial = ThemeSystem
@@ -652,7 +663,7 @@ func (tm *ThemeManager) ApplyContext(c *mygoui.Context) {
 	c.Root().Style(style.Background(style.Transparent))
 }
 
-// Theme returns the currently active MyGo *ui.Theme backed by deziro-ui v0.8.0 MIT tokens.
+// Theme returns the currently active MyGo *ui.Theme backed by deziro-ui v0.8.1 tokens.
 func (tm *ThemeManager) Theme() *mygoui.Theme {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
@@ -695,8 +706,8 @@ func (tm *ThemeManager) DynamicKit() controls.Kit {
 	return (controls.Kit{}).WithCompactControls()
 }
 
-// ButtonRadius returns the active deziro-ui button corner radius used by
-// ActionButtonPaint (8px for FlatWhite / 平白, 10px for Liquid Glass / 液态玻璃).
+// ButtonRadius returns the active deziro-ui v0.8.1 button corner radius used by
+// ActionButtonPaint (8px for both FlatWhite / 平白 and Liquid Glass / 液态玻璃).
 func (tm *ThemeManager) ButtonRadius(c *mygoui.Context) float32 {
 	if c != nil {
 		if th := tm.DynamicKit().Theme(c); th != nil && th.Radius > 0 {
@@ -709,14 +720,14 @@ func (tm *ThemeManager) ButtonRadius(c *mygoui.Context) float32 {
 	return 8
 }
 
-// Kit returns the active deziro-ui v0.8.0 controls.Kit compiled from the
-// selected MIT theme recipe (FlatWhite / 平白 or Liquid Glass / 液态玻璃).
+// Kit returns the active deziro-ui v0.8.1 controls.Kit compiled from the
+// selected theme recipe (FlatWhite / 平白 or Liquid Glass / 液态玻璃).
 func (tm *ThemeManager) Kit() controls.Kit {
 	return tm.activeVariant().kit
 }
 
 // ActionButtonPaint returns a reactive style.Attr delegating to the active
-// compiled MIT theme's ActionButtonPaint recipe so toolbar icon buttons update
+// compiled theme's ActionButtonPaint recipe so toolbar icon buttons update
 // their corner radius, glass fill, border, and active accent immediately on
 // SurfaceTheme or Light/Dark switches without unmounting.
 func (tm *ThemeManager) ActionButtonPaint(c *mygoui.Context, active func() bool) style.Attr {
@@ -727,25 +738,23 @@ func (tm *ThemeManager) ActionButtonPaint(c *mygoui.Context, active func() bool)
 	})
 }
 
-// PaintSurfaceCard applies the active MIT surface theme's floating card styling
-// (fill, border, concentric radius, optional frosted Liquid Glass material, and
-// elevation shadow) reactively to el without remounting its children.
+// PaintSurfaceCard applies the active surface theme's floating card styling
+// (fill, border, concentric radius, deziro-ui v0.8.1 desktop.Backdrop Liquid
+// Glass blur material, specular inset highlights, and elevation shadow)
+// reactively to el without remounting its children.
 func (tm *ThemeManager) PaintSurfaceCard(c *mygoui.Context, el mygoui.Element, shadow style.BoxShadow) mygoui.Element {
-	el.MaterialFunc(func() mygoui.Material {
-		dark := tm.darkSig.Get()
+	mygoui.Effect(func() {
+		_ = tm.darkSig.Get()
 		_ = tm.surfaceSig.Get()
-		v := tm.activeVariant()
-		if v.backdropBlur > 0 && v.blurStrength > 0 && v.cardFill.A < 255 {
-			return frostedMaterial{
-				blur:             v.backdropBlur,
-				strength:         v.blurStrength,
-				saturation:       v.saturation,
-				tint:             v.cardFill,
-				opaqueFallback:   v.opaqueFill,
-				contrastFallback: contrastBackground(dark),
-			}
+		if !el.Valid() {
+			return
 		}
-		return nil
+		v := tm.activeVariant()
+		if v.hasGlassBackdrop {
+			el.Material(v.backdrop)
+			return
+		}
+		el.Material(nil)
 	})
 	return el.Style(style.Dynamic(func() style.Attr {
 		dark := tm.darkSig.Get()
@@ -764,36 +773,37 @@ func (tm *ThemeManager) PaintSurfaceCard(c *mygoui.Context, el mygoui.Element, s
 			}
 		}
 		outerRadius := tm.ButtonRadius(c) + 6
+		shadows := make([]style.BoxShadow, 0, len(v.cardHighlights)+1)
+		shadows = append(shadows, v.cardHighlights...)
+		shadows = append(shadows, shadow)
 		return style.Of(
 			style.Background(fill),
 			style.TextColor(text),
 			style.Radius(outerRadius),
 			style.BorderWidth(1),
 			style.BorderColor(border),
-			style.Shadow(shadow),
+			style.Shadow(shadows),
 		)
 	}))
 }
 
-// PaintDialogSurface applies the active MIT surface theme's dialog/popover
-// recipe (fill, border, radius, and reactive Liquid Glass frosted backdrop) to
-// panel without unmounting open popovers when switching surface or color mode.
+// PaintDialogSurface applies the active surface theme's dialog/popover
+// recipe (fill, border, radius, authored shadows, and deziro-ui v0.8.1
+// desktop.Backdrop frosted Liquid Glass material) to panel without unmounting
+// open popovers when switching surface or color mode.
 func (tm *ThemeManager) PaintDialogSurface(c *mygoui.Context, panel mygoui.Element) mygoui.Element {
-	panel.MaterialFunc(func() mygoui.Material {
-		dark := tm.darkSig.Get()
+	mygoui.Effect(func() {
+		_ = tm.darkSig.Get()
 		_ = tm.surfaceSig.Get()
-		v := tm.activeVariant()
-		if v.backdropBlur > 0 && v.blurStrength > 0 && v.dialogFill.A < 255 {
-			return frostedMaterial{
-				blur:             v.backdropBlur,
-				strength:         v.blurStrength,
-				saturation:       v.saturation,
-				tint:             v.dialogFill,
-				opaqueFallback:   v.opaqueFill,
-				contrastFallback: contrastBackground(dark),
-			}
+		if !panel.Valid() {
+			return
 		}
-		return nil
+		v := tm.activeVariant()
+		if v.hasGlassBackdrop {
+			panel.Material(v.backdrop)
+			return
+		}
+		panel.Material(nil)
 	})
 	return panel.Style(style.Dynamic(func() style.Attr {
 		dark := tm.darkSig.Get()
@@ -808,7 +818,8 @@ func (tm *ThemeManager) PaintDialogSurface(c *mygoui.Context, panel mygoui.Eleme
 				fill = contrastBackground(dark)
 				border = v.uiTheme.Text
 			} else if prefs.ReduceTransparency {
-				fill = v.opaqueFill
+				overlay := v.kit.DesktopOverlay("dialog", v.dialogStyle, true)
+				fill = colorFromBytes(overlay.Fill, v.opaqueFill)
 			}
 		}
 		return style.Of(
@@ -817,22 +828,24 @@ func (tm *ThemeManager) PaintDialogSurface(c *mygoui.Context, panel mygoui.Eleme
 			style.Radius(v.dialogRadius),
 			style.BorderWidth(1),
 			style.BorderColor(border),
-			style.Shadow(style.BoxShadow{Y: 8, Blur: 24, Spread: -4, Color: style.RGBA(0, 0, 0, 0.22)}),
+			style.Shadow(v.dialogShadows),
 		)
 	}))
 }
 
-// DesktopStyles returns the MIT deziro-ui v0.8.0 desktop pattern suite derived
-// directly from the active compiled MIT recipe (FlatWhite or Liquid Glass).
+// DesktopStyles returns the deziro-ui v0.8.1 desktop pattern suite derived
+// directly from the active compiled recipe (FlatWhite or Liquid Glass).
+// In v0.8.1, desktop.FromRecipe automatically activates the full Native
+// desktop design for shipped FlatWhite ("macos") and Liquid Glass recipes.
 func (tm *ThemeManager) DesktopStyles() desktop.Styles {
 	mode := tm.ResolvedMode()
 	return desktop.FromRecipe(tm.Kit(), theme.Select(mode), desktop.Options{}, nil)
 }
 
-// FloatingPanelAppearance returns the deziro-ui floating panel appearance for
-// the active MIT surface theme.
+// FloatingPanelAppearance returns the deziro-ui v0.8.1 floating panel appearance
+// resolved from the active surface theme skin.
 func (tm *ThemeManager) FloatingPanelAppearance() theme.FloatingPanelAppearance {
-	return theme.FloatingPanelAppearance{}
+	return tm.activeVariant().floatingPanel
 }
 
 // ToolbarPattern returns a deziro-ui patterns.Toolbar configured for the active

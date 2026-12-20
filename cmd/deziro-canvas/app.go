@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the application version (overridden via -ldflags in release builds).
-var Version = "0.0.3"
+var Version = "0.0.4"
 
 // Default global shortcut accelerators for toggling Pass-through <-> Draw Mode.
 var DefaultGlobalShortcuts = []string{
@@ -638,7 +638,7 @@ func (a *AppController) SetLocale(locale i18n.Locale) {
 	a.canvasCtrl.SetLocale(norm)
 }
 
-// SetSurfaceTheme switches the live deziro-ui v0.8.0 MIT surface theme
+// SetSurfaceTheme switches the live deziro-ui v0.8.1 surface theme
 // (FlatWhite / 平白 or Liquid Glass / 液态玻璃) across Toolbar, Settings,
 // Palette, ZoomBox, and inline text input while keeping the overlay root transparent.
 func (a *AppController) SetSurfaceTheme(surface uipkg.SurfaceTheme) {

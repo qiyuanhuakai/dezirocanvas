@@ -17,12 +17,18 @@ func TestThemeManagerModesAndSystemFollow(t *testing.T) {
 		t.Fatalf("initial state = (%v, dark=%v, resolved=%q), want (system, false, light)", tm.Mode(), tm.IsDark(), tm.ResolvedMode())
 	}
 
-	// Verify default MIT surface theme is FlatWhite (平白, "macos") with 8px button radius.
+	// Verify default surface theme is FlatWhite (平白, "macos") with v0.8.1 desktop recipe preset & 8px button radius.
 	if tm.Surface() != SurfaceFlatWhite || tm.Surface().RecipeID() != "macos" {
 		t.Fatalf("initial surface = (%v, recipe=%q), want (macos, macos)", tm.Surface(), tm.Surface().RecipeID())
 	}
+	if id, mode := tm.Kit().DesktopPreset(); id != "macos" || mode != "light" {
+		t.Fatalf("FlatWhite DesktopPreset() = (%q, %q), want (macos, light)", id, mode)
+	}
 	if r := tm.ButtonRadius(nil); r != 8 {
 		t.Fatalf("FlatWhite ButtonRadius(nil) = %v, want 8", r)
+	}
+	if v := tm.activeVariant(); v.hasGlassBackdrop || v.dialogRadius != 14 {
+		t.Fatalf("FlatWhite variant = (glass=%v, dialogRadius=%v), want (false, 14)", v.hasGlassBackdrop, v.dialogRadius)
 	}
 
 	// Verify localized SurfaceTheme labels across all 3 locales and normalization.
@@ -47,13 +53,21 @@ func TestThemeManagerModesAndSystemFollow(t *testing.T) {
 		surfaceEvents = append(surfaceEvents, s)
 	})
 
-	// Switch live to Liquid Glass (液态玻璃, "liquid-glass") -> 10px button radius & updated tokens.
+	// Switch live to Liquid Glass (液态玻璃, "liquid-glass") -> v0.8.1 automatic desktop recipe preset,
+	// 8px window button radius (per desktoprecipe.Design.Window), 16px dialog radius, and desktop.Backdrop blur.
 	tm.SetSurface(SurfaceLiquidGlass)
 	if tm.Surface() != SurfaceLiquidGlass || tm.SurfaceSignal().Peek() != SurfaceLiquidGlass {
 		t.Fatalf("after SetSurface(LiquidGlass): surface=%v sig=%v", tm.Surface(), tm.SurfaceSignal().Peek())
 	}
-	if r := tm.ButtonRadius(nil); r != 10 {
-		t.Fatalf("Liquid Glass ButtonRadius(nil) = %v, want 10", r)
+	if id, mode := tm.Kit().DesktopPreset(); id != "liquid-glass" || mode != "light" {
+		t.Fatalf("Liquid Glass DesktopPreset() = (%q, %q), want (liquid-glass, light)", id, mode)
+	}
+	if r := tm.ButtonRadius(nil); r != 8 {
+		t.Fatalf("Liquid Glass ButtonRadius(nil) = %v, want 8", r)
+	}
+	if v := tm.activeVariant(); !v.hasGlassBackdrop || v.dialogRadius != 16 || len(v.cardHighlights) == 0 {
+		t.Fatalf("Liquid Glass variant = (glass=%v, dialogRadius=%v, highlights=%d), want (true, 16, >0)",
+			v.hasGlassBackdrop, v.dialogRadius, len(v.cardHighlights))
 	}
 	if len(surfaceEvents) != 1 || surfaceEvents[0] != SurfaceLiquidGlass {
 		t.Fatalf("expected 1 OnSurfaceChange(liquid-glass), got %v", surfaceEvents)
@@ -140,17 +154,28 @@ func TestThemeManagerModesAndSystemFollow(t *testing.T) {
 		t.Fatal("expected non-nil deziro-ui patterns in dark mode")
 	}
 
-	// Verify Liquid Glass dark & light tokens also differ from FlatWhite and produce non-nil patterns.
+	// Verify Liquid Glass dark & light tokens also differ from FlatWhite and produce non-nil patterns
+	// backed by v0.8.1's automatic desktoprecipe.Design.Window palette (8px radius, opaque host surface/border).
 	tm.SetSurface(SurfaceLiquidGlass)
 	tm.SetMode(ThemeLight)
 	lgLight := tm.Tokens()
+	if id, mode := tm.Kit().DesktopPreset(); id != "liquid-glass" || mode != "light" {
+		t.Fatalf("Liquid Glass light DesktopPreset() = (%q, %q), want (liquid-glass, light)", id, mode)
+	}
 	tm.SetMode(ThemeDark)
 	lgDark := tm.Tokens()
-	if lgLight.Background == lgDark.Background || lgLight.Radius != 10 || lgDark.Radius != 10 {
+	if id, mode := tm.Kit().DesktopPreset(); id != "liquid-glass" || mode != "dark" {
+		t.Fatalf("Liquid Glass dark DesktopPreset() = (%q, %q), want (liquid-glass, dark)", id, mode)
+	}
+	if lgLight.Background == lgDark.Background || lgLight.Radius != 8 || lgDark.Radius != 8 {
 		t.Fatalf("unexpected Liquid Glass tokens: light=%+v dark=%+v", lgLight, lgDark)
 	}
-	if lgDark.Background == darkTokens.Background {
-		t.Fatalf("expected Liquid Glass dark background %q to differ from FlatWhite %q", lgDark.Background, darkTokens.Background)
+	if lgDark.Background == darkTokens.Background || lgDark.Border == darkTokens.Border {
+		t.Fatalf("expected Liquid Glass dark palette (%q, %q) to differ from FlatWhite (%q, %q)",
+			lgDark.Background, lgDark.Border, darkTokens.Background, darkTokens.Border)
+	}
+	if tm.FloatingPanelAppearance().Square || tm.FloatingPanelAppearance().BackdropTintPower != 1 {
+		t.Fatalf("unexpected FloatingPanelAppearance: %+v", tm.FloatingPanelAppearance())
 	}
 	if tm.ToolbarPattern() == nil || tm.FormPattern() == nil || tm.InputsPattern() == nil {
 		t.Fatal("expected non-nil deziro-ui patterns in Liquid Glass dark mode")

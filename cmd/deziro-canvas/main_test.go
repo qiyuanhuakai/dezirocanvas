@@ -803,6 +803,10 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 }
 
 func TestParseFlags(t *testing.T) {
+	if Version != "0.0.4" {
+		t.Fatalf("default Version = %q, want %q", Version, "0.0.4")
+	}
+
 	// Default: Draw Mode (startInPassThrough == false).
 	def, err := parseFlags(nil)
 	if err != nil {
@@ -1358,7 +1362,7 @@ func TestTransparentOverlayBackdropLightAndDark(t *testing.T) {
 	app.applyThemeMode(uipkg.ThemeLight)
 	checkTransparent("Light+PassThrough")
 
-	// 4. Switch between both deziro-ui v0.8.0 MIT surface themes (平白 / 液态玻璃)
+	// 4. Switch between both deziro-ui v0.8.1 surface themes (平白 / 液态玻璃)
 	// in both Light and Dark modes: overlay root MUST stay strictly transparent (A == 0),
 	// and canvas / ZoomBox MUST stay in sync with the active surface recipe ID.
 	app.SetMode(ink.ToolPen)

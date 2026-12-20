@@ -374,12 +374,6 @@ func (c *Controller) mountTextInputOverlay(ctx *ui.Context) ui.Element {
 						_, top := computePos(c.textAnchorSig.Get())
 						return style.Top(top)
 					}),
-					style.Shadow(style.BoxShadow{
-						Y:      8,
-						Blur:   22,
-						Spread: -4,
-						Color:  style.RGBA(0, 0, 0, 0.24),
-					}),
 				).
 				Children(func() {
 					buildFloatingSurfaceCard(ctx, c.surfaceSig, resolveDark, 10, 8).Children(func() {

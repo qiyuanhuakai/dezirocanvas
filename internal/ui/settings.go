@@ -547,9 +547,9 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 							_ = sp.theme.DarkSignal().Get()
 							_ = sp.theme.SurfaceSignal().Get()
 							if sp.state.TouchpadAvailable.Get() {
-								patterns.StatusBadge(str.TouchpadActiveBadge, true)
+								form.StatusActions(str.TouchpadActiveBadge, true, nil)
 							} else {
-								patterns.StatusBadge(str.TouchpadUnavailableBadge, false)
+								form.StatusActions(str.TouchpadUnavailableBadge, false, nil)
 							}
 						})
 					})

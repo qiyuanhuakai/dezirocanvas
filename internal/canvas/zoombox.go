@@ -389,7 +389,7 @@ func (z *ZoomBox) LocaleSignal() *ui.Signal[i18n.Locale] {
 	return z.localeSig
 }
 
-// SurfaceTheme returns the active deziro-ui v0.8.0 MIT surface theme ID.
+// SurfaceTheme returns the active deziro-ui v0.8.1 surface theme ID.
 func (z *ZoomBox) SurfaceTheme() string {
 	z.sigMu.Lock()
 	sig := z.surfaceSig
@@ -1211,12 +1211,6 @@ func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 			ui.Box().
 				Style(
 					style.Width(cardW),
-					style.Shadow(style.BoxShadow{
-						Y:      10,
-						Blur:   28,
-						Spread: -4,
-						Color:  style.RGBA(0, 0, 0, 0.28),
-					}),
 				).
 				Children(func() {
 					buildFloatingSurfaceCard(ctx, z.surfaceSig, resolveDark, 12, 10).Children(func() {
