@@ -10,7 +10,7 @@
 - **输入解耦——键盘落笔（Hold-to-Draw）与零跳变落笔降速（Sniper Button）**：支持左手按住 `Space` 或 `Z` 落笔、右手完全放松移动鼠标，消除“食指死按鼠标左键”带来的僵硬与微颤；键盘落笔期间默认启用**动态软件低 DPI 降速**（默认 `0.50×`，可在设置中调节 `0.40×–1.00×` 或开关），Windows 下抬笔时通过纯 Go Win32 `ClientToScreen` + `SetCursorPos` 将系统光标精确无缝对齐到虚拟笔尖位置（非 Windows 平台平滑消解偏移），彻底消除松键跳变；书写时隐藏系统箭头，仅以极简 GPU SDF 笔尖准星精准跟手，同时兼容传统鼠标左键落笔。
 - **中文一笔连写 + 自动游丝（Chinese Cursive Ligature Mode）**：可在笔迹与手感设置中一键开启**连写模式**（默认关闭，不干扰英文与图形绘制）。内置 4 层纯 Go 零分配运动学状态机（延迟回溯 + 动态字高/25px 长度门控保护短钩与短提、120° 折返/停顿 + 弹道加速度脉冲检测、高低双阈值防抖滞回 + 3–4 帧平滑过渡、纯游丝永不硬断笔），高速提笔跳转自动回溯变为 `0.20×` 细度与 `0.25×` 透明度的行书游丝牵丝，动态层实时可视化、静态层变透明解析光栅烘焙与放大书写盒等比缩放（`1/倍率` 保留游丝分级）全链路一致，且开启时自动抑制停顿图形吸附避免误触。
 - **精密触控板绝对坐标数位板模式（Precision Touchpad Tablet Mode）**：纯 Go 零 CGO 接入 Windows Raw Input HID 精密触控板（`0x0D/0x05`），将触控板 1:1 绝对坐标等比映射至**局部放大书写盒**（打开时优先，关闭时自动回退至主画布）或**整屏画布**，内置单指锁定与多指/手掌防误触过滤，可选落笔期间安全拦截系统鼠标移动（带 `80ms` 超时自动放行与退出/穿透自动暂停保护），让笔记本触控板秒变手写数位板。
-- **拟真手写体速打（Realistic Handwritten Text Quick-Type）**：按 `T` 或点击工具条 `T` 按钮进入手写体速打模式，点击画布任意位置弹出原生中文 IME（Windows IMM32 拼音候选框跟随）内联输入框，内置商用免费开源手写字体 **龙藏体（Long Cang，Google Fonts，SIL OFL 1.1）**（支持 GB2312 汉字、ASCII/数字/标点及世界语全 12 个变音字母原生组合），采用 5 层确定性有机手写合成算法（行级基线波形起伏 + 逐字偏移、`-3.5°` 自然斜体 + 腕角漂移与 `±4.5°` 逐字倾角、独立 X/Y 比例微变、有机字距节奏与 3 谐波 2D 轮廓手颤微变，连写相同汉字亦笔笔各异），以 NonZero 绕数解析光栅渲染无穿插孔洞，按 `Enter` 直接落笔烘焙为矢量白板批注（支持撤销/重做与整笔橡皮擦一键擦除）。
+- **拟真手写体 / 清晰打印体双风格速打（Handwriting & Print Text Quick-Type）**：按 `T` 或点击工具条 `T` 按钮进入文字速打模式，点击画布任意位置弹出原生中文 IME（Windows IMM32 拼音候选框跟随）内联输入框，支持在输入栏或手感设置中实时一键切换**手写体**与**打印体**并即时刷新画布预览。内置双款商用免费开源字体（均基于 **SIL OFL 1.1**）：**龙藏体（Long Cang）**提供 5 层确定性有机手写合成（行级基线波形起伏 + 逐字偏移、`-3.5°` 自然斜体 + 腕角漂移与 `±4.5°` 逐字倾角、独立 X/Y 比例微变、有机字距节奏与 3 谐波 2D 轮廓手颤微变，连写相同汉字亦笔笔各异），**Noto Sans SC（思源黑体静态版）**提供横平竖直、零抖动、零倾角的锐利打印体排版；两者均支持简体中文、ASCII/数字/标点及世界语全 12 个变音字母（`ĈĜĤĴŜŬ ĉĝĥĵŝŭ`），以 NonZero 绕数解析光栅渲染无穿插孔洞，按 `Enter` 直接落笔烘焙为矢量白板批注（支持撤销/重做与整笔橡皮擦一键擦除）。
 - **弹簧-质量-阻尼物理模型（Spring-Mass-Damper）+ 65° 汉字折角保护**：采用 `4ms` 固定步长隐式欧拉物理阻尼模型模拟纸面阻尼惯性，消除慢速发粘与快速失控；当检测到方向夹角突变（`≥ 65°`）或顿笔低速时瞬间清零速度并锁定拐点，让汉字横折、竖钩保持锋利干脆。
 - **1 帧瞬态运动预测（1-Frame Prediction）与抬笔自动美化（Post-Stroke Beautify）**：书写过程中在动态层追加 `12ms` 瞬态笔尖预测（不污染真实采样点），显著降低体感延迟；抬笔瞬间对未触发几何吸附的笔画执行保角 Douglas-Peucker + 向心 Catmull-Rom 悄悄美化（最大偏差严格 `≤ 1.5px`），消除微抖同时完整保留折角。
 - **汉字优化的虚拟笔锋建模（`perfect-freehand`）**：默认笔宽调优为清爽自然的 `3.5px`、温和压感系数 `0.25`（可在设置中于 `0.0–0.8` 间调节）；对帧间隔 `dt` 做 `[4ms, 50ms]` 钳位、速度 EMA 平滑与半径单步变化限幅，并将钢笔宽度变化收窄至 `0.75×–1.15×`，彻底告别“糖葫芦”式粗细跳变；提供钢笔、荧光笔、激光笔与整笔橡皮擦。
@@ -57,7 +57,7 @@ DeziroCanvas/
 │   │   ├── filter.go        # 兼容保留的 One Euro Filter
 │   │   ├── freehand.go      # 汉字调优变宽笔锋与变透明游丝多段轮廓生成（dt 钳位 + EMA 平滑 + 0.75×–1.15× 宽度范围）
 │   │   └── snap.go          # 450ms 停顿几何吸附识别（直线/箭头/矩形/椭圆）
-│   ├── handwrite/           # 拟真手写体速打引擎（内嵌 Long Cang OFL 字体、贝塞尔轮廓提取与 5 层有机手写合成）
+│   ├── handwrite/           # 双风格速打引擎（内嵌 Long Cang 手写体 + Noto Sans SC 静态打印体，均 SIL OFL 1.1）
 │   ├── touchpad/            # 纯 Go Windows Raw Input HID 精密触控板绝对坐标数位板驱动与等比映射器
 │   ├── canvas/              # 双层渲染与交互
 │   │   ├── raster.go        # 物理 DPI 离屏预乘 RGBA 解析光栅化器（支持变透明游丝分段、NonZero / EvenOdd，无 MaskAtlas 限制）
@@ -132,3 +132,4 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ## 字体与开源致谢
 
 - 拟真手写体速打功能内嵌开源手写字体 **龙藏体（Long Cang）**（[googlefonts/longcang](https://github.com/googlefonts/longcang)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。
+- 清晰打印体速打功能内嵌开源无衬线静态字体 **Noto Sans SC（思源黑体简体中文）**（[notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL-NotoSansSC.txt](internal/handwrite/fonts/OFL-NotoSansSC.txt)。

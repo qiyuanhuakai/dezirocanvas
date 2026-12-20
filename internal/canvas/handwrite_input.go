@@ -25,7 +25,7 @@ const (
 	// MaxHandwriteFontSize is the maximum supported handwritten quick-type font size.
 	MaxHandwriteFontSize = 72.0
 
-	handwriteCardWidth  = 336.0
+	handwriteCardWidth  = 396.0
 	handwriteCardEstH   = 112.0
 	handwriteEdgeMargin = 12.0
 )
@@ -42,6 +42,7 @@ func ClampHandwriteFontSize(size float64) float64 {
 
 type textPreviewCacheKey struct {
 	text     string
+	style    handwrite.TextStyle
 	anchorX  float64
 	anchorY  float64
 	fontSize float64
@@ -66,6 +67,39 @@ func (c *Controller) SetHandwriteFontSize(size float64) {
 	c.handwriteFontSize = clamped
 	typing := c.textTyping
 	c.mu.Unlock()
+	if changed && typing {
+		c.requestRepaint(false, true)
+	}
+}
+
+// TextStyle returns the active quick-type typography style (StyleHandwriting or StylePrint).
+func (c *Controller) TextStyle() handwrite.TextStyle {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.textStyle
+}
+
+// SetTextStyle updates the quick-type typography style (StyleHandwriting or StylePrint),
+// refreshes any active live preview immediately, and notifies OnTextStyleChanged so
+// ToolbarState / Settings stay bidirectionally synced.
+func (c *Controller) SetTextStyle(st handwrite.TextStyle) {
+	norm := handwrite.NormalizeStyle(string(st))
+	c.mu.Lock()
+	changed := c.textStyle != norm
+	c.textStyle = norm
+	typing := c.textTyping
+	cb := c.onTextStyleChanged
+	c.mu.Unlock()
+
+	c.sigMu.Lock()
+	sig := c.textStyleSig
+	c.sigMu.Unlock()
+	if sig != nil {
+		sig.Set(norm)
+	}
+	if changed && cb != nil {
+		cb(norm)
+	}
 	if changed && typing {
 		c.requestRepaint(false, true)
 	}
@@ -164,6 +198,7 @@ func (c *Controller) CommitTextInput() bool {
 	}
 	anchor := c.textAnchor
 	fontSize := c.handwriteFontSize
+	textStyle := c.textStyle
 	seed := c.textSeed
 	color := c.color
 	now := c.nowLocked()
@@ -188,6 +223,10 @@ func (c *Controller) CommitTextInput() bool {
 	if strings.TrimSpace(content) != "" {
 		if eng, err := handwrite.DefaultEngine(); err == nil && eng != nil {
 			opts := handwrite.DefaultOptions()
+			if textStyle == handwrite.StylePrint {
+				opts = handwrite.PrintOptions()
+			}
+			opts.Style = textStyle
 			opts.FontSize = fontSize
 			opts.Seed = seed
 			if rt, err := eng.RenderText(content, anchor.X, anchor.Y, opts); err == nil && rt != nil {
@@ -398,9 +437,12 @@ func (c *Controller) mountTextInputOverlay(ctx *ui.Context) ui.Element {
 								AutoFocus().
 								Style(style.Width(style.Fill))
 
-							// Reactive localized hint & compact action buttons (sibling to TextArea).
+							// Reactive localized hint, live Handwriting/Print style switcher, and
+							// compact action buttons (sibling to TextArea so switching style never
+							// unmounts or interrupts IME composition).
 							ui.Dynamic(func() {
 								loc := c.localeSig.Get()
+								curStyle := handwrite.NormalizeStyle(string(c.textStyleSig.Get()))
 								str := i18n.For(loc)
 								curDark := resolveDark()
 								curMode := "light"
@@ -418,21 +460,56 @@ func (c *Controller) mountTextInputOverlay(ctx *ui.Context) ui.Element {
 										Style(
 											style.Width(style.Fill),
 											style.Align(style.Center),
-											style.Justify(style.End),
-											style.Gap(6),
+											style.Justify(style.SpaceBetween),
+											style.Gap(8),
 										).
 										Children(func() {
-											btnKit.Button(ctx, controls.ButtonOptions{
-												Label:   str.ZoomBoxCommitLabel,
-												Primary: true,
-											}).Key("handwrite-commit").OnClick(func() {
-												c.CommitTextInput()
-											})
-											btnKit.Button(ctx, controls.ButtonOptions{
-												Label: str.ZoomBoxCloseLabel,
-											}).Key("handwrite-cancel").OnClick(func() {
-												c.CancelTextInput()
-											})
+											// Live Handwriting / Print style switcher pills.
+											ui.Row().
+												Role(ui.RoleGroup).
+												Label(str.TextFontStyleLabel).
+												Style(style.Align(style.Center), style.Gap(4)).
+												Children(func() {
+													btnKit.Button(ctx, controls.ButtonOptions{
+														Label:   str.TextStyleHandwritingLabel,
+														Primary: curStyle == handwrite.StyleHandwriting,
+													}).
+														Key("handwrite-style-handwriting").
+														Role(ui.RoleToggleButton).
+														Checked(curStyle == handwrite.StyleHandwriting).
+														OnClick(func() {
+															c.SetTextStyle(handwrite.StyleHandwriting)
+															area.Focus()
+														})
+													btnKit.Button(ctx, controls.ButtonOptions{
+														Label:   str.TextStylePrintLabel,
+														Primary: curStyle == handwrite.StylePrint,
+													}).
+														Key("handwrite-style-print").
+														Role(ui.RoleToggleButton).
+														Checked(curStyle == handwrite.StylePrint).
+														OnClick(func() {
+															c.SetTextStyle(handwrite.StylePrint)
+															area.Focus()
+														})
+												})
+
+											// Commit / Cancel action buttons.
+											ui.Row().
+												Style(style.Align(style.Center), style.Gap(6)).
+												Children(func() {
+													btnKit.Button(ctx, controls.ButtonOptions{
+														Label:   str.ZoomBoxCommitLabel,
+														Primary: true,
+													}).Key("handwrite-commit").OnClick(func() {
+														c.CommitTextInput()
+													})
+													btnKit.Button(ctx, controls.ButtonOptions{
+														Label: str.ZoomBoxCloseLabel,
+													}).Key("handwrite-cancel").OnClick(func() {
+														c.CancelTextInput()
+													})
+												})
 										})
 								})
 							})
@@ -451,6 +528,7 @@ func (c *Controller) drawHandwritePreview(p *ui.Painter, scale float64) {
 	typing := c.textTyping
 	anchor := c.textAnchor
 	fontSize := c.handwriteFontSize
+	textStyle := c.textStyle
 	color := c.color
 	seed := c.textSeed
 	c.mu.Unlock()
@@ -477,6 +555,7 @@ func (c *Controller) drawHandwritePreview(p *ui.Painter, scale float64) {
 
 	key := textPreviewCacheKey{
 		text:     content,
+		style:    textStyle,
 		anchorX:  anchor.X,
 		anchorY:  anchor.Y,
 		fontSize: fontSize,
@@ -493,6 +572,10 @@ func (c *Controller) drawHandwritePreview(p *ui.Painter, scale float64) {
 			return
 		}
 		opts := handwrite.DefaultOptions()
+		if textStyle == handwrite.StylePrint {
+			opts = handwrite.PrintOptions()
+		}
+		opts.Style = textStyle
 		opts.FontSize = fontSize
 		opts.Seed = seed
 		rt, err := eng.RenderText(content, anchor.X, anchor.Y, opts)

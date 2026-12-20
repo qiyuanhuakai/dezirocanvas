@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
@@ -111,6 +112,10 @@ type Config struct {
 	// (<= 0 defaults to DefaultHandwriteFontSize = 32.0, clamped [16, 72]).
 	HandwriteFontSize float64
 
+	// TextStyle selects the quick-type typography style (StyleHandwriting or StylePrint).
+	// Empty defaults to handwrite.StyleHandwriting.
+	TextStyle handwrite.TextStyle
+
 	// Locale optionally shares the reactive UI locale signal with Toolbar/Settings
 	// so ZoomBox UI strings update live across zh-CN / en / eo.
 	Locale *ui.Signal[i18n.Locale]
@@ -134,6 +139,10 @@ type Config struct {
 	// OnTextInputEnded optionally notifies the host window when the inline handwritten
 	// quick-type input commits or cancels (e.g. to restore focus or refresh toolbar state).
 	OnTextInputEnded func()
+
+	// OnTextStyleChanged optionally notifies the host/toolbar whenever the active
+	// quick-type typography style changes (e.g. toggled live from the inline text bar).
+	OnTextStyleChanged func(handwrite.TextStyle)
 }
 
 // Controller manages the dual-layer GPU rendering pipeline (Static Layer offscreen
@@ -162,6 +171,7 @@ type Controller struct {
 	snapCfg           ink.SnapConfig
 	eraserRadius      float64
 	handwriteFontSize float64
+	textStyle         handwrite.TextStyle
 	whiteboardMode    bool
 
 	// Live handwritten quick-type state (ToolText).
@@ -223,6 +233,7 @@ type Controller struct {
 	textTypingSig   *ui.Signal[bool]
 	textContentSig  *ui.Signal[string]
 	textAnchorSig   *ui.Signal[ink.Vec2]
+	textStyleSig    *ui.Signal[handwrite.TextStyle]
 	localeSig       *ui.Signal[i18n.Locale]
 	snapTimerCancel func()
 	snapTimerGen    uint64
@@ -239,6 +250,7 @@ type Controller struct {
 	onModeChanged      func(ink.ToolMode)
 	onCursorWarp       func(canvasX, canvasY float64) bool
 	onTextInputEnded   func()
+	onTextStyleChanged func(handwrite.TextStyle)
 }
 
 // NewController creates a new dual-layer canvas Controller with its integrated ZoomBox.
@@ -297,6 +309,7 @@ func NewController(cfg Config) *Controller {
 		eraserRadius = DefaultEraserRadius
 	}
 	handwriteFontSize := ClampHandwriteFontSize(cfg.HandwriteFontSize)
+	textStyle := handwrite.NormalizeStyle(string(cfg.TextStyle))
 
 	snapCfg := ink.DefaultSnapConfig()
 	if cfg.SnapDwellDuration > 0 {
@@ -342,6 +355,7 @@ func NewController(cfg Config) *Controller {
 		snapCfg:            snapCfg,
 		eraserRadius:       eraserRadius,
 		handwriteFontSize:  handwriteFontSize,
+		textStyle:          textStyle,
 		whiteboardMode:     cfg.WhiteboardMode,
 		touchpadFilter:     touchpad.NewFilterSingleFinger(),
 		staticDirty:        true,
@@ -354,6 +368,7 @@ func NewController(cfg Config) *Controller {
 		textTypingSig:      ui.NewSignal(false),
 		textContentSig:     ui.NewSignal(""),
 		textAnchorSig:      ui.NewSignal(ink.Vec2{}),
+		textStyleSig:       ui.NewSignal(textStyle),
 		localeSig:          localeSig,
 		isDark:             cfg.IsDark,
 		onDrawingChanged:   cfg.OnDrawingChanged,
@@ -364,6 +379,7 @@ func NewController(cfg Config) *Controller {
 		onModeChanged:      cfg.OnModeChanged,
 		onCursorWarp:       cfg.OnCursorWarp,
 		onTextInputEnded:   cfg.OnTextInputEnded,
+		onTextStyleChanged: cfg.OnTextStyleChanged,
 	}
 
 	c.zoom = NewZoomBox(ZoomBoxConfig{

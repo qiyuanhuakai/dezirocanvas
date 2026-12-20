@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
@@ -1131,5 +1132,155 @@ func TestMountedWhiteboardBackdropLightDarkStrokesAndPassThrough(t *testing.T) {
 		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
 			t.Fatalf("disabled whiteboard pixel (%d,%d) = %v, want A==0", pt[0], pt[1], c)
 		}
+	}
+}
+
+func TestMountedTextStyleSwitchHandwritingAndPrintCommitUndoErase(t *testing.T) {
+	var styleChanges []handwrite.TextStyle
+	locSig := ui.NewSignal(i18n.LocaleEn)
+
+	ctrl := NewController(Config{
+		Mode:              ink.ToolText,
+		Color:             ink.RGB(0xE6, 0x39, 0x46),
+		HandwriteFontSize: 40.0,
+		Locale:            locSig,
+		OnTextStyleChanged: func(st handwrite.TextStyle) {
+			styleChanges = append(styleChanges, st)
+		},
+	})
+	if ctrl.TextStyle() != handwrite.StyleHandwriting {
+		t.Fatalf("default TextStyle() = %q, want %q", ctrl.TextStyle(), handwrite.StyleHandwriting)
+	}
+
+	tester := ui.NewTester(func() {
+		ui.Current().Root().Style(style.Background(style.Transparent))
+		ctrl.Mount(ui.Current())
+	}, 900, 600)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Open inline text overlay at (120, 120) and type repeated chars "好好".
+	ctrl.BeginTextInput(120, 120)
+	ctrl.SetTextInputContent("好好")
+	tester.Frame()
+
+	hwPreviewReds := countRedPixels(tester.Image(), 100, 100, 320, 200)
+	if hwPreviewReds == 0 {
+		t.Fatal("expected live Handwriting preview to render red pixels")
+	}
+	hwKey := ctrl.textPreviewKey
+	if hwKey.style != handwrite.StyleHandwriting {
+		t.Fatalf("expected preview cache key style=%q, got %q", handwrite.StyleHandwriting, hwKey.style)
+	}
+
+	// 2. Click "Print" pill right in the floating inline text overlay -> live preview switches
+	//    to StylePrint immediately while keeping inline typing active!
+	if err := tester.Click("Print"); err != nil {
+		t.Fatalf("Click(Print) on inline text overlay failed: %v", err)
+	}
+	tester.Frame()
+	if !ctrl.IsTypingText() {
+		t.Fatal("clicking Print style pill must keep inline text input open")
+	}
+	if ctrl.TextStyle() != handwrite.StylePrint {
+		t.Fatalf("expected TextStyle() == %q after clicking Print pill, got %q", handwrite.StylePrint, ctrl.TextStyle())
+	}
+	if len(styleChanges) != 1 || styleChanges[0] != handwrite.StylePrint {
+		t.Fatalf("expected OnTextStyleChanged([print]), got %v", styleChanges)
+	}
+	printKey := ctrl.textPreviewKey
+	if printKey.style != handwrite.StylePrint {
+		t.Fatalf("expected preview cache key updated to %q, got %q", handwrite.StylePrint, printKey.style)
+	}
+	printPreviewReds := countRedPixels(tester.Image(), 100, 100, 320, 200)
+	if printPreviewReds == 0 {
+		t.Fatal("expected live Print preview to render red pixels")
+	}
+
+	// 3. Commit Print text -> bakes NonZero RGBA pixels to Static Layer with exact Print contours (0 jitter).
+	if !ctrl.CommitTextInput() {
+		t.Fatal("expected CommitTextInput() to succeed for StylePrint")
+	}
+	tester.Frame()
+	strokes := ctrl.Document().Strokes()
+	if len(strokes) != 1 || strokes[0].Style.Mode != ink.ToolText {
+		t.Fatalf("expected 1 committed ToolText stroke, got %d", len(strokes))
+	}
+	printStroke := strokes[0]
+
+	// Verify committed Print stroke matches StylePrint rendering directly (strictly 0 jitter).
+	eng, err := handwrite.DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine failed: %v", err)
+	}
+	expectedOpts := handwrite.PrintOptions()
+	expectedOpts.FontSize = 40.0
+	expectedOpts.Seed = printStroke.Text.Seed
+	expectedRT, err := eng.RenderText("好好", printStroke.Text.AnchorX, printStroke.Text.AnchorY, expectedOpts)
+	if err != nil || len(expectedRT.Glyphs) != 2 {
+		t.Fatalf("expected 2 Print glyphs, err=%v", err)
+	}
+	if expectedRT.Glyphs[0].BaselineOffset != 0 || expectedRT.Glyphs[0].TiltDeg != 0 ||
+		expectedRT.Glyphs[1].BaselineOffset != 0 || expectedRT.Glyphs[1].TiltDeg != 0 {
+		t.Fatalf("expected 0 baseline/tilt jitter in StylePrint, got %+v", expectedRT.Glyphs)
+	}
+	if len(printStroke.Contours) != len(expectedRT.AllContours()) {
+		t.Fatalf("committed Print contour count %d != expected %d", len(printStroke.Contours), len(expectedRT.AllContours()))
+	}
+
+	bakedReds := countRedPixels(tester.Image(), 100, 100, 320, 200)
+	if bakedReds == 0 {
+		t.Fatal("expected committed StylePrint stroke to paint NonZero RGBA pixels on Static Layer")
+	}
+
+	// 4. Undo clears Static Layer pixels; Redo restores them; Whole-stroke Eraser erases Print stroke!
+	if !ctrl.Undo() {
+		t.Fatal("expected Undo() to revert committed Print text stroke")
+	}
+	tester.Frame()
+	if reds := countRedPixels(tester.Image(), 100, 100, 320, 200); reds != 0 {
+		t.Fatalf("expected 0 red pixels after Undo, got %d", reds)
+	}
+
+	if !ctrl.Redo() {
+		t.Fatal("expected Redo() to restore committed Print text stroke")
+	}
+	tester.Frame()
+	if reds := countRedPixels(tester.Image(), 100, 100, 320, 200); reds == 0 {
+		t.Fatal("expected red pixels restored after Redo")
+	}
+
+	// Whole-stroke erase at the center of the Print text bounding box.
+	cx := (printStroke.Bounds.MinX + printStroke.Bounds.MaxX) * 0.5
+	cy := (printStroke.Bounds.MinY + printStroke.Bounds.MaxY) * 0.5
+	ctrl.SetMode(ink.ToolEraser)
+	t0 := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+	ctrl.HandlePointerAt(ui.PointerPress, cx, cy, 0, t0)
+	ctrl.HandlePointerAt(ui.PointerRelease, cx, cy, 0, t0.Add(16*time.Millisecond))
+	tester.Frame()
+	if ctrl.Document().Count() != 0 {
+		t.Fatalf("expected ToolEraser to erase committed Print stroke, doc count=%d", ctrl.Document().Count())
+	}
+
+	// 5. Switch back to Handwriting via inline overlay pill and verify distinct contours vs Print!
+	ctrl.SetMode(ink.ToolText)
+	ctrl.BeginTextInput(120, 120)
+	ctrl.SetTextInputContent("好好")
+	tester.Frame()
+	if err := tester.Click("Handwriting"); err != nil {
+		t.Fatalf("Click(Handwriting) on inline text overlay failed: %v", err)
+	}
+	tester.Frame()
+	if ctrl.TextStyle() != handwrite.StyleHandwriting {
+		t.Fatalf("expected TextStyle() == %q after clicking Handwriting pill, got %q", handwrite.StyleHandwriting, ctrl.TextStyle())
+	}
+	if !ctrl.CommitTextInput() {
+		t.Fatal("expected CommitTextInput() to succeed for StyleHandwriting")
+	}
+	hwStroke := ctrl.Document().Strokes()[0]
+	if len(hwStroke.Contours) == len(printStroke.Contours) &&
+		math.Abs(hwStroke.Bounds.Width()-printStroke.Bounds.Width()) < 1e-6 &&
+		math.Abs(hwStroke.Bounds.Height()-printStroke.Bounds.Height()) < 1e-6 {
+		t.Fatal("expected StyleHandwriting and StylePrint to produce distinct contours/bounds")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/patterns"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
@@ -115,6 +116,7 @@ type ToolbarState struct {
 	ShapeSnapping         *mygoui.Signal[bool]
 	AutoDimWhileDrawing   *mygoui.Signal[bool]
 	HandwriteFontSize     *mygoui.Signal[float64]
+	TextStyle             *mygoui.Signal[string]
 	TouchpadEnabled       *mygoui.Signal[bool]
 	TouchpadAvailable     *mygoui.Signal[bool]
 	TouchpadTarget        *mygoui.Signal[string]
@@ -164,6 +166,7 @@ func NewToolbarState() *ToolbarState {
 		ShapeSnapping:         mygoui.NewSignal(true),
 		AutoDimWhileDrawing:   mygoui.NewSignal(true),
 		HandwriteFontSize:     mygoui.NewSignal(DefaultHandwriteFontSize),
+		TextStyle:             mygoui.NewSignal(string(handwrite.StyleHandwriting)),
 		TouchpadEnabled:       mygoui.NewSignal(false),
 		TouchpadAvailable:     mygoui.NewSignal(false),
 		TouchpadTarget:        mygoui.NewSignal(TouchpadTargetZoomBox),
@@ -332,6 +335,12 @@ func (s *ToolbarState) SetAutoDimWhileDrawing(enabled bool) {
 // [MinHandwriteFontSize, MaxHandwriteFontSize].
 func (s *ToolbarState) SetHandwriteFontSize(size float64) {
 	s.HandwriteFontSize.Set(ClampHandwriteFontSize(size))
+}
+
+// SetTextStyle updates the quick-type typography style ("handwriting" or "print"),
+// normalized via handwrite.NormalizeStyle.
+func (s *ToolbarState) SetTextStyle(style string) {
+	s.TextStyle.Set(string(handwrite.NormalizeStyle(style)))
 }
 
 // SetTouchpadEnabled toggles Precision Touchpad Absolute Tablet Mode.
@@ -520,6 +529,7 @@ type ToolbarCallbacks struct {
 	OnHoldKeyChange       func(key ink.HoldKey)
 	OnShapeSnappingChange         func(enabled bool)
 	OnHandwriteFontSizeChange     func(size float64)
+	OnTextStyleChange             func(style string)
 	OnTouchpadEnabledChange       func(enabled bool)
 	OnTouchpadTargetChange        func(target string)
 	OnTouchpadSuppressMouseChange func(suppress bool)

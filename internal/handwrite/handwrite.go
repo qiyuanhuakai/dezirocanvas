@@ -19,6 +19,35 @@ var embeddedFontTTF []byte
 //go:embed fonts/OFL.txt
 var embeddedFontLicense string
 
+//go:embed fonts/NotoSansSC-Regular.otf
+var embeddedPrintFontOTF []byte
+
+//go:embed fonts/OFL-NotoSansSC.txt
+var embeddedPrintFontLicense string
+
+// TextStyle selects the visual typography style rendered by Engine.RenderText.
+type TextStyle string
+
+const (
+	// StyleHandwriting renders organic handwritten outlines using the embedded
+	// Long Cang TrueType font (default when Style is empty).
+	StyleHandwriting TextStyle = "handwriting"
+	// StylePrint renders clean, straight typographic print outlines using the
+	// embedded Noto Sans SC static OpenType font.
+	StylePrint TextStyle = "print"
+)
+
+// NormalizeStyle canonicalizes raw into a supported TextStyle, defaulting to
+// StyleHandwriting for empty or unrecognized inputs.
+func NormalizeStyle(raw string) TextStyle {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(StylePrint):
+		return StylePrint
+	default:
+		return StyleHandwriting
+	}
+}
+
 const (
 	// DefaultFontSize is the default logical font size in canvas pixels.
 	DefaultFontSize = 32.0
@@ -33,8 +62,11 @@ const (
 	// rhythm jitter amplitude (±2.2 px at 32px, ~±7% of font size).
 	DefaultSpacingJitterPx = 2.2
 	// DefaultLineHeightRatio is the default line-advance multiplier relative
-	// to FontSize.
+	// to FontSize for StyleHandwriting.
 	DefaultLineHeightRatio = 1.38
+	// DefaultPrintLineHeightRatio is the balanced default line-advance
+	// multiplier relative to FontSize for StylePrint.
+	DefaultPrintLineHeightRatio = 1.32
 
 	defaultPenSlantDeg = -3.5
 	defaultTabSpaces   = 4
@@ -73,13 +105,19 @@ var esperantoDiacritics = map[rune]diacriticSpec{
 	'ŭ': {base: 'u', kind: diacriticBreve},
 }
 
-// Options controls sizing, line spacing, and organic handwriting synthesis.
+// Options controls sizing, line spacing, typography style, and organic
+// handwriting synthesis.
 //
-// Zero values use the package defaults (32px font, ±4.5px baseline flow/jitter,
-// ±4.5° tilt jitter with -3.5° natural slant, ±2.2px horizontal rhythm jitter,
-// 1.38 line height ratio). To explicitly disable a jitter axis, pass a negative
-// value (which clamps to 0).
+// Zero values use the package defaults (StyleHandwriting, 32px font, ±4.5px
+// baseline flow/jitter, ±4.5° tilt jitter with -3.5° natural slant, ±2.2px
+// horizontal rhythm jitter, 1.38 line height ratio). To explicitly disable a
+// jitter axis in StyleHandwriting, pass a negative value (which clamps to 0).
+//
+// When Style is StylePrint, all organic jitter/slant/scale/warp axes are
+// strictly disabled and LineHeightRatio defaults to DefaultPrintLineHeightRatio
+// (1.32).
 type Options struct {
+	Style            TextStyle
 	FontSize         float64
 	BaselineJitterPx float64
 	TiltJitterDeg    float64
@@ -88,9 +126,11 @@ type Options struct {
 	Seed             uint64
 }
 
-// DefaultOptions returns an Options value populated with package defaults.
+// DefaultOptions returns an Options value populated with package defaults
+// (StyleHandwriting).
 func DefaultOptions() Options {
 	return Options{
+		Style:            StyleHandwriting,
 		FontSize:         DefaultFontSize,
 		BaselineJitterPx: DefaultBaselineJitterPx,
 		TiltJitterDeg:    DefaultTiltJitterDeg,
@@ -100,10 +140,31 @@ func DefaultOptions() Options {
 	}
 }
 
+// PrintOptions returns an Options value populated with crisp typographic
+// defaults for StylePrint.
+func PrintOptions() Options {
+	return Options{
+		Style:           StylePrint,
+		FontSize:        DefaultFontSize,
+		LineHeightRatio: DefaultPrintLineHeightRatio,
+		Seed:            0,
+	}
+}
+
 func (o Options) normalized() Options {
 	out := o
+	out.Style = NormalizeStyle(string(out.Style))
 	if !isFinite(out.FontSize) || out.FontSize <= 0 {
 		out.FontSize = DefaultFontSize
+	}
+	if out.Style == StylePrint {
+		out.BaselineJitterPx = 0
+		out.TiltJitterDeg = 0
+		out.SpacingJitterPx = 0
+		if !isFinite(out.LineHeightRatio) || out.LineHeightRatio <= 0 || out.LineHeightRatio == DefaultLineHeightRatio {
+			out.LineHeightRatio = DefaultPrintLineHeightRatio
+		}
+		return out
 	}
 	if !isFinite(out.BaselineJitterPx) || out.BaselineJitterPx == 0 {
 		out.BaselineJitterPx = DefaultBaselineJitterPx
@@ -139,6 +200,7 @@ type GlyphOutline struct {
 // RenderedText is the deterministic vector-outline result of Engine.RenderText.
 type RenderedText struct {
 	Text       string
+	Style      TextStyle
 	AnchorX    float64
 	AnchorY    float64
 	FontSize   float64
@@ -181,14 +243,17 @@ func (r *RenderedText) FontName() string {
 	return r.fontName
 }
 
-// Engine renders Unicode text into organically synthesized handwritten vector
-// contours using an SFNT TrueType/OpenType font. Engine is safe for concurrent
-// use across goroutines.
+// Engine renders Unicode text into vector glyph contours using an SFNT
+// TrueType/OpenType font, supporting both organic handwriting synthesis
+// (StyleHandwriting) and clean straight print typography (StylePrint).
+// Engine is safe for concurrent use across goroutines.
 type Engine struct {
 	font              *sfnt.Font
 	fontName          string
 	license           string
 	latinOpticalScale float64
+	defaultStyle      TextStyle
+	isBuiltin         bool
 	bufPool           sync.Pool
 }
 
@@ -196,18 +261,61 @@ var (
 	defaultOnce   sync.Once
 	defaultEngine *Engine
 	defaultErr    error
+
+	printOnce   sync.Once
+	printEngine *Engine
+	printErr    error
 )
 
 // DefaultEngine returns the lazy-initialized singleton Engine backed by the
 // embedded SIL OFL 1.1 Long Cang authentic Chinese handwriting TrueType font.
+//
+// Calling DefaultEngine().RenderText with Options{Style: StylePrint}
+// automatically dispatches to the embedded Print font engine (Noto Sans SC),
+// so callers do not need to manage separate Engine instances.
 func DefaultEngine() (*Engine, error) {
 	defaultOnce.Do(func() {
 		defaultEngine, defaultErr = NewEngineFromTTF(embeddedFontTTF)
 		if defaultEngine != nil {
 			defaultEngine.license = embeddedFontLicense
+			defaultEngine.defaultStyle = StyleHandwriting
+			defaultEngine.isBuiltin = true
 		}
 	})
 	return defaultEngine, defaultErr
+}
+
+func defaultPrintEngine() (*Engine, error) {
+	printOnce.Do(func() {
+		printEngine, printErr = NewEngineFromTTF(embeddedPrintFontOTF)
+		if printEngine != nil {
+			printEngine.license = embeddedPrintFontLicense
+			printEngine.defaultStyle = StylePrint
+			printEngine.isBuiltin = true
+		}
+	})
+	return printEngine, printErr
+}
+
+// EngineForStyle returns the lazy-initialized singleton Engine for style:
+// StylePrint returns the embedded Noto Sans SC static OpenType font engine,
+// while StyleHandwriting (and empty/unknown values) returns DefaultEngine().
+func EngineForStyle(style TextStyle) (*Engine, error) {
+	if NormalizeStyle(string(style)) == StylePrint {
+		return defaultPrintEngine()
+	}
+	return DefaultEngine()
+}
+
+// FontNameForStyle returns the SFNT display name of the embedded font backing
+// the requested TextStyle (e.g. "Long Cang" for StyleHandwriting, "Noto Sans SC"
+// for StylePrint).
+func FontNameForStyle(style TextStyle) string {
+	eng, err := EngineForStyle(style)
+	if err != nil || eng == nil {
+		return ""
+	}
+	return eng.FontName()
 }
 
 // NewEngineFromTTF parses a TrueType/OpenType font byte slice into an Engine.
@@ -246,6 +354,7 @@ func NewEngineFromTTF(ttfData []byte) (*Engine, error) {
 		font:              f,
 		fontName:          strings.TrimSpace(name),
 		latinOpticalScale: latinScale,
+		defaultStyle:      StyleHandwriting,
 	}
 	e.bufPool.New = func() any {
 		return &sfnt.Buffer{}
@@ -324,14 +433,36 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 		anchorY = 0
 	}
 
+	effectiveStyle := e.defaultStyle
+	if effectiveStyle == "" {
+		effectiveStyle = StyleHandwriting
+	}
+	if strings.TrimSpace(string(opts.Style)) != "" {
+		effectiveStyle = NormalizeStyle(string(opts.Style))
+	}
+	if e.isBuiltin && effectiveStyle != e.defaultStyle {
+		target, err := EngineForStyle(effectiveStyle)
+		if err != nil {
+			return nil, err
+		}
+		opts.Style = effectiveStyle
+		return target.RenderText(text, anchorX, anchorY, opts)
+	}
+
+	opts.Style = effectiveStyle
 	cfg := opts.normalized()
+	isPrint := cfg.Style == StylePrint
+
 	ppem := fixed.Int26_6(math.Round(cfg.FontSize * 64.0))
 	if ppem <= 0 {
 		ppem = fixed.I(int(DefaultFontSize))
 	}
-	latinPPEM := fixed.Int26_6(math.Round(cfg.FontSize * e.latinOpticalScale * 64.0))
-	if latinPPEM <= 0 {
-		latinPPEM = ppem
+	latinPPEM := ppem
+	if !isPrint && e.latinOpticalScale != 1.0 {
+		latinPPEM = fixed.Int26_6(math.Round(cfg.FontSize * e.latinOpticalScale * 64.0))
+		if latinPPEM <= 0 {
+			latinPPEM = ppem
+		}
 	}
 
 	buf := e.getBuffer()
@@ -345,14 +476,22 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 	if !isFinite(ascent) || ascent <= 0 {
 		ascent = cfg.FontSize * 0.85
 	}
+	if isPrint && ascent > cfg.FontSize*0.96 {
+		// CJK OpenType fonts like Noto Sans SC declare generous hhea ascent
+		// (1.16em) for vertical ruby annotations; cap nominal top-anchor ascent
+		// to 0.96em (still comfortably above uppercase Esperanto accents) so
+		// print and handwriting blocks align cleanly at the same anchorY.
+		ascent = cfg.FontSize * 0.96
+	}
 	lineHeight := cfg.FontSize * cfg.LineHeightRatio
-	tol := flattenTolerance(cfg.FontSize)
+	tol := flattenToleranceForStyle(cfg.FontSize, cfg.Style)
 
 	// Determine whether organic stroke synthesis (scale variance, natural pen
-	// slant, and smooth 2D contour hand-tremor warp) is active. Passing negative
-	// values for all three jitter axes disables organic distortion cleanly.
+	// slant, and smooth 2D contour hand-tremor warp) is active. Print style
+	// strictly disables all organic distortion; in Handwriting style, passing
+	// negative values for all three jitter axes disables it cleanly.
 	organicIntensity := 0.0
-	if cfg.BaselineJitterPx > 0 || cfg.TiltJitterDeg > 0 || cfg.SpacingJitterPx > 0 {
+	if !isPrint && (cfg.BaselineJitterPx > 0 || cfg.TiltJitterDeg > 0 || cfg.SpacingJitterPx > 0) {
 		// Normalize intensity around default settings, clamped to [0.35, 1.25]
 		// so moderate custom jitter keeps realistic organic texture without
 		// turning wild.
@@ -367,7 +506,7 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 		maxEdge = cfg.FontSize * 0.14
 	}
 	penSlantShear := 0.0
-	if cfg.TiltJitterDeg > 0 {
+	if !isPrint && cfg.TiltJitterDeg > 0 {
 		penSlantShear = math.Tan(defaultPenSlantDeg * math.Pi / 180.0)
 	}
 
@@ -383,6 +522,7 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 
 	res := &RenderedText{
 		Text:      text,
+		Style:     cfg.Style,
 		AnchorX:   anchorX,
 		AnchorY:   anchorY,
 		FontSize:  cfg.FontSize,
@@ -428,7 +568,7 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 			isLatin := isLatinLike(r)
 			glyphPPEM := ppem
 			glyphFontSize := cfg.FontSize
-			if isLatin && e.latinOpticalScale != 1.0 {
+			if !isPrint && isLatin && e.latinOpticalScale != 1.0 {
 				glyphPPEM = latinPPEM
 				glyphFontSize = cfg.FontSize * e.latinOpticalScale
 			}
@@ -439,10 +579,48 @@ func (e *Engine) RenderText(text string, anchorX, anchorY float64, opts Options)
 				continue
 			}
 
-			if hasPrevGlyph && prevWasLatin == isLatin && baseGlyphIdx != 0 {
+			if hasPrevGlyph && prevWasLatin == isLatin && prevGlyph != 0 && baseGlyphIdx != 0 {
 				if kern, err := e.font.Kern(buf, prevGlyph, baseGlyphIdx, glyphPPEM, font.HintingNone); err == nil {
 					penX += fixedToFloat(kern)
 				}
+			}
+
+			if isPrint {
+				// Clean typographic print layout: zero baseline wave, zero
+				// tilt/slant, zero scale distortion, zero contour tremor.
+				if hasPrevGlyph && prevWasLatin != isLatin {
+					penX += cfg.FontSize * 0.06
+				}
+
+				if len(contours) > 0 {
+					bounds := translateContours(contours, penX, lineBaselineY)
+					res.Glyphs = append(res.Glyphs, GlyphOutline{
+						Rune:           r,
+						Contours:       contours,
+						BaselineOffset: 0,
+						TiltDeg:        0,
+						Bounds:         bounds,
+					})
+					if bounds[0] < overallMinX {
+						overallMinX = bounds[0]
+					}
+					if bounds[1] < overallMinY {
+						overallMinY = bounds[1]
+					}
+					if bounds[2] > overallMaxX {
+						overallMaxX = bounds[2]
+					}
+					if bounds[3] > overallMaxY {
+						overallMaxY = bounds[3]
+					}
+					hasBounds = true
+				}
+
+				penX += adv
+				prevGlyph = baseGlyphIdx
+				prevWasLatin = isLatin
+				hasPrevGlyph = true
+				continue
 			}
 
 			// Horizontal distance along the line in em units drives smooth
@@ -639,9 +817,13 @@ func (e *Engine) loadGlyphContours(
 		baseContours = stripTopDotContour(baseContours)
 	}
 
-	accentContours := e.loadDiacriticContours(buf, spec.kind, ppem, fontSize, tol, maxEdge)
+	accentContours := e.loadDiacriticContours(buf, spec.kind, unicode.IsUpper(spec.base), ppem, fontSize, tol, maxEdge)
 	if len(accentContours) > 0 {
 		gap := fontSize * 0.055
+		if !unicode.IsUpper(spec.base) && !spec.alignUpper && e.defaultStyle == StylePrint {
+			// Match Noto Sans SC's native lowercase circumflex optical clearance (as on 'û'/'â').
+			gap = fontSize * 0.075
+		}
 		baseContours = placeDiacriticAbove(baseContours, accentContours, gap, spec.alignUpper)
 	}
 	return baseContours, baseIdx, adv, true
@@ -650,19 +832,54 @@ func (e *Engine) loadGlyphContours(
 func (e *Engine) loadDiacriticContours(
 	buf *sfnt.Buffer,
 	kind diacriticKind,
+	upper bool,
 	ppem fixed.Int26_6,
 	fontSize float64,
 	tol, maxEdge float64,
 ) [][][2]float64 {
-	var candidates []rune
+	var standalone []rune
+	var donors []rune
+	var fallback []rune
 	switch kind {
 	case diacriticCircumflex:
-		candidates = []rune{'\u02C6', '^'}
+		standalone = []rune{'\u02C6'}
+		if upper {
+			donors = []rune{'Û', 'Ê', 'û', 'î'}
+		} else {
+			donors = []rune{'û', 'î', 'Û', 'Ê'}
+		}
+		fallback = []rune{'^'}
 	case diacriticBreve:
-		candidates = []rune{'\u02D8'}
+		standalone = []rune{'\u02D8'}
+		if upper {
+			donors = []rune{'Ŭ', 'ŭ'}
+		} else {
+			donors = []rune{'ŭ', 'Ŭ'}
+		}
 	}
-	for _, cr := range candidates {
-		gi, err := e.font.GlyphIndex(buf, cr)
+
+	tryStandalone := func(runes []rune) [][][2]float64 {
+		for _, cr := range runes {
+			gi, err := e.font.GlyphIndex(buf, cr)
+			if err != nil || gi == 0 {
+				continue
+			}
+			segs, err := e.font.LoadGlyph(buf, gi, ppem, nil)
+			if err != nil || len(segs) == 0 {
+				continue
+			}
+			if c := flattenSegmentsWithMaxEdge(segs, tol, maxEdge); len(c) > 0 {
+				return c
+			}
+		}
+		return nil
+	}
+
+	if c := tryStandalone(standalone); len(c) > 0 {
+		return c
+	}
+	for _, dr := range donors {
+		gi, err := e.font.GlyphIndex(buf, dr)
 		if err != nil || gi == 0 {
 			continue
 		}
@@ -670,9 +887,12 @@ func (e *Engine) loadDiacriticContours(
 		if err != nil || len(segs) == 0 {
 			continue
 		}
-		if c := flattenSegmentsWithMaxEdge(segs, tol, maxEdge); len(c) > 0 {
+		if c := extractTopDiacriticContour(flattenSegmentsWithMaxEdge(segs, tol, maxEdge)); len(c) > 0 {
 			return c
 		}
+	}
+	if c := tryStandalone(fallback); len(c) > 0 {
+		return c
 	}
 	if kind == diacriticBreve {
 		return [][][2]float64{

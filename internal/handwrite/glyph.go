@@ -32,6 +32,23 @@ func flattenTolerance(fontSize float64) float64 {
 	return tol
 }
 
+// flattenToleranceForStyle returns an adaptive Bézier flatness tolerance tailored
+// to the active TextStyle. StylePrint uses tighter curve subdivision so cubic
+// CFF sans-serif outlines stay razor-sharp at any DPI.
+func flattenToleranceForStyle(fontSize float64, style TextStyle) float64 {
+	if style == StylePrint {
+		tol := fontSize * 0.004
+		if tol < 0.08 {
+			return 0.08
+		}
+		if tol > 0.22 {
+			return 0.22
+		}
+		return tol
+	}
+	return flattenTolerance(fontSize)
+}
+
 // flattenSegments converts SFNT outline segments (MoveTo, LineTo, QuadTo,
 // CubeTo) into closed polygon contours with finite coordinates.
 //
@@ -330,6 +347,82 @@ func stripTopDotContour(contours [][][2]float64) [][][2]float64 {
 		}
 	}
 	return out
+}
+
+// extractTopDiacriticContour extracts the floating top diacritic contour from a
+// precomposed accented glyph (such as 'û' or 'Û') so fonts lacking standalone
+// U+02C6/U+02D8 glyphs can still compose Esperanto letters using their native
+// type-designed accent marks.
+func extractTopDiacriticContour(contours [][][2]float64) [][][2]float64 {
+	if len(contours) < 2 {
+		return nil
+	}
+	_, gMinY, _, gMaxY, ok := contoursBounds(contours)
+	if !ok {
+		return nil
+	}
+	totalH := gMaxY - gMinY
+	if totalH <= dedupEpsilon {
+		return nil
+	}
+	midY := gMinY + totalH*0.48
+
+	bestIdx := -1
+	bestMaxY := math.Inf(1)
+	for i, c := range contours {
+		_, cMinY, _, cMaxY, cok := contoursBounds([][][2]float64{c})
+		if !cok {
+			continue
+		}
+		if (cMaxY-cMinY) < totalH*0.45 && cMaxY < midY && cMaxY < bestMaxY {
+			bestMaxY = cMaxY
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	src := contours[bestIdx]
+	cp := make([][2]float64, len(src))
+	copy(cp, src)
+	return [][][2]float64{cp}
+}
+
+// translateContours translates every vertex in contours by (tx, ty) without
+// any organic warp, scale, shear, or tilt, returning the tight bounding box
+// [minX, minY, maxX, maxY].
+func translateContours(contours [][][2]float64, tx, ty float64) [4]float64 {
+	minX := math.Inf(1)
+	minY := math.Inf(1)
+	maxX := math.Inf(-1)
+	maxY := math.Inf(-1)
+	hasAny := false
+	for ci := range contours {
+		contour := contours[ci]
+		for pi := range contour {
+			x := contour[pi][0] + tx
+			y := contour[pi][1] + ty
+			contour[pi][0] = x
+			contour[pi][1] = y
+			if x < minX {
+				minX = x
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return [4]float64{}
+	}
+	return [4]float64{minX, minY, maxX, maxY}
 }
 
 // synthBreveContour builds a single closed, smooth, slightly tapered U-shaped

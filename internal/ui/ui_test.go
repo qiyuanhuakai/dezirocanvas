@@ -306,6 +306,17 @@ func TestToolbarStateDefaultsI18nOpacityStatusAndEdgeDocking(t *testing.T) {
 		t.Fatalf("SetHandwriteFontSize(99) = %v, want %v", st.HandwriteFontSize.Peek(), MaxHandwriteFontSize)
 	}
 	st.SetHandwriteFontSize(DefaultHandwriteFontSize)
+	if st.TextStyle.Peek() != "handwriting" {
+		t.Fatalf("default TextStyle = %q, want handwriting", st.TextStyle.Peek())
+	}
+	st.SetTextStyle("PRINT")
+	if st.TextStyle.Peek() != "print" {
+		t.Fatalf("SetTextStyle(PRINT) = %q, want print", st.TextStyle.Peek())
+	}
+	st.SetTextStyle("invalid-style")
+	if st.TextStyle.Peek() != "handwriting" {
+		t.Fatalf("SetTextStyle(invalid) = %q, want handwriting", st.TextStyle.Peek())
+	}
 	st.SetTouchpadTarget("canvas")
 	if st.TouchpadTarget.Peek() != TouchpadTargetCanvas {
 		t.Fatalf("SetTouchpadTarget(canvas) = %q, want %q", st.TouchpadTarget.Peek(), TouchpadTargetCanvas)
@@ -475,6 +486,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		holdKeyVals      []ink.HoldKey
 		snapVals         []bool
 		fontSizeChanges  []float64
+		textStyleVals    []string
 		tpEnabledVals    []bool
 		tpTargetVals     []string
 		tpSuppressVals   []bool
@@ -509,6 +521,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		OnHoldKeyChange:       func(k ink.HoldKey) { holdKeyVals = append(holdKeyVals, k) },
 		OnShapeSnappingChange:         func(v bool) { snapVals = append(snapVals, v) },
 		OnHandwriteFontSizeChange:     func(sz float64) { fontSizeChanges = append(fontSizeChanges, sz) },
+		OnTextStyleChange:             func(s string) { textStyleVals = append(textStyleVals, s) },
 		OnTouchpadEnabledChange:       func(v bool) { tpEnabledVals = append(tpEnabledVals, v) },
 		OnTouchpadTargetChange:        func(target string) { tpTargetVals = append(tpTargetVals, target) },
 		OnTouchpadSuppressMouseChange: func(v bool) { tpSuppressVals = append(tpSuppressVals, v) },
@@ -805,6 +818,20 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	view.Key(0, mygoui.KeyRight)
 	if st.HandwriteFontSize.Peek() <= DefaultHandwriteFontSize || len(fontSizeChanges) == 0 {
 		t.Fatalf("Handwrite Size slider did not step up: val=%v cb=%v", st.HandwriteFontSize.Peek(), fontSizeChanges)
+	}
+
+	// Text font style segmented choices (Handwriting / Print).
+	if err := clickSettings("Print"); err != nil {
+		t.Fatalf("Click(Print) in Settings: %v", err)
+	}
+	if st.TextStyle.Peek() != "print" || len(textStyleVals) != 1 || textStyleVals[0] != "print" {
+		t.Fatalf("TextStyle after Print = %q (cb=%v), want print", st.TextStyle.Peek(), textStyleVals)
+	}
+	if err := clickSettings("Handwriting"); err != nil {
+		t.Fatalf("Click(Handwriting) in Settings: %v", err)
+	}
+	if st.TextStyle.Peek() != "handwriting" || len(textStyleVals) != 2 || textStyleVals[1] != "handwriting" {
+		t.Fatalf("TextStyle after Handwriting = %q (cb=%v), want handwriting", st.TextStyle.Peek(), textStyleVals)
 	}
 
 	// Initially TouchpadAvailable=false: clicking Touchpad Tablet should be disabled.

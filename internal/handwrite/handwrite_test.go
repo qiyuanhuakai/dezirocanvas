@@ -569,3 +569,462 @@ func TestRasterizeNonZeroAndOptionalPreviewPNG(t *testing.T) {
 		t.Logf("Wrote visual verification preview PNG (%d ink px) to %s", inkPixels, outPath)
 	}
 }
+
+func TestNormalizeStyleAndDualStyleEngines(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want TextStyle
+	}{
+		{"", StyleHandwriting},
+		{"handwriting", StyleHandwriting},
+		{"  HANDWRITING ", StyleHandwriting},
+		{"print", StylePrint},
+		{"  Print  ", StylePrint},
+		{"PRINT", StylePrint},
+		{"unknown", StyleHandwriting},
+	}
+	for _, tc := range cases {
+		if got := NormalizeStyle(tc.raw); got != tc.want {
+			t.Errorf("NormalizeStyle(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	hwEng, err := EngineForStyle(StyleHandwriting)
+	if err != nil {
+		t.Fatalf("EngineForStyle(StyleHandwriting) error: %v", err)
+	}
+	defEng, err := DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine() error: %v", err)
+	}
+	if hwEng != defEng {
+		t.Fatal("EngineForStyle(StyleHandwriting) did not return DefaultEngine singleton")
+	}
+
+	prEng, err := EngineForStyle(StylePrint)
+	if err != nil {
+		t.Fatalf("EngineForStyle(StylePrint) error: %v", err)
+	}
+	if prEng == nil || prEng == hwEng {
+		t.Fatal("EngineForStyle(StylePrint) did not return distinct Print engine")
+	}
+	prEng2, err := EngineForStyle(StylePrint)
+	if err != nil || prEng2 != prEng {
+		t.Fatalf("EngineForStyle(StylePrint) did not return cached singleton: err=%v", err)
+	}
+
+	hwName := FontNameForStyle(StyleHandwriting)
+	prName := FontNameForStyle(StylePrint)
+	if hwName == "" || prName == "" || hwName == prName {
+		t.Fatalf("expected distinct non-empty font names, got handwriting=%q print=%q", hwName, prName)
+	}
+	t.Logf("Dual-style fonts: handwriting=%q (%d bytes), print=%q (%d bytes)",
+		hwName, len(embeddedFontTTF), prName, len(embeddedPrintFontOTF))
+
+	if !strings.Contains(hwEng.License(), "SIL OPEN FONT LICENSE Version 1.1") {
+		t.Fatalf("handwriting engine missing SIL OFL 1.1 license")
+	}
+	if !strings.Contains(prEng.License(), "SIL OPEN FONT LICENSE Version 1.1") {
+		t.Fatalf("print engine missing SIL OFL 1.1 license")
+	}
+	if hwEng.License() == prEng.License() {
+		t.Fatalf("expected distinct font license notices for handwriting vs print fonts")
+	}
+
+	// DefaultEngine().RenderText with Options{Style: StylePrint} must dispatch automatically.
+	rtPrintViaDefault, err := defEng.RenderText("打印体测试 Hello 123", 20, 30, Options{Style: StylePrint, FontSize: 36})
+	if err != nil {
+		t.Fatalf("DefaultEngine().RenderText(StylePrint) error: %v", err)
+	}
+	if rtPrintViaDefault.Style != StylePrint {
+		t.Errorf("RenderedText.Style = %q, want %q", rtPrintViaDefault.Style, StylePrint)
+	}
+	if rtPrintViaDefault.FontName() != prName {
+		t.Errorf("RenderedText.FontName() = %q, want %q", rtPrintViaDefault.FontName(), prName)
+	}
+
+	// DefaultEngine().RenderText with zero Options{} remains StyleHandwriting.
+	rtHW, err := defEng.RenderText("手写体测试", 20, 30, Options{})
+	if err != nil {
+		t.Fatalf("DefaultEngine().RenderText(default) error: %v", err)
+	}
+	if rtHW.Style != StyleHandwriting {
+		t.Errorf("RenderedText.Style = %q, want %q", rtHW.Style, StyleHandwriting)
+	}
+	if rtHW.FontName() != hwName {
+		t.Errorf("RenderedText.FontName() = %q, want %q", rtHW.FontName(), hwName)
+	}
+
+	// EngineForStyle(StylePrint).RenderText with empty Options{} stays StylePrint.
+	rtPrintDirect, err := prEng.RenderText("打印体直接调用", 20, 30, Options{})
+	if err != nil {
+		t.Fatalf("printEngine.RenderText(empty opts) error: %v", err)
+	}
+	if rtPrintDirect.Style != StylePrint || rtPrintDirect.FontName() != prName {
+		t.Errorf("printEngine empty opts got style=%q font=%q, want %q/%q",
+			rtPrintDirect.Style, rtPrintDirect.FontName(), StylePrint, prName)
+	}
+}
+
+func TestPrintStyleZeroJitterAndIdenticalRepeatedGlyphs(t *testing.T) {
+	eng, err := DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine() error: %v", err)
+	}
+
+	// Even when copied from DefaultOptions() (which has non-zero jitter values),
+	// StylePrint must enforce strictly zero jitter, tilt, scale, and tremor.
+	opts := DefaultOptions()
+	opts.Style = StylePrint
+	opts.FontSize = 44
+	opts.Seed = 2026
+
+	rt, err := eng.RenderText("好好哈哈测试测试 AA88", 40, 80, opts)
+	if err != nil {
+		t.Fatalf("RenderText(StylePrint) error: %v", err)
+	}
+	if rt.Style != StylePrint {
+		t.Fatalf("rt.Style = %q, want %q", rt.Style, StylePrint)
+	}
+	if len(rt.Glyphs) != 12 {
+		t.Fatalf("expected 12 visible glyphs, got %d", len(rt.Glyphs))
+	}
+
+	for i, g := range rt.Glyphs {
+		if g.BaselineOffset != 0 {
+			t.Errorf("glyph %d (%q) BaselineOffset = %v, want 0", i, g.Rune, g.BaselineOffset)
+		}
+		if g.TiltDeg != 0 {
+			t.Errorf("glyph %d (%q) TiltDeg = %v, want 0", i, g.Rune, g.TiltDeg)
+		}
+	}
+
+	// Repeated identical characters in StylePrint must have identical centered
+	// contours and identical vertical bounds (pure horizontal advance only).
+	pairs := [][2]int{{0, 1}, {2, 3}, {4, 6}, {5, 7}, {8, 9}, {10, 11}}
+	for _, p := range pairs {
+		gA, gB := rt.Glyphs[p[0]], rt.Glyphs[p[1]]
+		if gA.Rune != gB.Rune {
+			t.Fatalf("expected identical runes at %d and %d", p[0], p[1])
+		}
+		if math.Abs(gA.Bounds[1]-gB.Bounds[1]) > 1e-6 || math.Abs(gA.Bounds[3]-gB.Bounds[3]) > 1e-6 {
+			t.Errorf("repeated print glyph %q vertical bounds differed: %v vs %v", gA.Rune, gA.Bounds, gB.Bounds)
+		}
+		if len(gA.Contours) != len(gB.Contours) {
+			t.Fatalf("repeated print glyph %q contour count mismatch: %d vs %d", gA.Rune, len(gA.Contours), len(gB.Contours))
+		}
+		cxA := 0.5 * (gA.Bounds[0] + gA.Bounds[2])
+		cyA := 0.5 * (gA.Bounds[1] + gA.Bounds[3])
+		cxB := 0.5 * (gB.Bounds[0] + gB.Bounds[2])
+		cyB := 0.5 * (gB.Bounds[1] + gB.Bounds[3])
+
+		maxDelta := 0.0
+		for ci := range gA.Contours {
+			if len(gA.Contours[ci]) != len(gB.Contours[ci]) {
+				t.Fatalf("repeated print glyph %q contour %d vertex count mismatch: %d vs %d",
+					gA.Rune, ci, len(gA.Contours[ci]), len(gB.Contours[ci]))
+			}
+			for pi := range gA.Contours[ci] {
+				ax := gA.Contours[ci][pi][0] - cxA
+				ay := gA.Contours[ci][pi][1] - cyA
+				bx := gB.Contours[ci][pi][0] - cxB
+				by := gB.Contours[ci][pi][1] - cyB
+				d := math.Hypot(ax-bx, ay-by)
+				if d > maxDelta {
+					maxDelta = d
+				}
+			}
+		}
+		if maxDelta > 1e-6 {
+			t.Errorf("repeated print glyph %q (%d vs %d) centered contours not identical: maxDelta=%v",
+				gA.Rune, p[0], p[1], maxDelta)
+		}
+	}
+
+	// Different seeds in StylePrint must still yield bit-identical contours.
+	opts2 := opts
+	opts2.Seed = 999999
+	rt2, err := eng.RenderText("好好哈哈测试测试 AA88", 40, 80, opts2)
+	if err != nil {
+		t.Fatalf("second RenderText(StylePrint) error: %v", err)
+	}
+	if len(rt2.Glyphs) != len(rt.Glyphs) {
+		t.Fatalf("glyph count mismatch across seeds: %d vs %d", len(rt2.Glyphs), len(rt.Glyphs))
+	}
+	for i := range rt.Glyphs {
+		if rt.Glyphs[i].Bounds != rt2.Glyphs[i].Bounds {
+			t.Fatalf("StylePrint bounds changed with seed at glyph %d: %v vs %v", i, rt.Glyphs[i].Bounds, rt2.Glyphs[i].Bounds)
+		}
+	}
+
+	// Balanced 1.32x default print line height (even when derived from DefaultOptions()).
+	ml, err := eng.RenderText("第一行\n第二行", 10, 20, opts)
+	if err != nil {
+		t.Fatalf("multiline StylePrint error: %v", err)
+	}
+	wantNextY := 20.0 + 2.0*44.0*DefaultPrintLineHeightRatio
+	if math.Abs(ml.NextLineY-wantNextY) > 1e-6 {
+		t.Errorf("StylePrint default NextLineY = %v, want %v", ml.NextLineY, wantNextY)
+	}
+
+	// Explicit custom LineHeightRatio is respected in StylePrint.
+	customOpts := PrintOptions()
+	customOpts.FontSize = 40
+	customOpts.LineHeightRatio = 1.5
+	mlCustom, err := eng.RenderText("Line 1\nLine 2", 10, 20, customOpts)
+	if err != nil {
+		t.Fatalf("multiline StylePrint custom line height error: %v", err)
+	}
+	wantCustomNextY := 20.0 + 2.0*40.0*1.5
+	if math.Abs(mlCustom.NextLineY-wantCustomNextY) > 1e-6 {
+		t.Errorf("StylePrint custom NextLineY = %v, want %v", mlCustom.NextLineY, wantCustomNextY)
+	}
+}
+
+func TestPrintStyleScriptCoverageCJK_English_Digits_Esperanto(t *testing.T) {
+	prEng, err := EngineForStyle(StylePrint)
+	if err != nil {
+		t.Fatalf("EngineForStyle(StylePrint) error: %v", err)
+	}
+
+	for _, r := range "ĈĜĤĴŜŬĉĝĥĵŝŭ" {
+		if !prEng.HasRune(r) {
+			t.Errorf("print engine missing Esperanto rune %q (U+%04X)", r, r)
+		}
+	}
+
+	samples := []struct {
+		label string
+		text  string
+	}{
+		{label: "CJK", text: "演示白板打印体测试，。！？：；"},
+		{label: "EnglishAndDigits", text: "Hello PPT 123! (y = ax + b, n >= 100)"},
+		{label: "EsperantoSentence", text: "Ĉiuj homoj, ŝajne ĝuste! La suno brilas hodiaŭ!"},
+		{label: "EsperantoAll12", text: "ĈĜĤĴŜŬ ĉĝĥĵŝŭ"},
+	}
+
+	for _, tc := range samples {
+		t.Run(tc.label, func(t *testing.T) {
+			rt, err := prEng.RenderText(tc.text, 50, 60, Options{Style: StylePrint, FontSize: 36})
+			if err != nil {
+				t.Fatalf("RenderText(%q) error: %v", tc.text, err)
+			}
+			if rt.Style != StylePrint || rt.FontName() != prEng.FontName() {
+				t.Fatalf("unexpected style/font: %q / %q", rt.Style, rt.FontName())
+			}
+
+			expectedVisible := 0
+			for _, r := range tc.text {
+				if r != ' ' && r != '\t' && r != '\n' {
+					expectedVisible++
+					if !prEng.HasRune(r) {
+						t.Errorf("print engine missing rune %q (U+%04X)", r, r)
+					}
+				}
+			}
+			if len(rt.Glyphs) != expectedVisible {
+				t.Errorf("glyph count = %d, want %d", len(rt.Glyphs), expectedVisible)
+			}
+
+			for gi, g := range rt.Glyphs {
+				if g.BaselineOffset != 0 || g.TiltDeg != 0 {
+					t.Errorf("glyph %d (%q) non-zero print jitter: base=%v tilt=%v", gi, g.Rune, g.BaselineOffset, g.TiltDeg)
+				}
+				if len(g.Contours) == 0 {
+					t.Errorf("glyph %d (%q) has 0 contours", gi, g.Rune)
+				}
+				if _, isEo := esperantoDiacritics[g.Rune]; isEo && len(g.Contours) < 2 {
+					t.Errorf("Esperanto diacritic %q expected >=2 contours (base + accent), got %d", g.Rune, len(g.Contours))
+				}
+				for ci, c := range g.Contours {
+					if len(c) < 3 {
+						t.Errorf("glyph %d (%q) contour %d has <3 vertices (%d)", gi, g.Rune, ci, len(c))
+					}
+					for pi, pt := range c {
+						if !isFinite(pt[0]) || !isFinite(pt[1]) {
+							t.Errorf("glyph %d (%q) contour %d pt %d non-finite: %v", gi, g.Rune, ci, pi, pt)
+						}
+					}
+				}
+				if g.Bounds[0] >= g.Bounds[2] || g.Bounds[1] >= g.Bounds[3] {
+					t.Errorf("glyph %d (%q) degenerate bounds: %v", gi, g.Rune, g.Bounds)
+				}
+			}
+		})
+	}
+}
+
+func TestConcurrentDualStyleRenderText(t *testing.T) {
+	eng, err := DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine() error: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				style := StyleHandwriting
+				if (id+i)%2 == 1 {
+					style = StylePrint
+				}
+				rt, err := eng.RenderText("双风格并发测试 Hello 123 Ĉĝŝŭ!", float64(id*10), float64(i*20), Options{
+					Style:    style,
+					FontSize: 32,
+					Seed:     uint64(id*100 + i),
+				})
+				if err != nil {
+					t.Errorf("goroutine %d iter %d style=%q error: %v", id, i, style, err)
+					return
+				}
+				if rt.Style != style {
+					t.Errorf("goroutine %d iter %d rt.Style=%q want %q", id, i, rt.Style, style)
+					return
+				}
+				if len(rt.AllContours()) == 0 {
+					t.Errorf("goroutine %d iter %d empty contours", id, i)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestPrintVsHandwriteComparisonPreviewPNG(t *testing.T) {
+	eng, err := DefaultEngine()
+	if err != nil {
+		t.Fatalf("DefaultEngine() error: %v", err)
+	}
+
+	const W, H = 1480, 980
+	dst := image.NewRGBA(image.Rect(0, 0, W, H))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{color.RGBA{250, 250, 248, 255}}, image.Point{}, draw.Src)
+
+	// Subtle whiteboard dot grid + horizontal divider between Handwriting and Print blocks.
+	for y := 40; y < H; y += 40 {
+		for x := 40; x < W; x += 40 {
+			dst.SetRGBA(x, y, color.RGBA{226, 230, 236, 255})
+		}
+	}
+	for x := 48; x < W-48; x++ {
+		dst.SetRGBA(x, 488, color.RGBA{210, 215, 224, 255})
+		dst.SetRGBA(x, 489, color.RGBA{210, 215, 224, 255})
+	}
+
+	rasterize := func(contours [][][2]float64, col color.RGBA) {
+		ras := vector.NewRasterizer(W, H)
+		ras.DrawOp = draw.Over
+		for _, c := range contours {
+			if len(c) < 3 {
+				continue
+			}
+			ras.MoveTo(float32(c[0][0]), float32(c[0][1]))
+			for _, pt := range c[1:] {
+				ras.LineTo(float32(pt[0]), float32(pt[1]))
+			}
+			ras.ClosePath()
+		}
+		ras.Draw(dst, dst.Bounds(), &image.Uniform{col}, image.Point{})
+	}
+
+	inkDark := color.RGBA{24, 30, 44, 255}
+	inkBlue := color.RGBA{26, 78, 168, 255}
+	inkRed := color.RGBA{186, 36, 44, 255}
+	inkGreen := color.RGBA{20, 114, 72, 255}
+
+	// --- TOP HALF: StyleHandwriting (Long Cang) ---
+	hwTitle, err := eng.RenderText("手写字体 StyleHandwriting (Long Cang)", 52, 28, Options{Style: StyleHandwriting, FontSize: 44, Seed: 101})
+	if err != nil {
+		t.Fatalf("hwTitle error: %v", err)
+	}
+	rasterize(hwTitle.AllContours(), inkRed)
+
+	hwBody, err := eng.RenderText(
+		"演示白板：好好学习，天天向上！重复字：好好哈哈 测试测试\n"+
+			"Hello PPT 123! 公式：y = ax + b (n >= 100)\n"+
+			"Esperanto: ĈĜĤĴŜŬ ĉĝĥĵŝŭ — Ĉiuj homoj, ŝajne ĝuste! Hodiaŭ!",
+		52, 108, Options{Style: StyleHandwriting, FontSize: 36, Seed: 2026},
+	)
+	if err != nil {
+		t.Fatalf("hwBody error: %v", err)
+	}
+	rasterize(hwBody.AllContours(), inkDark)
+
+	hwSmall, err := eng.RenderText("24px 注释：演示白板手写体清晰度测试 ABCDEFG abcdefg 0123456789 ĈĜĤĴŜŬ ĉĝĥĵŝŭ", 52, 308, Options{Style: StyleHandwriting, FontSize: 24, Seed: 303})
+	if err != nil {
+		t.Fatalf("hwSmall error: %v", err)
+	}
+	rasterize(hwSmall.AllContours(), inkBlue)
+
+	hwBig, err := eng.RenderText("大标题 58px：重点突破！PPT 演示", 52, 376, Options{Style: StyleHandwriting, FontSize: 58, Seed: 404})
+	if err != nil {
+		t.Fatalf("hwBig error: %v", err)
+	}
+	rasterize(hwBig.AllContours(), inkGreen)
+
+	// --- BOTTOM HALF: StylePrint (Noto Sans SC) ---
+	prTitle, err := eng.RenderText("打印字体 StylePrint (Noto Sans SC)", 52, 514, Options{Style: StylePrint, FontSize: 44, Seed: 101})
+	if err != nil {
+		t.Fatalf("prTitle error: %v", err)
+	}
+	rasterize(prTitle.AllContours(), inkRed)
+
+	prBody, err := eng.RenderText(
+		"演示白板：好好学习，天天向上！重复字：好好哈哈 测试测试\n"+
+			"Hello PPT 123! 公式：y = ax + b (n >= 100)\n"+
+			"Esperanto: ĈĜĤĴŜŬ ĉĝĥĵŝŭ — Ĉiuj homoj, ŝajne ĝuste! Hodiaŭ!",
+		52, 594, Options{Style: StylePrint, FontSize: 36, Seed: 2026},
+	)
+	if err != nil {
+		t.Fatalf("prBody error: %v", err)
+	}
+	rasterize(prBody.AllContours(), inkDark)
+
+	prSmall, err := eng.RenderText("24px 注释：演示白板打印体清晰度测试 ABCDEFG abcdefg 0123456789 ĈĜĤĴŜŬ ĉĝĥĵŝŭ", 52, 790, Options{Style: StylePrint, FontSize: 24, Seed: 303})
+	if err != nil {
+		t.Fatalf("prSmall error: %v", err)
+	}
+	rasterize(prSmall.AllContours(), inkBlue)
+
+	prBig, err := eng.RenderText("大标题 58px：重点突破！PPT 演示", 52, 856, Options{Style: StylePrint, FontSize: 58, Seed: 404})
+	if err != nil {
+		t.Fatalf("prBig error: %v", err)
+	}
+	rasterize(prBig.AllContours(), inkGreen)
+
+	// Verify both top half (handwriting) and bottom half (print) have rich ink coverage.
+	topInk, bottomInk := 0, 0
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			off := dst.PixOffset(x, y)
+			if dst.Pix[off] < 180 || dst.Pix[off+1] < 180 || dst.Pix[off+2] < 180 {
+				if y < 488 {
+					topInk++
+				} else if y > 490 {
+					bottomInk++
+				}
+			}
+		}
+	}
+	if topInk < 15000 || bottomInk < 15000 {
+		t.Fatalf("insufficient rasterized ink coverage: top(handwriting)=%d bottom(print)=%d", topInk, bottomInk)
+	}
+
+	if outPath := strings.TrimSpace(os.Getenv("PRINT_VS_HANDWRITE_PREVIEW_PNG")); outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q) error: %v", outPath, err)
+		}
+		f, err := os.Create(outPath)
+		if err != nil {
+			t.Fatalf("Create(%q) error: %v", outPath, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, dst); err != nil {
+			t.Fatalf("png.Encode error: %v", err)
+		}
+		t.Logf("Wrote print vs handwrite comparison PNG (topInk=%d, bottomInk=%d) to %s", topInk, bottomInk, outPath)
+	}
+}

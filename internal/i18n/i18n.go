@@ -171,6 +171,9 @@ type Strings struct {
 	AutoDimLabel             string
 	HandwriteFontSizeLabel       string
 	HandwriteFontSizeSliderLabel string
+	TextFontStyleLabel           string
+	TextStyleHandwritingLabel    string
+	TextStylePrintLabel          string
 	TouchpadEnabledLabel         string
 	TouchpadUnavailableBadge     string
 	TouchpadActiveBadge          string
@@ -404,6 +407,9 @@ var catalogZhCN = Strings{
 	AutoDimLabel:                 "书写时自动淡出工具栏",
 	HandwriteFontSizeLabel:       "手写字号",
 	HandwriteFontSizeSliderLabel: "手写字号滑块",
+	TextFontStyleLabel:           "打字字体",
+	TextStyleHandwritingLabel:    "手写体",
+	TextStylePrintLabel:          "打印体",
 	TouchpadEnabledLabel:         "触控板数位板",
 	TouchpadUnavailableBadge:     "未检测到精密触控板",
 	TouchpadActiveBadge:          "已连接",
@@ -543,6 +549,9 @@ var catalogEn = Strings{
 	AutoDimLabel:                 "Auto-Dim While Writing",
 	HandwriteFontSizeLabel:       "Handwrite Size",
 	HandwriteFontSizeSliderLabel: "Handwrite Size Slider",
+	TextFontStyleLabel:           "Text Style",
+	TextStyleHandwritingLabel:    "Handwriting",
+	TextStylePrintLabel:          "Print",
 	TouchpadEnabledLabel:         "Touchpad Tablet",
 	TouchpadUnavailableBadge:     "No precision touchpad",
 	TouchpadActiveBadge:          "Active",
@@ -682,6 +691,9 @@ var catalogEo = Strings{
 	AutoDimLabel:                 "Memdiafanigi dum skribado",
 	HandwriteFontSizeLabel:       "Manskriba grando",
 	HandwriteFontSizeSliderLabel: "Ŝovilo de manskriba grando",
+	TextFontStyleLabel:           "Tipara stilo",
+	TextStyleHandwritingLabel:    "Manskribo",
+	TextStylePrintLabel:          "Presita",
 	TouchpadEnabledLabel:         "Tuŝplata tabuleto",
 	TouchpadUnavailableBadge:     "Neniu preciza tuŝplato",
 	TouchpadActiveBadge:          "Aktiva",

@@ -159,4 +159,16 @@ func TestAllCatalogFieldsPopulatedAndDistinct(t *testing.T) {
 	if !strings.Contains(eo.WhiteboardToggleTooltip, "Ŝ") {
 		t.Fatalf("Esperanto WhiteboardToggleTooltip missing expected diacritic: %q", eo.WhiteboardToggleTooltip)
 	}
+	if zh.TextFontStyleLabel != "打字字体" || en.TextFontStyleLabel != "Text Style" || eo.TextFontStyleLabel != "Tipara stilo" {
+		t.Fatalf("unexpected TextFontStyleLabel across locales: zh=%q en=%q eo=%q",
+			zh.TextFontStyleLabel, en.TextFontStyleLabel, eo.TextFontStyleLabel)
+	}
+	if zh.TextStyleHandwritingLabel != "手写体" || en.TextStyleHandwritingLabel != "Handwriting" || eo.TextStyleHandwritingLabel != "Manskribo" {
+		t.Fatalf("unexpected TextStyleHandwritingLabel across locales: zh=%q en=%q eo=%q",
+			zh.TextStyleHandwritingLabel, en.TextStyleHandwritingLabel, eo.TextStyleHandwritingLabel)
+	}
+	if zh.TextStylePrintLabel != "打印体" || en.TextStylePrintLabel != "Print" || eo.TextStylePrintLabel != "Presita" {
+		t.Fatalf("unexpected TextStylePrintLabel across locales: zh=%q en=%q eo=%q",
+			zh.TextStylePrintLabel, en.TextStylePrintLabel, eo.TextStylePrintLabel)
+	}
 }

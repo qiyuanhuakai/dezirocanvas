@@ -10,6 +10,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/patterns"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 )
@@ -503,6 +504,29 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 								sp.cb.OnHandwriteFontSizeChange(sz)
 							}
 						})
+				})
+
+				// 14.5. Text font style selector (Handwriting / Print) using deziro-ui segmented choices.
+				form.Row(c, patterns.FormRowOptions{}).Children(func() {
+					form.Label(c, str.TextFontStyleLabel)
+					form.Choices(
+						c,
+						str.TextFontStyleLabel,
+						func() string { return string(handwrite.NormalizeStyle(sp.state.TextStyle.Get())) },
+						[]controls.RadioOption{
+							{Value: string(handwrite.StyleHandwriting), Label: str.TextStyleHandwritingLabel},
+							{Value: string(handwrite.StylePrint), Label: str.TextStylePrintLabel},
+						},
+						true,
+						nil,
+						func(val string) {
+							norm := string(handwrite.NormalizeStyle(val))
+							sp.state.SetTextStyle(norm)
+							if sp.cb.OnTextStyleChange != nil {
+								sp.cb.OnTextStyleChange(norm)
+							}
+						},
+					)
 				})
 
 				// 15. Precision Touchpad Absolute Tablet Mode toggle + live hardware badge.

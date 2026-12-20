@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
@@ -174,6 +175,7 @@ func NewAppController(host overlayHost) *AppController {
 		ZoomScale:         toolbarState.ZoomScale.Peek(),
 		ZoomDwellDuration: toolbarState.ZoomDwellDuration(),
 		HandwriteFontSize: toolbarState.HandwriteFontSize.Peek(),
+		TextStyle:         handwrite.NormalizeStyle(toolbarState.TextStyle.Peek()),
 		WhiteboardMode:    toolbarState.WhiteboardMode.Peek(),
 		Locale:            toolbarState.Locale,
 		IsDark:            themeMgr.IsDark,
@@ -199,6 +201,9 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnTextInputEnded: func() {
 			a.focusRoot()
+		},
+		OnTextStyleChanged: func(st handwrite.TextStyle) {
+			toolbarState.SetTextStyle(string(st))
 		},
 		OnCursorWarp: func(canvasX, canvasY float64) bool {
 			return a.warpCursor(canvasX, canvasY)
@@ -259,6 +264,9 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnHandwriteFontSizeChange: func(size float64) {
 			a.canvasCtrl.SetHandwriteFontSize(size)
+		},
+		OnTextStyleChange: func(st string) {
+			a.canvasCtrl.SetTextStyle(handwrite.NormalizeStyle(st))
 		},
 		OnTouchpadEnabledChange: func(enabled bool) {
 			a.applyTouchpadEnabled(enabled)

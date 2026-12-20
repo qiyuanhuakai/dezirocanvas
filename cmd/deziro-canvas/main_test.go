@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/canvas"
+	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
@@ -1689,5 +1690,88 @@ func TestWhiteboardToggleShortcutPassThroughPixelAndToolbarFit(t *testing.T) {
 		if c := img.RGBAAt(pt[0], pt[1]); c.A != 0 {
 			t.Fatalf("transparent pixel (%d,%d) after 'B' toggle off = %v, want A==0", pt[0], pt[1], c)
 		}
+	}
+}
+
+func TestTextStyleBidirectionalSyncSettingsAndInlineOverlay(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+	app.SetLocale(i18n.LocaleEn)
+
+	if app.toolbarState.TextStyle.Peek() != string(handwrite.StyleHandwriting) ||
+		app.canvasCtrl.TextStyle() != handwrite.StyleHandwriting {
+		t.Fatalf("unexpected default TextStyle: toolbar=%q canvas=%q",
+			app.toolbarState.TextStyle.Peek(), app.canvasCtrl.TextStyle())
+	}
+
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+
+	// 1. Open Settings Popover and switch Text Style -> Print: must update canvasCtrl!
+	app.toolbarState.SettingsOpen.Set(true)
+	tester.Frame()
+
+	scrollSettings := func(dy float32) {
+		rect, ok := tester.Find(i18n.For(i18n.LocaleEn).SettingsTitle)
+		if !ok {
+			t.Fatal("SettingsPopover header not found")
+		}
+		tester.Scroll(ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H + 120}, 0, dy)
+	}
+	clicked := false
+	for i := 0; i < 30; i++ {
+		if err := tester.Click("Print"); err == nil {
+			clicked = true
+			break
+		}
+		scrollSettings(100)
+	}
+	if !clicked {
+		t.Fatal("could not click Print choice inside SettingsPopover")
+	}
+	if app.toolbarState.TextStyle.Peek() != string(handwrite.StylePrint) ||
+		app.canvasCtrl.TextStyle() != handwrite.StylePrint {
+		t.Fatalf("Settings -> Canvas sync failed: toolbar=%q canvas=%q",
+			app.toolbarState.TextStyle.Peek(), app.canvasCtrl.TextStyle())
+	}
+
+	// 2. Close Settings, enter ToolText via 'T', open inline text overlay, and click
+	//    "Handwriting" pill inside the inline overlay -> MUST sync back to ToolbarState!
+	app.toolbarState.SettingsOpen.Set(false)
+	tester.Frame()
+	if !app.HandleKeyDown(ui.KeyEvent{Key: ui.KeyT}) {
+		t.Fatal("expected 'T' to enter ToolText")
+	}
+	app.canvasCtrl.BeginTextInput(220, 220)
+	app.canvasCtrl.SetTextInputContent("演示打印体")
+	tester.Frame()
+
+	if err := tester.Click("Handwriting"); err != nil {
+		t.Fatalf("Click(Handwriting) on inline text overlay failed: %v", err)
+	}
+	tester.Frame()
+	if app.canvasCtrl.TextStyle() != handwrite.StyleHandwriting ||
+		app.toolbarState.TextStyle.Peek() != string(handwrite.StyleHandwriting) {
+		t.Fatalf("Inline overlay -> ToolbarState sync failed: toolbar=%q canvas=%q",
+			app.toolbarState.TextStyle.Peek(), app.canvasCtrl.TextStyle())
+	}
+
+	// 3. Flip back to Print in inline overlay and commit -> commits Print stroke to Document.
+	if err := tester.Click("Print"); err != nil {
+		t.Fatalf("Click(Print) on inline text overlay failed: %v", err)
+	}
+	tester.Frame()
+	if app.toolbarState.TextStyle.Peek() != string(handwrite.StylePrint) {
+		t.Fatalf("expected ToolbarState synced to print, got %q", app.toolbarState.TextStyle.Peek())
+	}
+	if !app.canvasCtrl.CommitTextInput() {
+		t.Fatal("expected CommitTextInput() to commit Print text stroke")
+	}
+	tester.Frame()
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected 1 committed Print stroke, got %d", app.doc.Count())
 	}
 }
