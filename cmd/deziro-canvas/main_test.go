@@ -27,14 +27,16 @@ type fakeOverlayHost struct {
 	shortcuts     map[string]func()
 	failShortcuts map[string]error
 
-	bounds          mygo.Rectangle
-	boundsCalls     int
-	ignoreMouse     bool
-	ignoreCalls     []bool
-	showInactiveCnt int
-	hideCnt         int
-	quitCnt         int
-	unregisterCnt   int
+	bounds           mygo.Rectangle
+	boundsCalls      int
+	ignoreMouse      bool
+	ignoreCalls      []bool
+	inputRegion      []mygo.Rectangle
+	inputRegionCalls [][]mygo.Rectangle
+	showInactiveCnt  int
+	hideCnt          int
+	quitCnt          int
+	unregisterCnt    int
 
 	warpCursorOK bool
 	warpCalls    []warpCall
@@ -122,6 +124,31 @@ func (f *fakeOverlayHost) SetIgnoreMouseEvents(ignore bool) {
 	defer f.mu.Unlock()
 	f.ignoreMouse = ignore
 	f.ignoreCalls = append(f.ignoreCalls, ignore)
+}
+
+func (f *fakeOverlayHost) SetInputRegion(rects []mygo.Rectangle) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if rects == nil {
+		f.inputRegion = nil
+		f.inputRegionCalls = append(f.inputRegionCalls, nil)
+		return
+	}
+	cp := make([]mygo.Rectangle, len(rects))
+	copy(cp, rects)
+	f.inputRegion = cp
+	f.inputRegionCalls = append(f.inputRegionCalls, cp)
+}
+
+func (f *fakeOverlayHost) snapshotInputRegion() (ignore bool, region []mygo.Rectangle) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inputRegion == nil {
+		return f.ignoreMouse, nil
+	}
+	cp := make([]mygo.Rectangle, len(f.inputRegion))
+	copy(cp, f.inputRegion)
+	return f.ignoreMouse, cp
 }
 
 func (f *fakeOverlayHost) ShowInactive() {
@@ -226,12 +253,14 @@ func TestGlobalShortcutMultiScreenToggle(t *testing.T) {
 	host.mu.Unlock()
 
 	// Press Alt+D from default Draw Mode -> enters Pass-through Mode.
+	// Canvas passes mouse through via non-nil SetInputRegion while keeping
+	// IgnoreMouseEvents=false so the floating toolbar remains clickable.
 	altD()
 	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPassThrough {
 		t.Fatalf("expected ToolPassThrough after first Alt+D, got %v", got)
 	}
-	if !host.ignoreMouse {
-		t.Fatal("expected IgnoreMouseEvents=true in Pass-through Mode")
+	if ignore, region := host.snapshotInputRegion(); ignore || region == nil {
+		t.Fatalf("expected IgnoreMouseEvents=false + non-nil InputRegion in Pass-through Mode, got ignore=%v region=%#v", ignore, region)
 	}
 
 	// Press Alt+D again -> re-enters Draw Mode (Pen), snaps window to projector, disables pass-through.
@@ -243,8 +272,8 @@ func TestGlobalShortcutMultiScreenToggle(t *testing.T) {
 	if got := app.canvasCtrl.Mode(); got != ink.ToolPen {
 		t.Fatalf("expected canvas ToolPen, got %v", got)
 	}
-	if host.ignoreMouse {
-		t.Fatal("expected IgnoreMouseEvents=false in Draw Mode")
+	if ignore, region := host.snapshotInputRegion(); ignore || region != nil {
+		t.Fatalf("expected IgnoreMouseEvents=false + nil InputRegion in Draw Mode, got ignore=%v region=%#v", ignore, region)
 	}
 	if host.bounds != projector.Bounds {
 		t.Fatalf("expected window bounds %+v, got %+v", projector.Bounds, host.bounds)
@@ -259,8 +288,8 @@ func TestGlobalShortcutMultiScreenToggle(t *testing.T) {
 	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPassThrough {
 		t.Fatalf("expected ToolPassThrough after toggle, got %v", got)
 	}
-	if !host.ignoreMouse {
-		t.Fatal("expected IgnoreMouseEvents=true in Pass-through Mode")
+	if ignore, region := host.snapshotInputRegion(); ignore || region == nil {
+		t.Fatalf("expected IgnoreMouseEvents=false + non-nil InputRegion in Pass-through Mode, got ignore=%v region=%#v", ignore, region)
 	}
 
 	// Toggle back to Draw Mode -> should remember ToolHighlighter!
@@ -1179,4 +1208,237 @@ func TestTouchpadWiringPassThroughAutoPauseAndSampleDispatch(t *testing.T) {
 	realApp := NewAppController(newFakeHost())
 	_ = realApp.AttachTouchpad(touchpad.NewReader(touchpad.DefaultConfig()))
 	realApp.CloseTouchpad()
+}
+
+func pointInAnyRect(rects []mygo.Rectangle, x, y float32) bool {
+	for _, r := range rects {
+		if x >= float32(r.X) && y >= float32(r.Y) && x < float32(r.X+r.Width) && y < float32(r.Y+r.Height) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTransparentOverlayBackdropLightAndDark(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+
+	// Unpainted sample coordinates well away from the top-center floating toolbar.
+	samplePts := [][2]int{
+		{8, 8},
+		{1270, 8},
+		{8, 710},
+		{1270, 710},
+		{640, 360},
+		{200, 500},
+		{1080, 500},
+	}
+
+	checkTransparent := func(label string) {
+		t.Helper()
+		tester.Frame()
+		img := tester.Image()
+		if img == nil {
+			t.Fatalf("%s: expected rendered image", label)
+		}
+		for _, pt := range samplePts {
+			c := img.RGBAAt(pt[0], pt[1])
+			if c.A != 0 {
+				t.Fatalf("%s: unpainted canvas pixel (%d,%d) has RGBA=%v, want A==0 (fully transparent)", label, pt[0], pt[1], c)
+			}
+		}
+	}
+
+	// 1. Light theme + Draw Mode (default).
+	app.themeMgr.SetMode(uipkg.ThemeLight)
+	app.applyThemeMode(uipkg.ThemeLight)
+	app.SetMode(ink.ToolPen)
+	checkTransparent("Light+Draw")
+
+	// Verify StatusBadge keeps a readable light Mica fill (not turned black);
+	// alpha reflects ToolbarOpacityIdle (0.94 * 255 ≈ 240) over the transparent root.
+	if badgeRect, ok := tester.Find(app.toolbarState.StatusText()); ok {
+		img := tester.Image()
+		bc := img.RGBAAt(int(badgeRect.X+badgeRect.W-6), int(badgeRect.Y+badgeRect.H/2))
+		if bc.A < 220 || (bc.R < 180 && bc.G < 180 && bc.B < 180) {
+			t.Fatalf("Light theme StatusBadge background degraded: RGBA=%v at rect=%+v", bc, badgeRect)
+		}
+	}
+
+	// 2. Dark theme + Draw Mode.
+	app.themeMgr.SetMode(uipkg.ThemeDark)
+	app.applyThemeMode(uipkg.ThemeDark)
+	checkTransparent("Dark+Draw")
+
+	// 3. Draw a visible stroke in Draw Mode using deterministic 16ms timestamps
+	// (avoids sub-millisecond wall-clock SpringFilter lag from tester.Drag),
+	// then switch to Pass-through Mode in both Dark & Light themes: stroke MUST
+	// stay visible (A > 0) while unpainted canvas pixels stay A == 0!
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	app.canvasCtrl.HandlePointerAt(ui.PointerPress, 300, 360, 0, t0)
+	for step := 1; step <= 11; step++ {
+		x := 300.0 + float64(step)*20.0
+		app.canvasCtrl.HandlePointerAt(ui.PointerMove, x, 360, 0, t0.Add(time.Duration(step)*16*time.Millisecond))
+	}
+	app.canvasCtrl.HandlePointerAt(ui.PointerRelease, 520, 360, 0, t0.Add(12*16*time.Millisecond))
+	tester.Frame()
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected 1 drawn stroke, got %d", app.doc.Count())
+	}
+
+	app.SetMode(ink.ToolPassThrough)
+	checkTransparent("Dark+PassThrough")
+	if img := tester.Image(); img != nil {
+		hit := false
+		for y := 352; y <= 368 && !hit; y++ {
+			for x := 340; x <= 480; x++ {
+				if img.RGBAAt(x, y).A > 0 {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			t.Fatal("expected committed ink stroke to remain visible (A > 0) in Pass-through Mode")
+		}
+	}
+
+	app.themeMgr.SetMode(uipkg.ThemeLight)
+	app.applyThemeMode(uipkg.ThemeLight)
+	checkTransparent("Light+PassThrough")
+}
+
+func TestPassThroughToolbarClickableAndPopoverInputRegion(t *testing.T) {
+	host := newFakeHost()
+	app := NewAppController(host)
+	app.SetLocale(i18n.LocaleEn)
+
+	tester := ui.NewTester(func() {
+		app.Mount(ui.Current())
+	}, 1280, 720)
+	defer tester.Close()
+	tester.Frame()
+	tester.Frame() // flush posted initial toolbar bounds
+
+	// Draw one stroke so we verify annotations survive Pass-through -> Draw transitions.
+	tester.Drag(ui.Point{X: 220, Y: 420}, ui.Point{X: 420, Y: 460})
+	tester.Frame()
+	if app.doc.Count() != 1 {
+		t.Fatalf("expected 1 stroke before Pass-through, got %d", app.doc.Count())
+	}
+
+	// Click Pass-through tool button on the floating toolbar.
+	str := i18n.For(i18n.LocaleEn)
+	if err := tester.Click(str.ModePassThroughLabel); err != nil {
+		t.Fatalf("Click(Pass-through) failed: %v", err)
+	}
+	tester.Frame()
+	tester.Frame()
+
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPassThrough {
+		t.Fatalf("expected ToolPassThrough, got %v", got)
+	}
+	ignore, region := host.snapshotInputRegion()
+	if ignore {
+		t.Fatal("expected IgnoreMouseEvents=false in Pass-through Mode so toolbar stays clickable via SetInputRegion")
+	}
+	if len(region) != 1 {
+		t.Fatalf("expected 1 InputRegion rect for floating toolbar capsule, got %#v", region)
+	}
+
+	// Canvas points outside the toolbar MUST pass through (!pointInAnyRect).
+	if pointInAnyRect(region, 640, 400) || pointInAnyRect(region, 100, 600) {
+		t.Fatalf("expected canvas area to be outside InputRegion %#v", region)
+	}
+
+	// Toolbar buttons MUST lie inside InputRegion so the user is never locked out.
+	penRect, ok := tester.Find(str.ModePenLabel)
+	if !ok {
+		t.Fatalf("Pen toolbar button not found")
+	}
+	if !pointInAnyRect(region, penRect.X+penRect.W/2, penRect.Y+penRect.H/2) {
+		t.Fatalf("expected Pen button center (%v,%v) inside InputRegion %#v", penRect.X+penRect.W/2, penRect.Y+penRect.H/2, region)
+	}
+
+	// Opening Settings while in Pass-through Mode expands InputRegion to include the popover.
+	if err := tester.Click(str.SettingsLabel); err != nil {
+		t.Fatalf("Click(Settings) in Pass-through Mode failed: %v", err)
+	}
+	tester.Frame()
+	tester.Frame()
+	if !app.toolbarState.SettingsOpen.Peek() {
+		t.Fatal("expected Settings popover to open in Pass-through Mode")
+	}
+	_, regionWithPopover := host.snapshotInputRegion()
+	if len(regionWithPopover) != 2 {
+		t.Fatalf("expected 2 InputRegion rects (toolbar + Settings popover), got %#v", regionWithPopover)
+	}
+	settingsTitleRect, ok := tester.Find(str.SettingsTitle)
+	if !ok {
+		t.Fatal("Settings popover title not found")
+	}
+	if !pointInAnyRect(regionWithPopover, settingsTitleRect.X+settingsTitleRect.W/2, settingsTitleRect.Y+settingsTitleRect.H/2) {
+		t.Fatalf("expected Settings popover inside InputRegion %#v", regionWithPopover)
+	}
+
+	// Clicking back into an underlying app (window blur) dismisses open popover in Pass-through Mode.
+	app.OnWindowBlur()
+	tester.Frame()
+	tester.Frame()
+	if app.toolbarState.SettingsOpen.Peek() {
+		t.Fatal("expected OnWindowBlur in Pass-through Mode to dismiss open Settings popover")
+	}
+	_, regionAfterBlur := host.snapshotInputRegion()
+	if len(regionAfterBlur) != 1 {
+		t.Fatalf("expected InputRegion to shrink back to 1 toolbar rect after blur, got %#v", regionAfterBlur)
+	}
+
+	// Moving the floating toolbar updates InputRegion to the new toolbar position
+	// as the Draggable spring animates and settles.
+	beforeY := regionAfterBlur[0].Y
+	app.toolbarState.ToolbarOffset.Set(ui.Point{X: 0, Y: 520})
+	for range 45 {
+		tester.Advance(16 * time.Millisecond)
+	}
+	tester.Frame()
+	_, regionMoved := host.snapshotInputRegion()
+	if len(regionMoved) != 1 || regionMoved[0].Y <= beforeY+400 {
+		t.Fatalf("expected InputRegion Y to move with dragged toolbar (before=%d, after=%#v)", beforeY, regionMoved)
+	}
+
+	// Reset toolbar offset back to top edge and let spring settle, then single-click
+	// Pen button on toolbar to return to Draw Mode.
+	app.toolbarState.ToolbarOffset.Set(ui.Point{})
+	for range 45 {
+		tester.Advance(16 * time.Millisecond)
+	}
+	tester.Frame()
+	if err := tester.Click(str.ModePenLabel); err != nil {
+		t.Fatalf("Click(Pen) from Pass-through Mode failed: %v", err)
+	}
+	tester.Frame()
+	if got := app.toolbarState.Mode.Peek(); got != ink.ToolPen {
+		t.Fatalf("expected ToolPen after clicking Pen button, got %v", got)
+	}
+	if ignore, reg := host.snapshotInputRegion(); ignore || reg != nil {
+		t.Fatalf("expected Draw Mode to clear InputRegion (nil) and IgnoreMouseEvents=false, got ignore=%v reg=%#v", ignore, reg)
+	}
+
+	// Verify Space Hold-to-Draw works immediately after returning from Pass-through via toolbar click.
+	tester.MoveTo(ui.Point{X: 250, Y: 320})
+	tester.Frame()
+	tester.KeyPress(0, ui.KeySpace)
+	tester.Advance(16 * time.Millisecond)
+	tester.MoveTo(ui.Point{X: 360, Y: 340})
+	tester.Advance(16 * time.Millisecond)
+	tester.KeyRelease(0, ui.KeySpace)
+	tester.Frame()
+	if app.doc.Count() != 2 {
+		t.Fatalf("expected Space Hold-to-Draw after Pass-through -> Pen toolbar click to commit 2nd stroke, got %d", app.doc.Count())
+	}
 }

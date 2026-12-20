@@ -96,6 +96,12 @@ func (h *mygoHost) SetIgnoreMouseEvents(ignore bool) {
 	}
 }
 
+func (h *mygoHost) SetInputRegion(rects []mygo.Rectangle) {
+	if w := h.window(); w != nil {
+		w.SetInputRegion(rects)
+	}
+}
+
 func (h *mygoHost) ShowInactive() {
 	if w := h.window(); w != nil {
 		w.ShowInactive()

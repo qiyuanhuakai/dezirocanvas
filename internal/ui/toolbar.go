@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/style"
@@ -506,6 +507,10 @@ type ToolbarCallbacks struct {
 	OnMinimize            func()
 	OnQuit                func()
 	OnDockChange          func(edge DockEdge, offset mygoui.Point)
+	// OnBoundsChange fires on the UI thread whenever the floating toolbar
+	// capsule or an open Settings/Palette popover changes its window-space
+	// bounds (used in Pass-through Mode to keep win.SetInputRegion in sync).
+	OnBoundsChange func()
 }
 
 // Toolbar renders the floating presentation toolbar built 100% with deziro-ui
@@ -515,6 +520,11 @@ type Toolbar struct {
 	state    *ToolbarState
 	cb       ToolbarCallbacks
 	settings *SettingsPopover
+
+	boundsMu     sync.RWMutex
+	capsuleRect  mygoui.Rect
+	paletteRect  mygoui.Rect
+	settingsRect mygoui.Rect
 }
 
 // NewToolbar creates a floating Toolbar controller bound to the provided
@@ -540,6 +550,59 @@ func MountToolbar(c *mygoui.Context, tm *ThemeManager, state *ToolbarState, cb T
 	return NewToolbar(tm, state, cb).Mount(c)
 }
 
+// InteractiveRects returns the current window-space DIP bounding rectangles of
+// the floating toolbar capsule plus any open popover (Palette or Settings).
+// Safe to call from any goroutine.
+func (tb *Toolbar) InteractiveRects() []mygoui.Rect {
+	tb.boundsMu.RLock()
+	capRect := tb.capsuleRect
+	palRect := tb.paletteRect
+	setRect := tb.settingsRect
+	tb.boundsMu.RUnlock()
+
+	rects := make([]mygoui.Rect, 0, 3)
+	if capRect.W > 0 && capRect.H > 0 {
+		rects = append(rects, capRect)
+	}
+	if tb.state.PaletteOpen.Peek() && palRect.W > 0 && palRect.H > 0 {
+		rects = append(rects, palRect)
+	}
+	if tb.state.SettingsOpen.Peek() && setRect.W > 0 && setRect.H > 0 {
+		rects = append(rects, setRect)
+	}
+	return rects
+}
+
+func rectsNearlyEqual(a, b mygoui.Rect) bool {
+	return math.Abs(float64(a.X-b.X)) < 0.5 &&
+		math.Abs(float64(a.Y-b.Y)) < 0.5 &&
+		math.Abs(float64(a.W-b.W)) < 0.5 &&
+		math.Abs(float64(a.H-b.H)) < 0.5
+}
+
+func (tb *Toolbar) notifyBoundsChange(c *mygoui.Context, async bool) {
+	if tb.cb.OnBoundsChange == nil {
+		return
+	}
+	if async && c != nil {
+		c.Post(tb.cb.OnBoundsChange)
+		return
+	}
+	tb.cb.OnBoundsChange()
+}
+
+func (tb *Toolbar) updateTrackedRect(c *mygoui.Context, slot *mygoui.Rect, next mygoui.Rect, async bool) {
+	tb.boundsMu.Lock()
+	changed := !rectsNearlyEqual(*slot, next)
+	if changed {
+		*slot = next
+	}
+	tb.boundsMu.Unlock()
+	if changed {
+		tb.notifyBoundsChange(c, async)
+	}
+}
+
 // Mount constructs and returns the floating toolbar element tree. The outer
 // positioning host is pass-through so only the toolbar capsule intercepts
 // pointer events over the full-screen drawing overlay.
@@ -561,8 +624,9 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 	const approxToolbarW float32 = 840
 	const approxToolbarH float32 = 48
 
+	var capsule mygoui.Element
 	host.Children(func() {
-		capsule := mygoui.Row().
+		capsule = mygoui.Row().
 			Role(mygoui.RoleToolbar).
 			Label(func() string {
 				return i18n.For(tb.state.Locale.Get()).ToolbarLabel
@@ -581,6 +645,14 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 					Animation: mygoui.Animation{Duration: 150 * time.Millisecond},
 				}),
 			)
+
+		// Track live posed bounds (including Draggable translation) so Pass-through
+		// Mode keeps win.SetInputRegion aligned with the floating toolbar pill.
+		capsule.DrawOver(func(_ *mygoui.Painter, _ mygoui.Rect) {
+			if capsule.Valid() {
+				tb.updateTrackedRect(c, &tb.capsuleRect, capsule.Bounds(), true)
+			}
+		})
 
 		// Apply deziro-ui card/floating panel surface styling reactively with
 		// concentric corner radius matching the inner rounded-square buttons.
@@ -607,6 +679,11 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 					tb.cb.OnDockChange(edge, snapped)
 				}
 				return snapped
+			},
+			OnSettle: func(_ mygoui.Point) {
+				if capsule.Valid() {
+					tb.updateTrackedRect(c, &tb.capsuleRect, capsule.Bounds(), false)
+				}
 			},
 		})
 
@@ -652,6 +729,32 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 				patterns.StatusBadge(tb.state.StatusText(), tb.state.StatusActive())
 			})
 		})
+	})
+
+	// Reactively synchronize interactive input bounds whenever popovers open or
+	// close, or when ToolbarOffset changes programmatically/interactively.
+	mygoui.Effect(func() {
+		settingsOpen := tb.state.SettingsOpen.Get()
+		paletteOpen := tb.state.PaletteOpen.Get()
+		_ = tb.state.ToolbarOffset.Get()
+		if !settingsOpen {
+			tb.boundsMu.Lock()
+			tb.settingsRect = mygoui.Rect{}
+			tb.boundsMu.Unlock()
+		}
+		if !paletteOpen {
+			tb.boundsMu.Lock()
+			tb.paletteRect = mygoui.Rect{}
+			tb.boundsMu.Unlock()
+		}
+		if capsule.Valid() {
+			if b := capsule.Bounds(); b.W > 0 && b.H > 0 {
+				tb.boundsMu.Lock()
+				tb.capsuleRect = b
+				tb.boundsMu.Unlock()
+			}
+		}
+		tb.notifyBoundsChange(c, true)
 	})
 
 	return host
@@ -789,7 +892,14 @@ func (tb *Toolbar) renderColorGroup(c *mygoui.Context) {
 					style.Width(292),
 					style.Padding(12),
 					style.Gap(10),
-				)
+				).DrawOver(func(_ *mygoui.Painter, _ mygoui.Rect) {
+					if panel.Valid() {
+						tb.updateTrackedRect(c, &tb.paletteRect, panel.Bounds(), true)
+					}
+				})
+				mygoui.OnCleanup(func() {
+					tb.updateTrackedRect(c, &tb.paletteRect, mygoui.Rect{}, true)
+				})
 				tb.renderPaletteContent(c)
 			}, mygoui.Placement{Side: mygoui.SideBottom, Offset: 8, EdgeMargin: 12})
 		})
@@ -984,7 +1094,8 @@ func (tb *Toolbar) renderActionGroup(c *mygoui.Context) {
 			).Role(mygoui.RoleToggleButton).Checked(tb.state.ZoomBoxOpen.Get)
 
 			// Settings Popover trigger (stable anchor so theme/locale changes
-			// inside settings never dismiss the open popover).
+			// inside settings never dismiss the open popover). Attach directly
+			// here so panel bounds stay tracked for Pass-through Mode's input region.
 			settingsBtn := tb.renderToolbarIconButton(
 				c,
 				"action-settings",
@@ -998,7 +1109,25 @@ func (tb *Toolbar) renderActionGroup(c *mygoui.Context) {
 					tb.state.SettingsOpen.Set(!tb.state.SettingsOpen.Peek())
 				},
 			)
-			tb.settings.Attach(c, settingsBtn)
+			mygoui.PopoverBase(settingsBtn, tb.state.SettingsOpen, func(panel mygoui.Element) {
+				tb.theme.DynamicKit().PaintDialog(c, panel)
+				panel.Label(func() string {
+					return i18n.For(tb.state.Locale.Get()).SettingsPanelLabel
+				}).Style(
+					style.Width(364),
+					style.MaxHeight(612),
+					style.Padding(12),
+					style.Gap(6),
+				).DrawOver(func(_ *mygoui.Painter, _ mygoui.Rect) {
+					if panel.Valid() {
+						tb.updateTrackedRect(c, &tb.settingsRect, panel.Bounds(), true)
+					}
+				})
+				mygoui.OnCleanup(func() {
+					tb.updateTrackedRect(c, &tb.settingsRect, mygoui.Rect{}, true)
+				})
+				tb.settings.RenderContent(c)
+			}, mygoui.Placement{Side: mygoui.SideBottom, Offset: 8, EdgeMargin: 12})
 
 			// Theme toggle button.
 			tb.renderToolbarIconButton(

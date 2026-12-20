@@ -376,7 +376,10 @@ func (tm *ThemeManager) OnChange(fn func(mode ThemeMode, dark bool)) {
 }
 
 // ApplyContext binds the deziro-ui light/dark theme pair and active theme to a
-// MyGo ui.Context.
+// MyGo ui.Context, and keeps the window's implicit root element background
+// transparent (A == 0) so the DirectComposition / transparent overlay never
+// paints an opaque wall over the underlying desktop/PPT while preserving
+// Theme.Background for deziro-ui widgets (StatusBadge, tooltips, ZoomBox).
 func (tm *ThemeManager) ApplyContext(c *mygoui.Context) {
 	if c == nil {
 		return
@@ -390,6 +393,7 @@ func (tm *ThemeManager) ApplyContext(c *mygoui.Context) {
 
 	c.SetThemes(light, dark)
 	c.SetTheme(active)
+	c.Root().Style(style.Background(style.Transparent))
 }
 
 // Theme returns the currently active MyGo *ui.Theme backed by deziro-ui tokens.

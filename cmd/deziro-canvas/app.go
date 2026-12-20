@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"log"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,6 +39,7 @@ type overlayHost interface {
 	UnregisterAllShortcuts()
 	SetBounds(r mygo.Rectangle)
 	SetIgnoreMouseEvents(ignore bool)
+	SetInputRegion(rects []mygo.Rectangle)
 	ShowInactive()
 	Hide()
 	WarpCursor(canvasX, canvasY, scale float64) bool
@@ -82,6 +85,11 @@ type AppController struct {
 	activeDisplay mygo.Display
 	hidden        bool
 	syncingMode   bool
+
+	regionMu           sync.Mutex
+	hasAppliedRegion   bool
+	appliedIgnoreMouse bool
+	appliedInputRegion []mygo.Rectangle
 }
 
 // NormalizeDisplay guarantees a valid non-zero Display rectangle and positive
@@ -280,6 +288,12 @@ func NewAppController(host overlayHost) *AppController {
 		OnQuit: func() {
 			a.Quit()
 		},
+		OnDockChange: func(_ uipkg.DockEdge, _ ui.Point) {
+			a.OnToolbarBoundsChanged()
+		},
+		OnBoundsChange: func() {
+			a.OnToolbarBoundsChanged()
+		},
 	})
 
 	// Seed initial display geometry if a host is attached.
@@ -390,9 +404,7 @@ func (a *AppController) SetMode(mode ink.ToolMode) {
 		a.canvasCtrl.CancelTouchpad()
 		a.canvasCtrl.HandleFocusLost()
 		a.syncTouchpadCaptureState()
-		if a.host != nil {
-			a.host.SetIgnoreMouseEvents(true)
-		}
+		a.syncWindowInputRegion(true)
 		return
 	}
 
@@ -405,12 +417,133 @@ func (a *AppController) SetMode(mode ink.ToolMode) {
 	}
 	a.syncTouchpadCaptureState()
 	if a.host != nil {
-		a.host.SetIgnoreMouseEvents(false)
-		a.host.ShowInactive()
 		a.mu.Lock()
 		a.hidden = false
 		a.mu.Unlock()
+		a.syncWindowInputRegion(true)
+		a.host.ShowInactive()
 		a.focusRoot()
+	}
+}
+
+// passThroughHitPadDIP adds a small forgiving margin around the floating
+// toolbar and popovers in Pass-through Mode so rounded borders and shadows
+// reliably capture pointer hover and clicks without intercepting the canvas.
+const passThroughHitPadDIP = 4.0
+
+// passThroughInputRegion builds the non-nil list of window-local DIP rectangles
+// that should continue receiving mouse events in Pass-through Mode (floating
+// toolbar capsule + any open Settings/Palette popover). Everything outside
+// these rectangles passes clicks, drags, and scroll events straight through to
+// the underlying desktop/PPT/browser via MyGo's native Window.SetInputRegion.
+func (a *AppController) passThroughInputRegion() []mygo.Rectangle {
+	raw := a.toolbar.InteractiveRects()
+	rects := make([]mygo.Rectangle, 0, len(raw))
+
+	a.mu.Lock()
+	dispW := a.activeDisplay.Bounds.Width
+	dispH := a.activeDisplay.Bounds.Height
+	a.mu.Unlock()
+
+	for _, r := range raw {
+		if r.W <= 0 || r.H <= 0 {
+			continue
+		}
+		x0 := int(math.Floor(float64(r.X) - passThroughHitPadDIP))
+		y0 := int(math.Floor(float64(r.Y) - passThroughHitPadDIP))
+		x1 := int(math.Ceil(float64(r.X+r.W) + passThroughHitPadDIP))
+		y1 := int(math.Ceil(float64(r.Y+r.H) + passThroughHitPadDIP))
+		if x0 < 0 {
+			x0 = 0
+		}
+		if y0 < 0 {
+			y0 = 0
+		}
+		if dispW > 0 && x1 > dispW {
+			x1 = dispW
+		}
+		if dispH > 0 && y1 > dispH {
+			y1 = dispH
+		}
+		if x1 > x0 && y1 > y0 {
+			rects = append(rects, mygo.Rectangle{
+				X:      x0,
+				Y:      y0,
+				Width:  x1 - x0,
+				Height: y1 - y0,
+			})
+		}
+	}
+	return rects
+}
+
+// syncWindowInputRegion reconciles OS-level mouse pass-through with the active
+// mode:
+//   - Hidden (Minimized): full window ignores mouse events (`SetIgnoreMouseEvents(true)`).
+//   - Draw Mode: full transparent overlay accepts input (`SetInputRegion(nil)`, `SetIgnoreMouseEvents(false)`).
+//   - Pass-through Mode: transparent canvas passes clicks through to underlying
+//     apps while keeping the floating toolbar & open popovers clickable via
+//     `SetInputRegion(toolbarRects)` + `SetIgnoreMouseEvents(false)`.
+func (a *AppController) syncWindowInputRegion(force bool) {
+	if a.host == nil {
+		return
+	}
+
+	var wantIgnore bool
+	var wantRegion []mygo.Rectangle
+	switch {
+	case a.isHidden():
+		wantIgnore = true
+		wantRegion = nil
+	case a.toolbarState.Mode.Peek() == ink.ToolPassThrough:
+		wantIgnore = false
+		wantRegion = a.passThroughInputRegion()
+	default:
+		wantIgnore = false
+		wantRegion = nil
+	}
+
+	a.regionMu.Lock()
+	wasApplied := a.hasAppliedRegion
+	wasIgnore := a.appliedIgnoreMouse
+	same := wasApplied &&
+		wasIgnore == wantIgnore &&
+		(a.appliedInputRegion == nil) == (wantRegion == nil) &&
+		slices.Equal(a.appliedInputRegion, wantRegion)
+	if !force && same {
+		a.regionMu.Unlock()
+		return
+	}
+	a.hasAppliedRegion = true
+	a.appliedIgnoreMouse = wantIgnore
+	if wantRegion == nil {
+		a.appliedInputRegion = nil
+	} else {
+		a.appliedInputRegion = slices.Clone(wantRegion)
+	}
+	a.regionMu.Unlock()
+
+	if wantIgnore {
+		a.host.SetInputRegion(nil)
+		a.host.SetIgnoreMouseEvents(true)
+		return
+	}
+	// Apply InputRegion before clearing IgnoreMouseEvents so there is never a
+	// frame where the whole window blocks clicks when transitioning from full
+	// ignore (e.g. --passthrough startup or Minimize) into selective Pass-through Mode.
+	// Skip redundant SetIgnoreMouseEvents(false) calls so Windows never double-toggles
+	// WS_EX_TRANSPARENT when only toolbar/popover bounds move.
+	a.host.SetInputRegion(wantRegion)
+	if !wasApplied || wasIgnore != wantIgnore {
+		a.host.SetIgnoreMouseEvents(false)
+	}
+}
+
+// OnToolbarBoundsChanged refreshes the OS input region whenever the floating
+// toolbar moves, resizes, or opens/closes a popover while in Pass-through Mode.
+func (a *AppController) OnToolbarBoundsChanged() {
+	if a.toolbarState.Mode.Peek() == ink.ToolPassThrough && !a.isHidden() {
+		a.syncWindowInputRegion(false)
 	}
 }
 
@@ -489,18 +622,29 @@ func (a *AppController) OnDisplaysChanged() {
 	a.SyncToCursorDisplay()
 }
 
-// OnWindowBlur releases any held Hold-to-Draw keys/mouse buttons cleanly.
+// OnWindowBlur releases any held Hold-to-Draw keys/mouse buttons cleanly, and
+// dismisses open toolbar popovers in Pass-through Mode when the user clicks
+// back into an underlying application.
 func (a *AppController) OnWindowBlur() {
 	a.canvasCtrl.HandleFocusLost()
+	if a.toolbarState.Mode.Peek() == ink.ToolPassThrough {
+		if a.toolbarState.SettingsOpen.Peek() {
+			a.toolbarState.SettingsOpen.Set(false)
+		}
+		if a.toolbarState.PaletteOpen.Peek() {
+			a.toolbarState.PaletteOpen.Set(false)
+		}
+	}
 }
 
 // Minimize switches cleanly back to Pass-through Mode and hides the overlay until
 // the presenter reactivates it with the global hotkey (Alt+D / Ctrl+Shift+D).
 func (a *AppController) Minimize() {
-	a.SetMode(ink.ToolPassThrough)
 	a.mu.Lock()
 	a.hidden = true
 	a.mu.Unlock()
+	a.SetMode(ink.ToolPassThrough)
+	a.syncWindowInputRegion(true)
 	if a.host != nil {
 		a.host.Hide()
 	}
@@ -777,6 +921,9 @@ func (a *AppController) Mount(c *ui.Context) ui.Element {
 	a.mu.Unlock()
 
 	a.themeMgr.ApplyContext(c)
+	// Guarantee MyGo's implicit window root never paints an opaque theme
+	// backdrop over the DirectComposition transparent overlay.
+	c.Root().Style(style.Background(style.Transparent))
 
 	// Window-level fallback shortcuts ensure Ctrl+Z / Ctrl+Y / Ctrl+Del still work
 	// even if focus sits outside the root element, while staying out of the way
@@ -821,7 +968,9 @@ func (a *AppController) Mount(c *ui.Context) ui.Element {
 	a.mu.Unlock()
 
 	// In Draw Mode (default startup), focus the root element immediately so
-	// Hold-to-Draw (Space/Z) and Tab work from frame 1.
+	// Hold-to-Draw (Space/Z) and Tab work from frame 1. In Pass-through Mode,
+	// sync the floating toolbar's laid-out bounds into SetInputRegion once
+	// the initial frame paints.
 	if a.toolbarState.Mode.Peek() != ink.ToolPassThrough {
 		root.Focus()
 		if c != nil {
@@ -831,6 +980,8 @@ func (a *AppController) Mount(c *ui.Context) ui.Element {
 				}
 			})
 		}
+	} else if c != nil {
+		c.Post(a.OnToolbarBoundsChanged)
 	}
 
 	return root
