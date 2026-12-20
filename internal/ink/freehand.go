@@ -88,6 +88,110 @@ func GenerateStrokeOutlineWithOptions(points []RawPoint, style StrokeStyle, isCo
 	return generateFreehandOutline(pts, effectiveStyle, isComplete)
 }
 
+// GenerateLigatureSubStrokes evaluates Continuous Chinese Cursive Ligature Mode
+// ("中文一笔连写 + 自动游丝") on points, modulates per-sample brush radius by
+// LigatureSample.WidthScale (1.0 -> 0.20), builds the full continuous closed
+// outline without breaks, and slices contiguous quantized alpha runs into
+// []StrokeSegment overlapping by 1 sample at every seam for zero hairline gaps.
+func GenerateLigatureSubStrokes(points []RawPoint, style StrokeStyle, cfg LigatureConfig, isComplete bool) (fullOutline [][2]float64, segments []StrokeSegment) {
+	if len(points) == 0 {
+		return nil, nil
+	}
+	sanitized := sanitizeLigatureConfig(cfg)
+	ligSamples := AnalyzeLigature(points, sanitized)
+	return generateLigatureSubStrokesInternal(points, style, ligSamples, sanitized, isComplete)
+}
+
+// GenerateLigatureSubStrokesWithSamples is like GenerateLigatureSubStrokes but
+// accepts precomputed LigatureSamples (e.g. from an incremental LigatureAnalyzer)
+// corresponding 1-to-1 with points. If len(ligSamples) != len(points), missing
+// entries default to solid LigatureWriting (WidthScale=1.0, AlphaScale=1.0).
+func GenerateLigatureSubStrokesWithSamples(points []RawPoint, style StrokeStyle, ligSamples []LigatureSample, isComplete bool) (fullOutline [][2]float64, segments []StrokeSegment) {
+	if len(points) == 0 {
+		return nil, nil
+	}
+	cfg := DefaultLigatureConfig()
+	cfg.Enabled = true
+	// Infer JumpAlphaScale from precomputed samples if they go below default.
+	minAlpha := 1.0
+	for _, s := range ligSamples {
+		if isFinite(s.AlphaScale) && s.AlphaScale > 0 && s.AlphaScale < minAlpha {
+			minAlpha = s.AlphaScale
+		}
+	}
+	if minAlpha < 1.0 {
+		cfg.JumpAlphaScale = clamp(minAlpha, 0.05, 1.0)
+	}
+	aligned := alignLigatureSamples(len(points), ligSamples)
+	return generateLigatureSubStrokesInternal(points, style, aligned, cfg, isComplete)
+}
+
+func alignLigatureSamples(n int, src []LigatureSample) []LigatureSample {
+	out := make([]LigatureSample, n)
+	for i := 0; i < n; i++ {
+		if i < len(src) {
+			s := src[i]
+			if !isFinite(s.WidthScale) || s.WidthScale <= 0 {
+				s.WidthScale = 1.0
+			} else {
+				s.WidthScale = clamp(s.WidthScale, 0.05, 1.0)
+			}
+			if !isFinite(s.AlphaScale) || s.AlphaScale <= 0 {
+				s.AlphaScale = 1.0
+			} else {
+				s.AlphaScale = clamp(s.AlphaScale, 0.05, 1.0)
+			}
+			out[i] = s
+		} else {
+			out[i] = LigatureSample{State: LigatureWriting, WidthScale: 1.0, AlphaScale: 1.0}
+		}
+	}
+	return out
+}
+
+func generateLigatureSubStrokesInternal(points []RawPoint, style StrokeStyle, ligSamples []LigatureSample, cfg LigatureConfig, isComplete bool) ([][2]float64, []StrokeSegment) {
+	if len(points) == 0 {
+		return nil, nil
+	}
+	baseWidth := style.BaseWidth
+	if !isFinite(baseWidth) || baseWidth <= 0 {
+		baseWidth = DefaultPenWidth
+	}
+	halfW := baseWidth * 0.5
+
+	pts, lig := cleanPointsWithSamples(points, ligSamples)
+	if len(pts) == 0 {
+		return nil, nil
+	}
+
+	totalLen := polylineLength(pts)
+	if len(pts) == 1 || totalLen < 0.5 {
+		r := halfW
+		if style.Mode == ToolPen && style.Thinning > 0 {
+			r = halfW * (1.0 + 0.25*ClampThinning(style.Thinning))
+		}
+		if len(lig) > 0 && isFinite(lig[0].WidthScale) && lig[0].WidthScale > 0 {
+			r *= clamp(lig[0].WidthScale, 0.05, 1.0)
+		}
+		dot := generateCirclePolygon(pts[0].Vec2(), math.Max(r, 0.5), 16)
+		alpha := 1.0
+		if len(lig) > 0 && isFinite(lig[0].AlphaScale) && lig[0].AlphaScale > 0 {
+			alpha = clamp(lig[0].AlphaScale, 0.05, 1.0)
+		}
+		return dot, []StrokeSegment{{Outline: clonePolygon(dot), AlphaScale: alpha}}
+	}
+
+	effectiveStyle := style
+	effectiveStyle.BaseWidth = baseWidth
+	if style.Mode == ToolHighlighter {
+		effectiveStyle.Thinning = 0
+		effectiveStyle.StartTaper = 0
+		effectiveStyle.EndTaper = 0
+	}
+
+	return generateFreehandOutlineWithLigature(pts, lig, effectiveStyle, cfg, isComplete)
+}
+
 type strokeSample struct {
 	pos      Vec2
 	dir      Vec2    // unit direction from previous sample
@@ -98,9 +202,21 @@ type strokeSample struct {
 }
 
 func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool) [][2]float64 {
+	outline, _ := generateFreehandOutlineWithLigature(pts, nil, style, DefaultLigatureConfig(), isComplete)
+	return outline
+}
+
+func generateFreehandOutlineWithLigature(pts []RawPoint, ligSamples []LigatureSample, style StrokeStyle, ligCfg LigatureConfig, isComplete bool) ([][2]float64, []StrokeSegment) {
+	hasLigature := len(ligSamples) == len(pts) && len(ligSamples) > 0
+
 	// Subdivide sparse segments (e.g. a fast 2-point flick or 8px quick drag)
 	// so start/end tapers never collapse the stroke body to sub-pixel thickness.
-	pts = subdivideSparsePoints(pts, math.Min(12.0, math.Max(style.BaseWidth, 2.0)))
+	maxSegLen := math.Min(12.0, math.Max(style.BaseWidth, 2.0))
+	if hasLigature {
+		pts, ligSamples = subdivideSparsePointsWithSamples(pts, ligSamples, maxSegLen)
+	} else {
+		pts = subdivideSparsePoints(pts, maxSegLen)
+	}
 	n := len(pts)
 	halfW := style.BaseWidth * 0.5
 	thinning := ClampThinning(style.Thinning)
@@ -174,7 +290,12 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 
 	totalLen := cumDist
 	if totalLen <= 1e-6 {
-		return generateCirclePolygon(pts[0].Vec2(), halfW, 16)
+		dot := generateCirclePolygon(pts[0].Vec2(), halfW, 16)
+		if !hasLigature {
+			return dot, nil
+		}
+		alpha := clamp(ligSamples[0].AlphaScale, 0.05, 1.0)
+		return dot, []StrokeSegment{{Outline: clonePolygon(dot), AlphaScale: alpha}}
 	}
 
 	// Disable taper on very short micro-strokes (dots, commas, Chinese 点) so
@@ -199,7 +320,8 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 
 	// Pass 2: map smoothed pressure to steady Chinese-tuned width range
 	// [0.75x, 1.15x] of BaseWidth (modulated by Thinning), clamp per-step
-	// radius delta to eliminate sausage-link twitching, then apply tapers.
+	// radius delta to eliminate sausage-link twitching, then apply tapers and
+	// optional silk-thread ligature WidthScale modulation.
 	thinningNorm := thinning / MaxThinning
 	maxDeltaR := math.Max(halfW*maxStepRadiusDeltaRatio, 0.06)
 	var prevBodyR float64
@@ -243,16 +365,35 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 			r *= minEndFactor + (1.0-minEndFactor)*ease
 		}
 
-		samples[i].radius = math.Max(r, 0.25)
+		// Modulate brush radius by ligature WidthScale (1.0 -> 0.20) after bodyR
+		// clamping so the 3–4 frame silk-thread thinning transition stays crisp.
+		minFloor := 0.25
+		if hasLigature {
+			ws := clamp(ligSamples[i].WidthScale, 0.05, 1.0)
+			r *= ws
+			if ws < 1.0 {
+				minFloor = 0.20
+			}
+		}
+
+		samples[i].radius = math.Max(r, minFloor)
 	}
 
 	// Pass 3: compute left and right normal-offset contours with outer arc caps
 	// at sharp corners (prevents self-intersection on Chinese 竖钩 / 横折 turns).
 	leftPts := make([][2]float64, 0, n+16)
 	rightPts := make([][2]float64, 0, n+16)
+	var leftRanges [][2]int
+	var rightRanges [][2]int
+	if hasLigature {
+		leftRanges = make([][2]int, n)
+		rightRanges = make([][2]int, n)
+	}
 
 	for i := 0; i < n; i++ {
 		s := samples[i]
+		lStart := len(leftPts)
+		rStart := len(rightPts)
 		var tangent Vec2
 		isSharpCorner := false
 
@@ -295,12 +436,16 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 				appendArc(&leftPts, s.pos, prevLeft, nextLeft, s.radius, 5, false)
 				rightPts = append(rightPts, s.pos.Add(tangent.PerpRight().Scale(s.radius)).ToArray())
 			}
-			continue
+		} else {
+			nLeft := tangent.PerpLeft()
+			leftPts = append(leftPts, s.pos.Add(nLeft.Scale(s.radius)).ToArray())
+			rightPts = append(rightPts, s.pos.Sub(nLeft.Scale(s.radius)).ToArray())
 		}
 
-		nLeft := tangent.PerpLeft()
-		leftPts = append(leftPts, s.pos.Add(nLeft.Scale(s.radius)).ToArray())
-		rightPts = append(rightPts, s.pos.Sub(nLeft.Scale(s.radius)).ToArray())
+		if hasLigature {
+			leftRanges[i] = [2]int{lStart, len(leftPts)}
+			rightRanges[i] = [2]int{rStart, len(rightPts)}
+		}
 	}
 
 	// Pass 4: End cap (tapered trailing-velocity tip vs rounded semicircular cap).
@@ -344,7 +489,142 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 		outline = append(outline, rightPts[i])
 	}
 	outline = append(outline, startCap...)
-	return outline
+
+	if !hasLigature {
+		return outline, nil
+	}
+
+	// Pass 6: Slice contiguous quantized alpha runs into []StrokeSegment
+	// overlapping by 1 sample point at each seam so there are zero hairline gaps.
+	segments := sliceLigatureSegments(n, ligSamples, ligCfg, leftPts, rightPts, leftRanges, rightRanges, startCap, endCap, outline)
+	return outline, segments
+}
+
+func sliceLigatureSegments(
+	n int,
+	ligSamples []LigatureSample,
+	cfg LigatureConfig,
+	leftPts, rightPts [][2]float64,
+	leftRanges, rightRanges [][2]int,
+	startCap, endCap [][2]float64,
+	fullOutline [][2]float64,
+) []StrokeSegment {
+	if n < 2 {
+		if len(fullOutline) == 0 {
+			return nil
+		}
+		alpha := 1.0
+		if len(ligSamples) > 0 {
+			alpha = clamp(ligSamples[0].AlphaScale, 0.05, 1.0)
+		}
+		return []StrokeSegment{{Outline: clonePolygon(fullOutline), AlphaScale: alpha}}
+	}
+
+	minAlpha := clamp(cfg.JumpAlphaScale, 0.05, 1.0)
+	for _, s := range ligSamples {
+		if isFinite(s.AlphaScale) && s.AlphaScale > 0 && s.AlphaScale < minAlpha {
+			minAlpha = clamp(s.AlphaScale, 0.05, 1.0)
+		}
+	}
+	levels := cfg.TransitionFrames
+	if levels < 2 {
+		levels = 2
+	} else if levels > 8 {
+		levels = 8
+	}
+	span := 1.0 - minAlpha
+
+	quantize := func(a float64) (int, float64) {
+		a = clamp(a, minAlpha, 1.0)
+		if span <= 1e-4 {
+			return levels, 1.0
+		}
+		norm := clamp((a-minAlpha)/span, 0.0, 1.0)
+		bucket := int(math.Round(norm * float64(levels)))
+		if bucket <= 0 {
+			return 0, minAlpha
+		}
+		if bucket >= levels {
+			return levels, 1.0
+		}
+		return bucket, minAlpha + (float64(bucket)/float64(levels))*span
+	}
+
+	numEdges := n - 1
+	edgeBucket := make([]int, numEdges)
+	edgeAlpha := make([]float64, numEdges)
+	for e := 0; e < numEdges; e++ {
+		raw := 0.5 * (ligSamples[e].AlphaScale + ligSamples[e+1].AlphaScale)
+		edgeBucket[e], edgeAlpha[e] = quantize(raw)
+	}
+
+	// Count runs to check fast path (single uniform alpha across whole stroke).
+	var segments []StrokeSegment
+	runStart := 0
+	for runStart < numEdges {
+		b := edgeBucket[runStart]
+		alpha := edgeAlpha[runStart]
+		runEnd := runStart
+		for runEnd+1 < numEdges && edgeBucket[runEnd+1] == b {
+			runEnd++
+		}
+
+		segStart := runStart
+		segEnd := runEnd + 1 // overlaps with next segment at segEnd (1 shared sample)
+
+		if segStart == 0 && segEnd == n-1 {
+			return []StrokeSegment{{
+				Outline:    clonePolygon(fullOutline),
+				AlphaScale: alpha,
+			}}
+		}
+
+		l0, l1 := leftRanges[segStart][0], leftRanges[segEnd][1]
+		r0, r1 := rightRanges[segStart][0], rightRanges[segEnd][1]
+
+		capExtra := 0
+		if segStart == 0 {
+			capExtra += len(startCap)
+		}
+		if segEnd == n-1 {
+			capExtra += len(endCap)
+		}
+
+		poly := make([][2]float64, 0, (l1-l0)+(r1-r0)+capExtra)
+		poly = append(poly, leftPts[l0:l1]...)
+		if segEnd == n-1 {
+			poly = append(poly, endCap...)
+		}
+		for k := r1 - 1; k >= r0; k-- {
+			poly = append(poly, rightPts[k])
+		}
+		if segStart == 0 {
+			poly = append(poly, startCap...)
+		}
+
+		if len(poly) >= 3 {
+			segments = append(segments, StrokeSegment{
+				Outline:    poly,
+				AlphaScale: alpha,
+			})
+		}
+
+		runStart = runEnd + 1
+	}
+
+	if len(segments) == 0 && len(fullOutline) >= 3 {
+		return []StrokeSegment{{Outline: clonePolygon(fullOutline), AlphaScale: 1.0}}
+	}
+	return segments
+}
+
+func clonePolygon(src [][2]float64) [][2]float64 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([][2]float64, len(src))
+	copy(dst, src)
+	return dst
 }
 
 // computeTrailingDirection calculates a recency-weighted velocity direction from
@@ -436,8 +716,18 @@ func BuildStroke(points []RawPoint, style StrokeStyle, snapped *SnappedShape) *S
 		s.Outline, s.Contours = GenerateShapeOutline(snapped, style)
 		if len(s.Outline) == 0 && len(s.Contours) == 0 && len(ptsCopy) > 0 {
 			s.SnappedShape = nil
-			s.Outline = GenerateStrokeOutline(ptsCopy, style)
+			if style.LigatureEnabled && style.Mode == ToolPen {
+				cfg := DefaultLigatureConfig()
+				cfg.Enabled = true
+				s.Outline, s.SubStrokes = GenerateLigatureSubStrokes(ptsCopy, style, cfg, true)
+			} else {
+				s.Outline = GenerateStrokeOutline(ptsCopy, style)
+			}
 		}
+	} else if style.LigatureEnabled && style.Mode == ToolPen {
+		cfg := DefaultLigatureConfig()
+		cfg.Enabled = true
+		s.Outline, s.SubStrokes = GenerateLigatureSubStrokes(ptsCopy, style, cfg, true)
 	} else {
 		s.Outline = GenerateStrokeOutline(ptsCopy, style)
 	}
@@ -672,6 +962,109 @@ func cleanPoints(points []RawPoint) []RawPoint {
 		out[len(out)-1].T = lastFinite.T
 	}
 	return out
+}
+
+func cleanPointsWithSamples(points []RawPoint, ligSamples []LigatureSample) ([]RawPoint, []LigatureSample) {
+	if len(points) == 0 {
+		return nil, nil
+	}
+	aligned := alignLigatureSamples(len(points), ligSamples)
+	outPts := make([]RawPoint, 0, len(points))
+	outLig := make([]LigatureSample, 0, len(points))
+	var lastFinite RawPoint
+	hasFinite := false
+	for i, curr := range points {
+		if !isFinite(curr.X) || !isFinite(curr.Y) {
+			continue
+		}
+		lastFinite = curr
+		hasFinite = true
+		if len(outPts) == 0 {
+			outPts = append(outPts, curr)
+			outLig = append(outLig, aligned[i])
+			continue
+		}
+		prev := outPts[len(outPts)-1]
+		dx := curr.X - prev.X
+		dy := curr.Y - prev.Y
+		if dx*dx+dy*dy >= 0.04 { // >= 0.2px
+			outPts = append(outPts, curr)
+			outLig = append(outLig, aligned[i])
+		}
+	}
+	if !hasFinite || len(outPts) == 0 {
+		return nil, nil
+	}
+	if !lastFinite.T.IsZero() && lastFinite.T.After(outPts[len(outPts)-1].T) {
+		outPts[len(outPts)-1].T = lastFinite.T
+	}
+	return outPts, outLig
+}
+
+func subdivideSparsePointsWithSamples(pts []RawPoint, lig []LigatureSample, maxSegLen float64) ([]RawPoint, []LigatureSample) {
+	if len(pts) < 2 || maxSegLen <= 0 {
+		return pts, lig
+	}
+	needsSplit := false
+	maxSq := maxSegLen * maxSegLen
+	for i := 1; i < len(pts); i++ {
+		dx := pts[i].X - pts[i-1].X
+		dy := pts[i].Y - pts[i-1].Y
+		if dx*dx+dy*dy > maxSq {
+			needsSplit = true
+			break
+		}
+	}
+	if !needsSplit {
+		return pts, lig
+	}
+
+	outPts := make([]RawPoint, 0, len(pts)*2)
+	outLig := make([]LigatureSample, 0, len(pts)*2)
+	outPts = append(outPts, pts[0])
+	outLig = append(outLig, lig[0])
+	for i := 1; i < len(pts); i++ {
+		a := pts[i-1]
+		b := pts[i]
+		sa := lig[i-1]
+		sb := lig[i]
+		dist := math.Hypot(b.X-a.X, b.Y-a.Y)
+		if dist > maxSegLen {
+			steps := int(math.Ceil(dist / maxSegLen))
+			if steps > 64 {
+				steps = 64
+			}
+			var dt time.Duration
+			hasTime := !a.T.IsZero() && !b.T.IsZero()
+			if hasTime {
+				dt = b.T.Sub(a.T)
+			}
+			for s := 1; s < steps; s++ {
+				u := float64(s) / float64(steps)
+				var ts time.Time
+				if hasTime {
+					ts = a.T.Add(time.Duration(float64(dt) * u))
+				}
+				state := sa.State
+				if u >= 0.5 {
+					state = sb.State
+				}
+				outPts = append(outPts, RawPoint{
+					X: a.X + (b.X-a.X)*u,
+					Y: a.Y + (b.Y-a.Y)*u,
+					T: ts,
+				})
+				outLig = append(outLig, LigatureSample{
+					State:      state,
+					WidthScale: sa.WidthScale + (sb.WidthScale-sa.WidthScale)*u,
+					AlphaScale: sa.AlphaScale + (sb.AlphaScale-sa.AlphaScale)*u,
+				})
+			}
+		}
+		outPts = append(outPts, b)
+		outLig = append(outLig, sb)
+	}
+	return outPts, outLig
 }
 
 func subdivideSparsePoints(pts []RawPoint, maxSegLen float64) []RawPoint {

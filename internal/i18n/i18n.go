@@ -155,6 +155,8 @@ type Strings struct {
 	PrecisionScaleSliderLbl  string
 	BeautifyEnabledLabel     string
 	PredictionEnabledLabel   string
+	LigatureModeLabel        string
+	LigatureModeTooltip      string
 	ZoomScaleLabel           string
 	ZoomScaleSliderLabel     string
 	ZoomDwellLabel           string
@@ -384,6 +386,8 @@ var catalogZhCN = Strings{
 	PrecisionScaleSliderLbl: "降速系数滑块",
 	BeautifyEnabledLabel:    "抬笔自动美化",
 	PredictionEnabledLabel:  "1帧运动预测",
+	LigatureModeLabel:       "连写模式",
+	LigatureModeTooltip:     "中文一笔连写 · 自动行书游丝",
 	ZoomScaleLabel:          "书写盒放大倍数",
 	ZoomScaleSliderLabel:   "书写盒放大倍数滑块",
 	ZoomDwellLabel:         "书写盒自动落笔延迟",
@@ -519,6 +523,8 @@ var catalogEn = Strings{
 	PrecisionScaleSliderLbl: "Slowdown Ratio Slider",
 	BeautifyEnabledLabel:    "Post-Stroke Beautify",
 	PredictionEnabledLabel:  "1-Frame Prediction",
+	LigatureModeLabel:       "Cursive Ligature",
+	LigatureModeTooltip:     "Continuous Chinese cursive silk-thread ligatures",
 	ZoomScaleLabel:          "Zoom Box Scale",
 	ZoomScaleSliderLabel:   "Zoom Box Scale Slider",
 	ZoomDwellLabel:         "Zoom Box Dwell Delay",
@@ -654,6 +660,8 @@ var catalogEo = Strings{
 	PrecisionScaleSliderLbl: "Ŝovilo de malrapidiga faktoro",
 	BeautifyEnabledLabel:    "Post-streka beligo",
 	PredictionEnabledLabel:  "1-kadra antaŭdiro",
+	LigatureModeLabel:       "Kursiva ligaturo",
+	LigatureModeTooltip:     "Kontinua ĉina manskribo · aŭtomataj ligaturoj",
 	ZoomScaleLabel:          "Skalo de zoma skribujo",
 	ZoomScaleSliderLabel:   "Ŝovilo de zoma skalo",
 	ZoomDwellLabel:         "Atendoprokrasto de skribujo",

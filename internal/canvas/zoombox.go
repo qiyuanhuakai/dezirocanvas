@@ -87,6 +87,7 @@ type ZoomBoxConfig struct {
 	Locale            *ui.Signal[i18n.Locale]
 	BeautifyEnabled   *bool // nil defaults to true
 	PredictionEnabled *bool // nil defaults to true
+	LigatureMode      bool  // opt-in Continuous Chinese Cursive Ligature Mode
 	InputConfig       ink.InputConfig
 	StyleProvider func() ink.StrokeStyle
 	IsDark        func() bool
@@ -129,9 +130,11 @@ type ZoomBox struct {
 	beautifyEnabled   bool
 	predictionEnabled bool
 	predictionHorizon time.Duration
+	ligatureMode      bool
 	pendingStrokes    []*ink.Stroke
-	activeOutline  [][2]float64
-	activeStyle    ink.StrokeStyle
+	activeOutline     [][2]float64
+	activeSubStrokes  []ink.StrokeSegment
+	activeStyle       ink.StrokeStyle
 
 	dwellPending  bool
 	lastPenUpTime time.Time
@@ -231,6 +234,7 @@ func NewZoomBox(cfg ZoomBoxConfig) *ZoomBox {
 		beautifyEnabled:   beautifyEnabled,
 		predictionEnabled: predictionEnabled,
 		predictionHorizon: ink.DefaultPredictionHorizon,
+		ligatureMode:      cfg.LigatureMode,
 		statusTextSig:     ui.NewSignal(""),
 		statusRevSig:  ui.NewSignal(uint64(0)),
 		scaleSig:      ui.NewSignal(scale),
@@ -418,6 +422,7 @@ func (z *ZoomBox) SetOpen(open bool) bool {
 		z.input.Cancel()
 		z.restoreTouchpadInputConfigLocked()
 		z.activeOutline = nil
+		z.activeSubStrokes = nil
 		z.dwellPending = false
 		z.padRect = ui.Rect{}
 	}
@@ -436,6 +441,7 @@ func (z *ZoomBox) CloseAndClear() {
 	z.input.Cancel()
 	z.pendingStrokes = nil
 	z.activeOutline = nil
+	z.activeSubStrokes = nil
 	z.dwellPending = false
 	z.open = false
 	z.padRect = ui.Rect{}
@@ -465,6 +471,7 @@ func (z *ZoomBox) ClearPending() {
 	z.input.Cancel()
 	z.pendingStrokes = nil
 	z.activeOutline = nil
+	z.activeSubStrokes = nil
 	z.dwellPending = false
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
@@ -663,6 +670,25 @@ func (z *ZoomBox) SetPredictionEnabled(enabled bool) {
 	z.mu.Lock()
 	z.predictionEnabled = enabled
 	if z.input.IsDrawing() {
+		z.updateActiveOutlineLocked()
+	}
+	z.mu.Unlock()
+	z.Repaint()
+}
+
+// LigatureMode reports whether Continuous Chinese Cursive Ligature Mode is enabled inside the ZoomBox.
+func (z *ZoomBox) LigatureMode() bool {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.ligatureMode
+}
+
+// SetLigatureMode toggles Continuous Chinese Cursive Ligature Mode inside the ZoomBox.
+func (z *ZoomBox) SetLigatureMode(enabled bool) {
+	z.mu.Lock()
+	z.ligatureMode = enabled
+	if z.input.IsDrawing() && z.activeStyle.Mode == ink.ToolPen {
+		z.activeStyle.LigatureEnabled = enabled
 		z.updateActiveOutlineLocked()
 	}
 	z.mu.Unlock()
@@ -940,6 +966,7 @@ func (z *ZoomBox) cancelTouchpadStroke() {
 	z.input.Cancel()
 	z.restoreTouchpadInputConfigLocked()
 	z.activeOutline = nil
+	z.activeSubStrokes = nil
 	statusMsg := z.formatStatusTextLocked(z.peekLocale())
 	onState := z.onStateChange
 	z.mu.Unlock()
@@ -1002,13 +1029,14 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 		warpRes = res
 		if res.Action == ink.ActionStrokeEnd && len(res.Points) > 0 {
 			pts := z.beautifyLocalPointsLocked(res.Points)
-			st := ink.BuildStroke(pts, z.activeStyle, nil)
+			st := z.buildLocalStrokeLocked(pts, z.activeStyle)
 			if st != nil {
 				st.FinishedAt = now
 				z.pendingStrokes = append(z.pendingStrokes, st)
 			}
 		}
 		z.activeOutline = nil
+		z.activeSubStrokes = nil
 	}
 
 	if len(z.pendingStrokes) == 0 {
@@ -1037,6 +1065,7 @@ func (z *ZoomBox) Commit(now time.Time) []*ink.Stroke {
 
 	z.pendingStrokes = nil
 	z.activeOutline = nil
+	z.activeSubStrokes = nil
 	z.commitCount++
 
 	if len(transformed) > 0 {
@@ -1078,6 +1107,7 @@ func (z *ZoomBox) PreviewCanvasStrokes() []*ink.Stroke {
 		activePts = z.input.ActivePoints()
 	}
 	activeStyle := z.activeStyle
+	ligCfg := z.scaledLigatureConfigLocked()
 	z.mu.Unlock()
 
 	out := make([]*ink.Stroke, 0, len(pending)+1)
@@ -1087,7 +1117,7 @@ func (z *ZoomBox) PreviewCanvasStrokes() []*ink.Stroke {
 		}
 	}
 	if len(activePts) > 0 {
-		if active := ink.BuildStroke(activePts, activeStyle, nil); active != nil {
+		if active := buildZoomStroke(activePts, activeStyle, ligCfg, false); active != nil {
 			if t := active.Transform(inv, inv, ax, ay); t != nil {
 				out = append(out, t)
 			}
@@ -1366,6 +1396,7 @@ func (z *ZoomBox) drawPad(p *ui.Painter, r ui.Rect) {
 	pending := make([]*ink.Stroke, len(z.pendingStrokes))
 	copy(pending, z.pendingStrokes)
 	activeOutline := cloneOutline(z.activeOutline)
+	activeSubStrokes := cloneStrokeSegments(z.activeSubStrokes)
 	activeStyle := z.activeStyle
 	isDrawing := z.input.IsDrawing()
 	isPenDown := z.input.IsPenDown()
@@ -1390,12 +1421,16 @@ func (z *ZoomBox) drawPad(p *ui.Painter, r ui.Rect) {
 				}
 			}
 
-			if isDrawing && len(activeOutline) >= 3 {
-				subpaths := [][][2]float64{activeOutline}
-				if activeStyle.Mode == ink.ToolLaser {
-					drawLaserSubpaths(p, subpaths, activeStyle, 1.0)
-				} else if path := BuildUIPath(subpaths); path != nil {
-					p.FillPath(path, inkColorToStyle(activeStyle.EffectiveColor(), 1.0))
+			if isDrawing && (len(activeSubStrokes) > 0 || len(activeOutline) >= 3) {
+				if activeStyle.Mode == ink.ToolPen && len(activeSubStrokes) > 0 {
+					drawStrokeSegmentsOnPainter(p, activeSubStrokes, activeStyle.EffectiveColor(), 1.0)
+				} else {
+					subpaths := [][][2]float64{activeOutline}
+					if activeStyle.Mode == ink.ToolLaser {
+						drawLaserSubpaths(p, subpaths, activeStyle, 1.0)
+					} else if path := BuildUIPath(subpaths); path != nil {
+						p.FillPath(path, inkColorToStyle(activeStyle.EffectiveColor(), 1.0))
+					}
 				}
 			}
 
@@ -1413,6 +1448,9 @@ func (z *ZoomBox) applyInputResultLocked(res ink.InputResult, baseStyle ink.Stro
 		z.cancelDwellTimerLocked()
 		z.dwellPending = false
 		z.activeStyle = zoomStyleWithScale(baseStyle, z.scale)
+		if z.activeStyle.Mode == ink.ToolPen {
+			z.activeStyle.LigatureEnabled = z.ligatureMode
+		}
 		z.updateActiveOutlineLocked()
 
 	case ink.ActionStrokeUpdate:
@@ -1420,9 +1458,10 @@ func (z *ZoomBox) applyInputResultLocked(res ink.InputResult, baseStyle ink.Stro
 
 	case ink.ActionStrokeEnd:
 		z.activeOutline = nil
+		z.activeSubStrokes = nil
 		if len(res.Points) > 0 {
 			pts := z.beautifyLocalPointsLocked(res.Points)
-			st := ink.BuildStroke(pts, z.activeStyle, nil)
+			st := z.buildLocalStrokeLocked(pts, z.activeStyle)
 			if st != nil {
 				st.FinishedAt = now
 				z.pendingStrokes = append(z.pendingStrokes, st)
@@ -1441,6 +1480,11 @@ func (z *ZoomBox) beautifyLocalPointsLocked(points []ink.RawPoint) []ink.RawPoin
 	if !z.beautifyEnabled || !z.activeStyle.Mode.IsDrawingTool() || len(points) < 3 {
 		return points
 	}
+	// Skip post-stroke simplification when Cursive Ligature Mode is active on Pen
+	// strokes so raw SpringFilter timestamps stay 1:1 with live pad preview.
+	if z.activeStyle.LigatureEnabled && z.activeStyle.Mode == ink.ToolPen {
+		return points
+	}
 	cfg := ink.DefaultBeautifyConfig()
 	cfg.Enabled = true
 	// Scale pixel tolerances by z.scale so after 1/scale commit onto the main
@@ -1448,6 +1492,50 @@ func (z *ZoomBox) beautifyLocalPointsLocked(points []ink.RawPoint) []ink.RawPoin
 	cfg.Epsilon *= z.scale
 	cfg.MaxDeviation *= z.scale
 	return ink.BeautifyStroke(points, cfg)
+}
+
+// scaledLigatureConfigLocked scales length, speed, and acceleration ligature
+// thresholds proportionally by z.scale so the ZoomBox pad matches screen-space
+// kinematics (e.g., 25px canvas MinJumpLength -> 62.5px at 2.5x).
+func (z *ZoomBox) scaledLigatureConfigLocked() ink.LigatureConfig {
+	cfg := ink.DefaultLigatureConfig()
+	cfg.Enabled = z.ligatureMode
+	s := z.scale
+	if s <= 0 {
+		s = DefaultZoomScale
+	}
+	cfg.MinJumpLength *= s
+	cfg.ReverseSpeedThreshold *= s
+	cfg.StopSpeedThreshold *= s
+	cfg.AccelPulseThreshold *= s
+	cfg.ExitSpeedThreshold *= s
+	return cfg
+}
+
+func (z *ZoomBox) buildLocalStrokeLocked(pts []ink.RawPoint, stStyle ink.StrokeStyle) *ink.Stroke {
+	return buildZoomStroke(pts, stStyle, z.scaledLigatureConfigLocked(), true)
+}
+
+func buildZoomStroke(pts []ink.RawPoint, stStyle ink.StrokeStyle, ligCfg ink.LigatureConfig, isComplete bool) *ink.Stroke {
+	if len(pts) == 0 {
+		return nil
+	}
+	if stStyle.LigatureEnabled && stStyle.Mode == ink.ToolPen && ligCfg.Enabled {
+		plainStyle := stStyle
+		plainStyle.LigatureEnabled = false
+		st := ink.BuildStroke(pts, plainStyle, nil)
+		if st == nil {
+			return nil
+		}
+		outline, segs := ink.GenerateLigatureSubStrokes(pts, stStyle, ligCfg, isComplete)
+		st.Style.LigatureEnabled = true
+		if len(outline) > 0 {
+			st.Outline = outline
+		}
+		st.SubStrokes = segs
+		return st
+	}
+	return ink.BuildStroke(pts, stStyle, nil)
 }
 
 func (z *ZoomBox) updateActiveOutlineLocked() {
@@ -1459,9 +1547,15 @@ func (z *ZoomBox) updateActiveOutlineLocked() {
 	}
 	if len(pts) == 0 {
 		z.activeOutline = nil
+		z.activeSubStrokes = nil
+		return
+	}
+	if z.activeStyle.LigatureEnabled && z.activeStyle.Mode == ink.ToolPen && z.ligatureMode {
+		z.activeOutline, z.activeSubStrokes = ink.GenerateLigatureSubStrokes(pts, z.activeStyle, z.scaledLigatureConfigLocked(), false)
 		return
 	}
 	z.activeOutline = ink.GenerateStrokeOutlineWithOptions(pts, z.activeStyle, false)
+	z.activeSubStrokes = nil
 }
 
 func (z *ZoomBox) maybeWarpCursor(res ink.InputResult, padRect ui.Rect, padBox ui.Element, onWarp func(canvasX, canvasY float64) bool) {

@@ -42,6 +42,16 @@ func (z *polygonRasterizer) rasterizeStroke(dst *image.RGBA, st *ink.Stroke, dpi
 	if dst == nil || st == nil || alphaMul <= 0 {
 		return
 	}
+	if len(st.SubStrokes) > 0 {
+		rgba := st.Style.EffectiveColor()
+		for _, seg := range st.SubStrokes {
+			if len(seg.Outline) < 3 || seg.AlphaScale <= 0 {
+				continue
+			}
+			z.rasterizeContours(dst, [][][2]float64{seg.Outline}, rgba, dpiScale, alphaMul*clampFloat(seg.AlphaScale, 0, 1), false, 0, 0)
+		}
+		return
+	}
 	subpaths := st.Subpaths()
 	if len(subpaths) == 0 {
 		return

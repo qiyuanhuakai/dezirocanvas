@@ -169,6 +169,7 @@ func NewAppController(host overlayHost) *AppController {
 		PrecisionScale:    toolbarState.PrecisionScale.Peek(),
 		BeautifyEnabled:   &beautifyEnabled,
 		PredictionEnabled: &predictionEnabled,
+		LigatureMode:      toolbarState.LigatureMode.Peek(),
 		ShapeSnapping:     toolbarState.ShapeSnapping.Peek(),
 		ZoomScale:         toolbarState.ZoomScale.Peek(),
 		ZoomDwellDuration: toolbarState.ZoomDwellDuration(),
@@ -236,6 +237,9 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnPredictionChange: func(enabled bool) {
 			a.canvasCtrl.SetPredictionEnabled(enabled)
+		},
+		OnLigatureModeChange: func(enabled bool) {
+			a.canvasCtrl.SetLigatureMode(enabled)
 		},
 		OnZoomScaleChange: func(scale float64) {
 			a.canvasCtrl.SetZoomScale(scale)

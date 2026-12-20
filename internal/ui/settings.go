@@ -394,6 +394,16 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						}
 					})
 
+				// 7.5. Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动行书游丝").
+				form.Toggle(c, sp.state.LigatureMode, str.LigatureModeLabel).
+					Tooltip(str.LigatureModeTooltip).
+					OnChange(func() {
+						enabled := sp.state.LigatureMode.Peek()
+						if sp.cb.OnLigatureModeChange != nil {
+							sp.cb.OnLigatureModeChange(enabled)
+						}
+					})
+
 				// 8. Zoom Box Magnification slider ([1.5..4.0]).
 				form.Row(c, patterns.FormRowOptions{Stacked: true}).Children(func() {
 					mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {

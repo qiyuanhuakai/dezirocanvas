@@ -797,3 +797,183 @@ func TestMountedZoomBoxSniperKeyUpCursorWarpTranslation(t *testing.T) {
 	t.Run("warp_true", func(t *testing.T) { runCase(t, true) })
 	t.Run("warp_false", func(t *testing.T) { runCase(t, false) })
 }
+
+// TestMountedLigatureModeSilkThreadAlphaAndSnapSuppression verifies:
+//  1. With LigatureMode enabled, a continuous Chinese cursive stroke containing
+//     grounded WRITING segments and a high-speed upward ballistic JUMPING return
+//     produces variable-alpha SubStrokes that bake onto the Static Layer RGBA
+//     buffer with clearly distinct alpha (solid WRITING >= 220 vs translucent
+//     silk-thread JUMPING in (0, 140]).
+//  2. Dwell Shape Snapping is strictly suppressed while LigatureMode is enabled,
+//     and resumes cleanly once LigatureMode is disabled.
+//  3. ZoomBox scales ligature length/speed thresholds proportionally by ZoomScale
+//     and preserves silk-thread SubStrokes across 1/scale Commit onto the main doc.
+func TestMountedLigatureModeSilkThreadAlphaAndSnapSuppression(t *testing.T) {
+	ctrl := NewController(Config{
+		Mode:            ink.ToolPen,
+		Color:           ink.RGB(0xE5, 0x39, 0x35),
+		BaseWidth:       6.0,
+		Smoothing:       0.0, // raw deterministic kinematics for exact coordinate probing
+		BeautifyEnabled: boolPtr(true), // real app default: must NOT distort ligature kinematics on pen-up
+		ShapeSnapping:   true,
+		LigatureMode:    true,
+		ZoomScale:       2.5,
+		MouseFallback:   boolPtr(true),
+	})
+
+	tester := ui.NewTester(func() {
+		ctrl.Mount(ui.Current())
+	}, 640, 480)
+	defer tester.Close()
+
+	// 1. Continuous cursive stroke:
+	//    - Segment A (WRITING): slow steady horizontal stroke (100, 260) -> (220, 260) (~187 px/s)
+	//    - Segment B (JUMPING): rapid upward-left ballistic return (220, 260) -> (120, 100) (~1180 px/s, ~189px over 10 frames
+	//      so frames 5..9 reach steady-state 0.25 alpha after the 4-frame smooth Lerp ramp)
+	//    - Segment C (WRITING): slow grounded horizontal landing (120, 100) -> (240, 100) (~187 px/s)
+	t0 := time.Date(2026, 12, 20, 12, 30, 0, 0, time.UTC)
+	ts := t0
+	ctrl.HandlePointerAt(ui.PointerPress, 100, 260, 0, ts)
+	for i := 1; i <= 40; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		ctrl.HandlePointerAt(ui.PointerMove, 100+float64(i)*3.0, 260, 0, ts)
+	}
+	for i := 1; i <= 10; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		u := float64(i) / 10.0
+		ctrl.HandlePointerAt(ui.PointerMove, 220-100*u, 260-160*u, 0, ts)
+	}
+	for i := 1; i <= 40; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		ctrl.HandlePointerAt(ui.PointerMove, 120+float64(i)*3.0, 100, 0, ts)
+	}
+	// Check live Active Layer produced SubStrokes before pen-up.
+	ctrl.mu.Lock()
+	liveSegCount := len(ctrl.activeSubStrokes)
+	ctrl.mu.Unlock()
+	if liveSegCount < 2 {
+		t.Fatalf("expected live Active Layer to produce >=2 variable-alpha ligature SubStrokes, got %d", liveSegCount)
+	}
+
+	ts = ts.Add(16 * time.Millisecond)
+	ctrl.HandlePointerAt(ui.PointerRelease, 240, 100, 0, ts)
+	tester.Frame()
+
+	strokes := ctrl.Document().Strokes()
+	if len(strokes) != 1 {
+		t.Fatalf("expected 1 committed ligature stroke, got %d", len(strokes))
+	}
+	st := strokes[0]
+	if len(st.SubStrokes) < 2 {
+		t.Fatalf("expected >=2 SubStrokes on committed ligature stroke, got %d", len(st.SubStrokes))
+	}
+
+	// Inspect the baked RGBA Static Layer directly for WRITING vs JUMPING alpha contrast.
+	ctrl.mu.Lock()
+	staticImg := ctrl.staticImg
+	ctrl.mu.Unlock()
+	if staticImg == nil {
+		t.Fatal("expected baked staticImg")
+	}
+	maxAlphaInBox := func(x0, y0, x1, y1 int) uint8 {
+		var best uint8
+		for y := y0; y <= y1; y++ {
+			for x := x0; x <= x1; x++ {
+				if a := staticImg.RGBAAt(x, y).A; a > best {
+					best = a
+				}
+			}
+		}
+		return best
+	}
+	writingAlpha := maxAlphaInBox(145, 252, 175, 268)
+	// Steady-state silk-thread region near u=0.7 of jump (220,260) -> (120,100) is ~(150, 148).
+	jumpAlpha := maxAlphaInBox(142, 140, 158, 156)
+	if writingAlpha < 220 {
+		t.Fatalf("expected solid WRITING segment alpha >= 220 on Static Layer, got %d", writingAlpha)
+	}
+	if jumpAlpha == 0 || jumpAlpha > 110 {
+		t.Fatalf("expected translucent silk-thread JUMPING segment alpha in (0, 110], got %d (writingAlpha=%d)", jumpAlpha, writingAlpha)
+	}
+
+	// 2. Shape Snapping MUST be suppressed while LigatureMode is enabled, even with a long dwell!
+	ts = ts.Add(100 * time.Millisecond)
+	ctrl.HandlePointerAt(ui.PointerPress, 320, 120, 0, ts)
+	for i := 1; i <= 20; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		ctrl.HandlePointerAt(ui.PointerMove, 320+float64(i)*10.0, 120, 0, ts)
+	}
+	dwellTs := ts.Add(600 * time.Millisecond)
+	if ctrl.EvaluateSnapDwell(dwellTs) {
+		t.Fatal("expected EvaluateSnapDwell to be suppressed while LigatureMode is enabled")
+	}
+	ctrl.HandlePointerAt(ui.PointerRelease, 520, 120, 0, dwellTs.Add(16*time.Millisecond))
+	strokes = ctrl.Document().Strokes()
+	if len(strokes) != 2 || strokes[1].SnappedShape != nil {
+		t.Fatalf("expected pen-up shape snapping suppressed in LigatureMode, got snapped=%+v", strokes[len(strokes)-1].SnappedShape)
+	}
+
+	// Disabling LigatureMode restores Shape Snapping cleanly.
+	ctrl.SetLigatureMode(false)
+	if ctrl.LigatureMode() || ctrl.ZoomBox().LigatureMode() {
+		t.Fatal("expected SetLigatureMode(false) to propagate to Controller and ZoomBox")
+	}
+	ts = dwellTs.Add(100 * time.Millisecond)
+	ctrl.HandlePointerAt(ui.PointerPress, 320, 180, 0, ts)
+	for i := 1; i <= 20; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		ctrl.HandlePointerAt(ui.PointerMove, 320+float64(i)*10.0, 180, 0, ts)
+	}
+	dwellTs = ts.Add(600 * time.Millisecond)
+	if !ctrl.EvaluateSnapDwell(dwellTs) {
+		t.Fatal("expected EvaluateSnapDwell to work once LigatureMode is disabled")
+	}
+	ctrl.HandlePointerAt(ui.PointerRelease, 520, 180, 0, dwellTs.Add(16*time.Millisecond))
+	strokes = ctrl.Document().Strokes()
+	if strokes[len(strokes)-1].SnappedShape == nil {
+		t.Fatal("expected snapped line once LigatureMode is disabled")
+	}
+
+	// 3. ZoomBox scales ligature thresholds by ZoomScale (2.5x) and preserves SubStrokes on Commit.
+	ctrl.SetLigatureMode(true)
+	if !ctrl.ZoomBox().LigatureMode() {
+		t.Fatal("expected SetLigatureMode(true) propagated to ZoomBox")
+	}
+	ctrl.SetZoomBoxOpen(true)
+	zb := ctrl.ZoomBox()
+	ts = dwellTs.Add(100 * time.Millisecond)
+	// Pad-local writing (40,140)->(200,140) + fast upward-left jump (200,140)->(80,30) (~163px > 25*2.5=62.5px) + landing (80,30)->(240,30)
+	zb.HandlePointerAt(ui.PointerPress, 40, 140, 0, ts)
+	for i := 1; i <= 30; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		zb.HandlePointerAt(ui.PointerMove, 40+float64(i)*5.3, 140, 0, ts)
+	}
+	for i := 1; i <= 5; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		u := float64(i) / 5.0
+		zb.HandlePointerAt(ui.PointerMove, 200-120*u, 140-110*u, 0, ts)
+	}
+	for i := 1; i <= 30; i++ {
+		ts = ts.Add(16 * time.Millisecond)
+		zb.HandlePointerAt(ui.PointerMove, 80+float64(i)*5.3, 30, 0, ts)
+	}
+	zb.HandlePointerAt(ui.PointerRelease, 240, 30, 0, ts.Add(16*time.Millisecond))
+
+	committed := zb.Commit(ts.Add(50 * time.Millisecond))
+	if len(committed) != 1 || len(committed[0].SubStrokes) < 2 {
+		t.Fatalf("expected ZoomBox committed ligature stroke to retain >=2 scaled SubStrokes, got %+v", committed)
+	}
+	hasSolid := false
+	hasThin := false
+	for _, seg := range committed[0].SubStrokes {
+		if seg.AlphaScale >= 0.9 {
+			hasSolid = true
+		}
+		if seg.AlphaScale < 0.6 {
+			hasThin = true
+		}
+	}
+	if !hasSolid || !hasThin {
+		t.Fatalf("expected ZoomBox committed SubStrokes to preserve both solid writing (>=0.9) and low-alpha silk-thread (<0.6) segments, got %+v", committed[0].SubStrokes)
+	}
+}

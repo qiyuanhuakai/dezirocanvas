@@ -91,6 +91,7 @@ type Config struct {
 	PrecisionScale    float64 // <= 0 defaults to ink.DefaultPrecisionScale (0.50), clamped [0.35, 1.0]
 	BeautifyEnabled   *bool // nil defaults to true (<=1.5px post-stroke beautification on pen-up)
 	PredictionEnabled *bool // nil defaults to true (transient 1-frame 12ms Active Layer stroke prediction)
+	LigatureMode      bool  // opt-in Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动游丝")
 	ShapeSnapping     bool
 	SnapDwellDuration time.Duration // <= 0 defaults to ink.DefaultDwellDuration (450ms)
 	EraserRadius      float64       // <= 0 defaults to DefaultEraserRadius
@@ -151,6 +152,7 @@ type Controller struct {
 	beautifyCfg       ink.BeautifyConfig
 	predictionEnabled bool
 	predictionHorizon time.Duration
+	ligatureMode      bool
 	shapeSnapping     bool
 	snapCfg           ink.SnapConfig
 	eraserRadius      float64
@@ -177,11 +179,12 @@ type Controller struct {
 	lastTouchpadTime          time.Time
 
 	// Live in-progress stroke state (Active Layer only; never touches Static Layer until pen-up).
-	activeOutline  [][2]float64
-	activeContours [][][2]float64
-	activeSnapped  *ink.SnappedShape
-	activeStyle    ink.StrokeStyle
-	pointerInPad   bool
+	activeOutline    [][2]float64
+	activeSubStrokes []ink.StrokeSegment
+	activeContours   [][][2]float64
+	activeSnapped    *ink.SnappedShape
+	activeStyle      ink.StrokeStyle
+	pointerInPad     bool
 
 	// Static Layer offscreen premultiplied RGBA backing buffer & persistent GPU texture.
 	// staticImg / staticBitmap / staticRaster / baked* are mutated exclusively on the UI
@@ -328,6 +331,7 @@ func NewController(cfg Config) *Controller {
 		beautifyCfg:        beautifyCfg,
 		predictionEnabled:  predictionEnabled,
 		predictionHorizon:  ink.DefaultPredictionHorizon,
+		ligatureMode:       cfg.LigatureMode,
 		shapeSnapping:      cfg.ShapeSnapping,
 		snapCfg:            snapCfg,
 		eraserRadius:       eraserRadius,
@@ -363,6 +367,7 @@ func NewController(cfg Config) *Controller {
 		Locale:            localeSig,
 		BeautifyEnabled:   &beautifyEnabled,
 		PredictionEnabled: &predictionEnabled,
+		LigatureMode:      cfg.LigatureMode,
 		InputConfig:       inputCfg,
 		StyleProvider:     c.zoomBaseStyle,
 		IsDark:            c.isDark,
@@ -652,6 +657,35 @@ func (c *Controller) SetPredictionEnabled(enabled bool) {
 	}
 	c.mu.Unlock()
 	c.zoom.SetPredictionEnabled(enabled)
+	c.requestRepaint(false, true)
+}
+
+// LigatureMode reports whether Continuous Chinese Cursive Ligature Mode ("连写模式") is enabled.
+func (c *Controller) LigatureMode() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ligatureMode
+}
+
+// SetLigatureMode toggles Continuous Chinese Cursive Ligature Mode for both the
+// main canvas and ZoomBox. While enabled, Pen strokes automatically render
+// high-speed inter-stroke ballistic jumps as translucent silk-thread ligatures
+// and dwell Shape Snapping is suppressed so continuous characters never snap.
+func (c *Controller) SetLigatureMode(enabled bool) {
+	c.mu.Lock()
+	c.ligatureMode = enabled
+	if enabled {
+		c.activeSnapped = nil
+		c.cancelSnapTimerLocked()
+	}
+	if c.input.IsDrawing() && c.activeStyle.Mode == ink.ToolPen {
+		c.activeStyle.LigatureEnabled = enabled
+		if c.activeSnapped == nil {
+			c.updateActivePreviewLocked()
+		}
+	}
+	c.mu.Unlock()
+	c.zoom.SetLigatureMode(enabled)
 	c.requestRepaint(false, true)
 }
 
@@ -1404,7 +1438,7 @@ func (c *Controller) EvaluateSnapDwell(now time.Time) bool {
 	}
 
 	c.mu.Lock()
-	if !c.shapeSnapping || !c.input.IsDrawing() {
+	if !c.shapeSnapping || c.ligatureMode || !c.input.IsDrawing() {
 		c.mu.Unlock()
 		return false
 	}
@@ -1683,20 +1717,25 @@ func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 		inPad := c.pointerInPad
 		activeStyle := c.activeStyle
 		activeOutline := cloneOutline(c.activeOutline)
+		activeSubStrokes := cloneStrokeSegments(c.activeSubStrokes)
 		activeContours := cloneContours(c.activeContours)
 		c.mu.Unlock()
 
 		// 2. Live in-progress stroke.
-		if isDrawing && (len(activeOutline) >= 3 || len(activeContours) > 0) {
-			subpaths := activeContours
-			if len(subpaths) == 0 {
-				subpaths = [][][2]float64{activeOutline}
-			}
-			if activeStyle.Mode == ink.ToolLaser {
-				drawLaserSubpaths(p, subpaths, activeStyle, 1.0)
+		if isDrawing && (len(activeSubStrokes) > 0 || len(activeOutline) >= 3 || len(activeContours) > 0) {
+			if activeStyle.Mode == ink.ToolPen && len(activeSubStrokes) > 0 && len(activeContours) == 0 {
+				drawStrokeSegmentsOnPainter(p, activeSubStrokes, activeStyle.EffectiveColor(), 1.0)
 			} else {
-				if path := BuildUIPath(subpaths); path != nil {
-					p.FillPath(path, inkColorToStyle(activeStyle.EffectiveColor(), 1.0))
+				subpaths := activeContours
+				if len(subpaths) == 0 {
+					subpaths = [][][2]float64{activeOutline}
+				}
+				if activeStyle.Mode == ink.ToolLaser {
+					drawLaserSubpaths(p, subpaths, activeStyle, 1.0)
+				} else {
+					if path := BuildUIPath(subpaths); path != nil {
+						p.FillPath(path, inkColorToStyle(activeStyle.EffectiveColor(), 1.0))
+					}
 				}
 			}
 		}
@@ -1768,7 +1807,7 @@ func (c *Controller) applyInputResultLocked(res ink.InputResult, wasDrawing bool
 		c.activeStyle = c.currentStrokeStyleLocked()
 		c.activeSnapped = nil
 		c.updateActivePreviewLocked()
-		if c.shapeSnapping && c.activeStyle.Mode.IsDrawingTool() {
+		if c.shapeSnapping && !c.ligatureMode && c.activeStyle.Mode.IsDrawingTool() {
 			needSnapTimer = true
 		}
 
@@ -1780,7 +1819,7 @@ func (c *Controller) applyInputResultLocked(res ink.InputResult, wasDrawing bool
 		if c.activeSnapped == nil {
 			c.updateActivePreviewLocked()
 		}
-		if c.shapeSnapping && c.activeStyle.Mode.IsDrawingTool() {
+		if c.shapeSnapping && !c.ligatureMode && c.activeStyle.Mode.IsDrawingTool() {
 			needSnapTimer = true
 		}
 
@@ -1817,7 +1856,7 @@ func (c *Controller) finalizeStrokeLocked(points []ink.RawPoint, now time.Time) 
 	}
 
 	snapped := c.activeSnapped
-	if snapped == nil && c.shapeSnapping && stStyle.Mode.IsDrawingTool() {
+	if snapped == nil && c.shapeSnapping && !c.ligatureMode && stStyle.Mode.IsDrawingTool() {
 		if detected, ok := ink.DetectShapeWithDwell(points, c.snapCfg); ok && detected != nil {
 			snapped = detected
 		}
@@ -1825,7 +1864,10 @@ func (c *Controller) finalizeStrokeLocked(points []ink.RawPoint, now time.Time) 
 
 	// Post-stroke beautification ("悄悄美化"): runs on finalized real points at pen-up
 	// when shape snapping did not trigger, preserving sharp corners and <= 1.5px deviation.
-	if snapped == nil && c.beautifyEnabled && stStyle.Mode.IsDrawingTool() {
+	// Skip when Cursive Ligature Mode is active on Pen strokes: Douglas-Peucker simplification
+	// collapses straight writing/jump runs to 2 endpoints, distorting frame-dt kinematics and
+	// breaking 1:1 parity between live Active Layer preview and Static Layer baked ink.
+	if snapped == nil && c.beautifyEnabled && stStyle.Mode.IsDrawingTool() && !(stStyle.LigatureEnabled && stStyle.Mode == ink.ToolPen) {
 		points = ink.BeautifyStroke(points, c.beautifyCfg)
 	}
 
@@ -1863,15 +1905,25 @@ func (c *Controller) updateActivePreviewLocked() {
 	}
 	if len(pts) == 0 {
 		c.activeOutline = nil
+		c.activeSubStrokes = nil
+		c.activeContours = nil
+		return
+	}
+	if c.activeStyle.LigatureEnabled && c.activeStyle.Mode == ink.ToolPen {
+		cfg := ink.DefaultLigatureConfig()
+		cfg.Enabled = true
+		c.activeOutline, c.activeSubStrokes = ink.GenerateLigatureSubStrokes(pts, c.activeStyle, cfg, false)
 		c.activeContours = nil
 		return
 	}
 	c.activeOutline = ink.GenerateStrokeOutlineWithOptions(pts, c.activeStyle, false)
+	c.activeSubStrokes = nil
 	c.activeContours = nil
 }
 
 func (c *Controller) clearActivePreviewLocked() {
 	c.activeOutline = nil
+	c.activeSubStrokes = nil
 	c.activeContours = nil
 	c.activeSnapped = nil
 }
@@ -1897,6 +1949,7 @@ func (c *Controller) currentStrokeStyleLocked() ink.StrokeStyle {
 		st.Thinning = c.thinning
 		st.Smoothing = c.smoothing
 		st.Mode = ink.ToolPen
+		st.LigatureEnabled = c.ligatureMode
 		return st
 	}
 }
@@ -1912,6 +1965,7 @@ func (c *Controller) zoomBaseStyle() ink.StrokeStyle {
 	st.BaseWidth = c.baseWidth
 	st.Thinning = c.thinning
 	st.Smoothing = c.smoothing
+	st.LigatureEnabled = c.ligatureMode
 	return st
 }
 
@@ -2151,6 +2205,10 @@ func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul float64) {
 	if st == nil || alphaMul <= 0 {
 		return
 	}
+	if len(st.SubStrokes) > 0 {
+		drawStrokeSegmentsOnPainter(p, st.SubStrokes, st.Style.EffectiveColor(), alphaMul)
+		return
+	}
 	subpaths := st.Subpaths()
 	if len(subpaths) == 0 {
 		return
@@ -2161,6 +2219,23 @@ func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul float64) {
 	}
 	col := inkColorToStyle(st.Style.EffectiveColor(), alphaMul)
 	p.FillPath(path, col)
+}
+
+func drawStrokeSegmentsOnPainter(p *ui.Painter, segs []ink.StrokeSegment, rgba uint32, alphaMul float64) {
+	if len(segs) == 0 || alphaMul <= 0 {
+		return
+	}
+	for _, seg := range segs {
+		if len(seg.Outline) < 3 || seg.AlphaScale <= 0 {
+			continue
+		}
+		path := BuildUIPathWithFillRule([][][2]float64{seg.Outline}, false)
+		if path == nil {
+			continue
+		}
+		col := inkColorToStyle(rgba, alphaMul*clampFloat(seg.AlphaScale, 0, 1))
+		p.FillPath(path, col)
+	}
 }
 
 func drawLaserOnPainter(p *ui.Painter, st *ink.Stroke, alpha float64) {
@@ -2288,6 +2363,20 @@ func cloneOutline(in [][2]float64) [][2]float64 {
 	}
 	out := make([][2]float64, len(in))
 	copy(out, in)
+	return out
+}
+
+func cloneStrokeSegments(in []ink.StrokeSegment) []ink.StrokeSegment {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ink.StrokeSegment, len(in))
+	for i, seg := range in {
+		out[i] = ink.StrokeSegment{
+			Outline:    cloneOutline(seg.Outline),
+			AlphaScale: seg.AlphaScale,
+		}
+	}
 	return out
 }
 

@@ -6,10 +6,11 @@
 
 ## 核心特性
 
-- **无感透明覆盖层与多屏跟随**：无边框、全透明、始终置顶、隐藏任务栏，并以非激活工具窗口（`Panel`）模式运行，切换状态与书写时不抢占 PowerPoint 焦点；默认直接以**钢笔书写模式**启动（打开即可点击工具条与书写，亦支持 `--passthrough` 参数以鼠标穿透模式启动），每次通过全局热键切回书写时自动对齐鼠标所在的显示器（支持多屏不同 DPI 缩放）。
+- **真透明覆盖层、可点穿透模式与多屏跟随**：无边框、真透明（显式清空 MyGo 隐式根节点背景，Windows DirectComposition 预乘 Alpha 合成，未绘制像素严格 `A == 0`，浅色/深色主题与书写/穿透模式下均完整透出底层 PPT/浏览器/桌面）、始终置顶、隐藏任务栏，并以非激活工具窗口（`Panel`）模式运行；默认直接以**钢笔书写模式**启动（打开即可点击工具条并在底层页面上直接书写，亦支持 `--passthrough` 参数以穿透模式启动）。进入**穿透模式**时，通过 MyGo 原生跨平台 `SetInputRegion` 将画布区域点击、拖拽与滚轮完全穿透至底层页面，**同时保留已有板书可见且悬浮工具条（及展开的设置/调色板面板）始终可悬停、可点击、可拖拽**，一键即可切回书写模式，永不锁死；通过全局热键切回书写时自动对齐鼠标所在的显示器（支持多屏不同 DPI 缩放）。
 - **输入解耦——键盘落笔（Hold-to-Draw）与零跳变落笔降速（Sniper Button）**：支持左手按住 `Space` 或 `Z` 落笔、右手完全放松移动鼠标，消除“食指死按鼠标左键”带来的僵硬与微颤；键盘落笔期间默认启用**动态软件低 DPI 降速**（默认 `0.50×`，可在设置中调节 `0.40×–1.00×` 或开关），Windows 下抬笔时通过纯 Go Win32 `ClientToScreen` + `SetCursorPos` 将系统光标精确无缝对齐到虚拟笔尖位置（非 Windows 平台平滑消解偏移），彻底消除松键跳变；书写时隐藏系统箭头，仅以极简 GPU SDF 笔尖准星精准跟手，同时兼容传统鼠标左键落笔。
+- **中文一笔连写 + 自动游丝（Chinese Cursive Ligature Mode）**：可在笔迹与手感设置中一键开启**连写模式**（默认关闭，不干扰英文与图形绘制）。内置 4 层纯 Go 零分配运动学状态机（延迟回溯 + 动态字高/25px 长度门控保护短钩与短提、120° 折返/停顿 + 弹道加速度脉冲检测、高低双阈值防抖滞回 + 3–4 帧平滑过渡、纯游丝永不硬断笔），高速提笔跳转自动回溯变为 `0.20×` 细度与 `0.25×` 透明度的行书游丝牵丝，动态层实时可视化、静态层变透明解析光栅烘焙与放大书写盒等比缩放（`1/倍率` 保留游丝分级）全链路一致，且开启时自动抑制停顿图形吸附避免误触。
 - **精密触控板绝对坐标数位板模式（Precision Touchpad Tablet Mode）**：纯 Go 零 CGO 接入 Windows Raw Input HID 精密触控板（`0x0D/0x05`），将触控板 1:1 绝对坐标等比映射至**局部放大书写盒**（打开时优先，关闭时自动回退至主画布）或**整屏画布**，内置单指锁定与多指/手掌防误触过滤，可选落笔期间安全拦截系统鼠标移动（带 `80ms` 超时自动放行与退出/穿透自动暂停保护），让笔记本触控板秒变手写数位板。
-- **拟真手写体速打（Realistic Handwritten Text Quick-Type）**：按 `T` 或点击工具条 `T` 按钮进入手写体速打模式，点击画布任意位置弹出原生中文 IME（Windows IMM32 拼音候选框跟随）内联输入框，内置商用免费开源字体 **霞鹜文楷轻便版（LXGW WenKai Lite，SIL OFL 1.1）**，逐字实时提取矢量轮廓并施加自然微扰（基线 `±1.5px`、倾角 `±2.0°`），以 NonZero 绕数解析光栅渲染无穿插孔洞，按 `Enter` 直接落笔烘焙为矢量白板批注（支持撤销/重做与整笔橡皮擦一键擦除）。
+- **拟真手写体速打（Realistic Handwritten Text Quick-Type）**：按 `T` 或点击工具条 `T` 按钮进入手写体速打模式，点击画布任意位置弹出原生中文 IME（Windows IMM32 拼音候选框跟随）内联输入框，内置商用免费开源手写字体 **龙藏体（Long Cang，Google Fonts，SIL OFL 1.1）**（支持 GB2312 汉字、ASCII/数字/标点及世界语全 12 个变音字母原生组合），采用 5 层确定性有机手写合成算法（行级基线波形起伏 + 逐字偏移、`-3.5°` 自然斜体 + 腕角漂移与 `±4.5°` 逐字倾角、独立 X/Y 比例微变、有机字距节奏与 3 谐波 2D 轮廓手颤微变，连写相同汉字亦笔笔各异），以 NonZero 绕数解析光栅渲染无穿插孔洞，按 `Enter` 直接落笔烘焙为矢量白板批注（支持撤销/重做与整笔橡皮擦一键擦除）。
 - **弹簧-质量-阻尼物理模型（Spring-Mass-Damper）+ 65° 汉字折角保护**：采用 `4ms` 固定步长隐式欧拉物理阻尼模型模拟纸面阻尼惯性，消除慢速发粘与快速失控；当检测到方向夹角突变（`≥ 65°`）或顿笔低速时瞬间清零速度并锁定拐点，让汉字横折、竖钩保持锋利干脆。
 - **1 帧瞬态运动预测（1-Frame Prediction）与抬笔自动美化（Post-Stroke Beautify）**：书写过程中在动态层追加 `12ms` 瞬态笔尖预测（不污染真实采样点），显著降低体感延迟；抬笔瞬间对未触发几何吸附的笔画执行保角 Douglas-Peucker + 向心 Catmull-Rom 悄悄美化（最大偏差严格 `≤ 1.5px`），消除微抖同时完整保留折角。
 - **汉字优化的虚拟笔锋建模（`perfect-freehand`）**：默认笔宽调优为清爽自然的 `3.5px`、温和压感系数 `0.25`（可在设置中于 `0.0–0.8` 间调节）；对帧间隔 `dt` 做 `[4ms, 50ms]` 钳位、速度 EMA 平滑与半径单步变化限幅，并将钢笔宽度变化收窄至 `0.75×–1.15×`，彻底告别“糖葫芦”式粗细跳变；提供钢笔、荧光笔、激光笔与整笔橡皮擦。
@@ -42,29 +43,30 @@
 
 ```text
 DeziroCanvas/
-├── cmd/deziro-canvas/       # 应用入口：MyGo 透明覆盖窗口、全局热键、多屏对齐、Win32 无跳变光标同步与模块装配
+├── cmd/deziro-canvas/       # 应用入口：MyGo 真透明覆盖窗口、SetInputRegion 可点穿透、全局热键、多屏对齐与 Win32 无跳变光标同步
 ├── internal/
 │   ├── i18n/                # 三语国际化词条（简体中文 zh-CN / English en / Esperanto eo）
 │   ├── ink/                 # 纯 Go 笔迹引擎（零 GUI 依赖）
-│   │   ├── model.go         # 原始点、笔画/手写文本模型（NonZero/EvenOdd）、撤销/重做栈与激光笔淡出
+│   │   ├── model.go         # 原始点、笔画/游丝分段/手写文本模型（NonZero/EvenOdd）、撤销/重做栈与激光笔淡出
 │   │   ├── input.go         # 键盘落笔（Hold-to-Draw）、零跳变落笔降速（Sniper 0.50×）与光标同步状态机
 │   │   ├── spring.go        # 弹簧-质量-阻尼物理滤波（4ms 固定子步 + 65° 汉字折角速度清零）
 │   │   ├── predict.go       # 1 帧瞬态笔尖运动预测（12ms，不污染真实点列）
 │   │   ├── beautify.go      # 抬笔自动美化（保角 Douglas-Peucker + 向心 Catmull-Rom，≤1.5px）
+│   │   ├── ligature.go      # 4 层中文一笔连写运动学状态机（延迟回溯 + 动态长度门控 + 弹道加速度 + 滞回平滑游丝）
 │   │   ├── filter.go        # 兼容保留的 One Euro Filter
-│   │   ├── freehand.go      # 汉字调优变宽笔锋（dt 钳位 + EMA 速度平滑 + 0.75×–1.15× 宽度范围）
+│   │   ├── freehand.go      # 汉字调优变宽笔锋与变透明游丝多段轮廓生成（dt 钳位 + EMA 平滑 + 0.75×–1.15× 宽度范围）
 │   │   └── snap.go          # 450ms 停顿几何吸附识别（直线/箭头/矩形/椭圆）
-│   ├── handwrite/           # 拟真手写体速打引擎（内嵌 LXGW WenKai Lite OFL 字体、贝塞尔轮廓提取与逐字微扰）
+│   ├── handwrite/           # 拟真手写体速打引擎（内嵌 Long Cang OFL 字体、贝塞尔轮廓提取与 5 层有机手写合成）
 │   ├── touchpad/            # 纯 Go Windows Raw Input HID 精密触控板绝对坐标数位板驱动与等比映射器
 │   ├── canvas/              # 双层渲染与交互
-│   │   ├── raster.go        # 物理 DPI 离屏预乘 RGBA 解析光栅化器（NonZero / EvenOdd，无 MaskAtlas 限制）
-│   │   ├── renderer.go      # Static Layer（持久化 Bitmap）+ Active Layer（实时预览、触控板绝对输入与 SDF 准星）
+│   │   ├── raster.go        # 物理 DPI 离屏预乘 RGBA 解析光栅化器（支持变透明游丝分段、NonZero / EvenOdd，无 MaskAtlas 限制）
+│   │   ├── renderer.go      # Static Layer（持久化 Bitmap）+ Active Layer（实时游丝/预测预览、触控板绝对输入与 SDF 准星）
 │   │   ├── handwrite_input.go # 原生 IME 内联手写文本输入卡片与实时矢量手写预览
-│   │   └── zoombox.go       # 可调倍率（1.5×–4.0×）、紧凑自动步进与可调停顿（默认 1.5s）局部放大书写盒
+│   │   └── zoombox.go       # 可调倍率（1.5×–4.0×）、等比游丝阈值缩放与可调停顿（默认 1.5s）局部放大书写盒
 │   └── ui/                  # 100% 基于 deziro-ui 的原生界面层
-│       ├── theme.go         # deziro-ui 主题上下文、统一圆角令牌与明暗/系统主题切换
-│       ├── toolbar.go       # 可停靠悬浮工具条（含手写速打模式）、RGB 自定义取色器与状态指示器
-│       └── settings.go      # 笔迹/手感/放大盒/手写字号/触控板数位板/多语言设置 Popover
+│       ├── theme.go         # deziro-ui 主题上下文、透明根节点绑定、统一圆角令牌与明暗/系统主题切换
+│       ├── toolbar.go       # 可停靠悬浮工具条（实时交互区域跟踪）、RGB 自定义取色器与状态指示器
+│       └── settings.go      # 笔迹/手感/连写模式/放大盒/手写字号/触控板数位板/多语言设置 Popover
 ├── .github/workflows/       # CI 验证与跨平台自动发布工作流
 └── go.mod
 ```
@@ -128,4 +130,4 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ## 字体与开源致谢
 
-- 拟真手写体速打功能内嵌开源字体 **霞鹜文楷轻便版（LXGW WenKai Lite）**（[lxgw/LxgwWenKai-Lite](https://github.com/lxgw/LxgwWenKai-Lite)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。
+- 拟真手写体速打功能内嵌开源手写字体 **龙藏体（Long Cang）**（[googlefonts/longcang](https://github.com/googlefonts/longcang)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。

@@ -123,8 +123,13 @@ func TestAllCatalogFieldsPopulatedAndDistinct(t *testing.T) {
 	}
 	if zh.SniperSlowdownLabel == en.SniperSlowdownLabel || en.SniperSlowdownLabel == eo.SniperSlowdownLabel ||
 		zh.BeautifyEnabledLabel == en.BeautifyEnabledLabel || en.BeautifyEnabledLabel == eo.BeautifyEnabledLabel ||
-		zh.PredictionEnabledLabel == en.PredictionEnabledLabel || en.PredictionEnabledLabel == eo.PredictionEnabledLabel {
+		zh.PredictionEnabledLabel == en.PredictionEnabledLabel || en.PredictionEnabledLabel == eo.PredictionEnabledLabel ||
+		zh.LigatureModeLabel == en.LigatureModeLabel || en.LigatureModeLabel == eo.LigatureModeLabel ||
+		zh.LigatureModeTooltip == en.LigatureModeTooltip || en.LigatureModeTooltip == eo.LigatureModeTooltip {
 		t.Fatalf("handwriting-feel labels not distinct across locales")
+	}
+	if !strings.Contains(eo.LigatureModeTooltip, "ĉ") {
+		t.Fatalf("Esperanto LigatureModeTooltip missing expected diacritic: %q", eo.LigatureModeTooltip)
 	}
 	if zh.ModeHandwriteTextLabel == en.ModeHandwriteTextLabel || en.ModeHandwriteTextLabel == eo.ModeHandwriteTextLabel ||
 		zh.StatusHandwriteText == en.StatusHandwriteText || en.StatusHandwriteText == eo.StatusHandwriteText ||

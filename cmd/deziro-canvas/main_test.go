@@ -530,6 +530,9 @@ func TestDefaultsI18nThinningZoomRGBAndHandwritingFeelWiring(t *testing.T) {
 	if !app.canvasCtrl.PredictionEnabled() {
 		t.Fatal("expected PredictionEnabled=true by default")
 	}
+	if app.canvasCtrl.LigatureMode() || app.toolbarState.LigatureMode.Peek() {
+		t.Fatal("expected LigatureMode=false by default (explicit opt-in)")
+	}
 
 	// 2. Verify shared reactive i18n locale signal between Toolbar/Settings and ZoomBox.
 	if app.toolbarState.Locale != app.canvasCtrl.LocaleSignal() {
@@ -721,6 +724,13 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 	}
 	if app.canvasCtrl.PredictionEnabled() {
 		t.Fatal("expected clicking 1-Frame Prediction switch to disable canvasCtrl.PredictionEnabled")
+	}
+
+	if err := tester.Click("Cursive Ligature"); err != nil {
+		t.Fatalf("Click(Cursive Ligature): %v", err)
+	}
+	if !app.canvasCtrl.LigatureMode() || !app.canvasCtrl.ZoomBox().LigatureMode() {
+		t.Fatal("expected clicking Cursive Ligature switch to enable canvasCtrl & ZoomBox LigatureMode")
 	}
 
 	// Zoom Box Scale & Dwell sliders -> OnZoomScaleChange / OnZoomDwellChange -> canvasCtrl

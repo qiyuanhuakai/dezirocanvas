@@ -107,6 +107,7 @@ type ToolbarState struct {
 	PrecisionScale      *mygoui.Signal[float64]
 	BeautifyEnabled     *mygoui.Signal[bool]
 	PredictionEnabled   *mygoui.Signal[bool]
+	LigatureMode        *mygoui.Signal[bool]
 	ZoomScale           *mygoui.Signal[float64]
 	ZoomDwellMs         *mygoui.Signal[float64]
 	HoldToDraw          *mygoui.Signal[bool]
@@ -154,6 +155,7 @@ func NewToolbarState() *ToolbarState {
 		PrecisionScale:      mygoui.NewSignal(DefaultPrecisionScale),
 		BeautifyEnabled:     mygoui.NewSignal(true),
 		PredictionEnabled:   mygoui.NewSignal(true),
+		LigatureMode:        mygoui.NewSignal(false),
 		ZoomScale:           mygoui.NewSignal(DefaultZoomScale),
 		ZoomDwellMs:         mygoui.NewSignal(DefaultZoomDwellMs),
 		HoldToDraw:          mygoui.NewSignal(true),
@@ -280,6 +282,11 @@ func (s *ToolbarState) SetBeautifyEnabled(enabled bool) {
 // SetPredictionEnabled toggles transient 1-frame active-layer stroke prediction.
 func (s *ToolbarState) SetPredictionEnabled(enabled bool) {
 	s.PredictionEnabled.Set(enabled)
+}
+
+// SetLigatureMode toggles Continuous Chinese Cursive Ligature Mode ("连写模式").
+func (s *ToolbarState) SetLigatureMode(enabled bool) {
+	s.LigatureMode.Set(enabled)
 }
 
 // SetZoomScale updates the Zoom Box magnification clamped to [MinZoomScale, MaxZoomScale].
@@ -490,6 +497,7 @@ type ToolbarCallbacks struct {
 	OnPrecisionScaleChange func(scale float64)
 	OnBeautifyChange       func(enabled bool)
 	OnPredictionChange     func(enabled bool)
+	OnLigatureModeChange   func(enabled bool)
 	OnZoomScaleChange      func(scale float64)
 	OnZoomDwellChange     func(dwell time.Duration)
 	OnHoldToDrawChange    func(enabled bool)

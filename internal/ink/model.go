@@ -344,6 +344,11 @@ type StrokeStyle struct {
 	// Opacity multiplies the color alpha in [0, 1]. If <= 0, EffectiveOpacity
 	// falls back to a sensible default (0.35 for Highlighter, 1.0 otherwise).
 	Opacity float64
+	// LigatureEnabled opts in to Continuous Chinese Cursive Ligature Mode
+	// ("中文一笔连写 + 自动游丝"), dynamically thinning and fading high-speed
+	// inter-stroke jumps into translucent silk-thread ligatures without breaking
+	// the stroke. Default is false.
+	LigatureEnabled bool
 }
 
 // DefaultPenStyle returns a balanced, crisp calligraphic pen preset for presentation writing.
@@ -477,6 +482,14 @@ func (a *TextAnnotation) Clone() *TextAnnotation {
 	return &cp
 }
 
+// StrokeSegment represents a contiguous polygon slice of a continuous stroke
+// with its own opacity multiplier (e.g. silk-thread cursive ligatures smoothly
+// interpolating between solid writing ink at 1.0 and hair-thin ligature ink at 0.25).
+type StrokeSegment struct {
+	Outline    [][2]float64
+	AlphaScale float64
+}
+
 // Stroke represents a single pen, highlighter, laser, or handwritten text
 // annotation with cached vector outline/contours and bounding box for fast
 // GPU baking and whole-stroke eraser hit-testing.
@@ -485,7 +498,8 @@ type Stroke struct {
 	Points       []RawPoint
 	Style        StrokeStyle
 	Outline      [][2]float64
-	Contours     [][][2]float64 // optional multi-subpath contours (e.g. hollow snapped shapes, handwritten text glyphs)
+	Contours     [][][2]float64  // optional multi-subpath contours (e.g. hollow snapped shapes, handwritten text glyphs)
+	SubStrokes   []StrokeSegment // optional variable-alpha polygon slices (e.g. cursive silk-thread ligatures)
 	Bounds       Rect
 	CreatedAt    time.Time
 	FinishedAt   time.Time
@@ -594,6 +608,20 @@ func (s *Stroke) Clone() *Stroke {
 			cp.Contours[i] = cc
 		}
 	}
+	if len(s.SubStrokes) > 0 {
+		cp.SubStrokes = make([]StrokeSegment, len(s.SubStrokes))
+		for i, seg := range s.SubStrokes {
+			var out [][2]float64
+			if len(seg.Outline) > 0 {
+				out = make([][2]float64, len(seg.Outline))
+				copy(out, seg.Outline)
+			}
+			cp.SubStrokes[i] = StrokeSegment{
+				Outline:    out,
+				AlphaScale: seg.AlphaScale,
+			}
+		}
+	}
 	cp.SnappedShape = s.SnappedShape.Clone()
 	cp.Text = s.Text.Clone()
 	return &cp
@@ -657,10 +685,48 @@ func (s *Stroke) Transform(scaleX, scaleY, offsetX, offsetY float64) *Stroke {
 		snapped = transformShape(s.SnappedShape, scaleX, scaleY, offsetX, offsetY)
 	}
 
+	// Preserve pre-classified variable-alpha ligature SubStrokes across coordinate
+	// transforms (e.g. ZoomBox 1/2.5 downscaling) by transforming Outline and
+	// SubStrokes geometry directly instead of re-running speed/length thresholds
+	// on downscaled coordinates.
+	if snapped == nil && len(s.SubStrokes) > 0 {
+		out := &Stroke{
+			ID:         s.ID,
+			Points:     pts,
+			Style:      style,
+			Bounds:     EmptyRect(),
+			CreatedAt:  s.CreatedAt,
+			FinishedAt: s.FinishedAt,
+		}
+		if len(s.Outline) > 0 {
+			out.Outline = transformPolygon(s.Outline, scaleX, scaleY, offsetX, offsetY)
+		}
+		out.SubStrokes = make([]StrokeSegment, len(s.SubStrokes))
+		for i, seg := range s.SubStrokes {
+			out.SubStrokes[i] = StrokeSegment{
+				Outline:    transformPolygon(seg.Outline, scaleX, scaleY, offsetX, offsetY),
+				AlphaScale: seg.AlphaScale,
+			}
+		}
+		ensureStrokeBounds(out)
+		return out
+	}
+
 	out := BuildStroke(pts, style, snapped)
 	out.ID = s.ID
 	out.CreatedAt = s.CreatedAt
 	out.FinishedAt = s.FinishedAt
+	return out
+}
+
+func transformPolygon(poly [][2]float64, sx, sy, ox, oy float64) [][2]float64 {
+	if len(poly) == 0 {
+		return nil
+	}
+	out := make([][2]float64, len(poly))
+	for i, pt := range poly {
+		out[i] = [2]float64{pt[0]*sx + ox, pt[1]*sy + oy}
+	}
 	return out
 }
 
@@ -702,7 +768,7 @@ func (s *Stroke) HitTest(x, y, radius float64) bool {
 		radius = 0
 	}
 	bounds := s.Bounds
-	if bounds.IsEmpty() || (bounds == (Rect{}) && (len(s.Contours) > 0 || len(s.Outline) > 0 || len(s.Points) > 0)) {
+	if bounds.IsEmpty() || (bounds == (Rect{}) && (len(s.Contours) > 0 || len(s.Outline) > 0 || len(s.SubStrokes) > 0 || len(s.Points) > 0)) {
 		if len(s.Contours) > 0 {
 			bounds = EmptyRect()
 			for _, c := range s.Contours {
@@ -710,6 +776,11 @@ func (s *Stroke) HitTest(x, y, radius float64) bool {
 			}
 		} else if len(s.Outline) > 0 {
 			bounds = RectFromPoints(s.Outline)
+		} else if len(s.SubStrokes) > 0 {
+			bounds = EmptyRect()
+			for _, seg := range s.SubStrokes {
+				bounds = bounds.Union(RectFromPoints(seg.Outline))
+			}
 		} else if len(s.Points) > 0 {
 			bounds = RectFromRawPoints(s.Points).Expand(s.Style.BaseWidth * 0.5)
 		}
@@ -759,6 +830,18 @@ func (s *Stroke) HitTest(x, y, radius float64) bool {
 		}
 		if distSqToClosedPolygonEdges(p, s.Outline) <= rSq {
 			return true
+		}
+		return false
+	}
+
+	if len(s.SubStrokes) > 0 {
+		for _, seg := range s.SubStrokes {
+			if len(seg.Outline) >= 3 && pointInPolygon(p, seg.Outline) {
+				return true
+			}
+			if len(seg.Outline) > 0 && distSqToClosedPolygonEdges(p, seg.Outline) <= rSq {
+				return true
+			}
 		}
 		return false
 	}
@@ -1105,7 +1188,7 @@ func ensureStrokeBounds(s *Stroke) {
 		return
 	}
 	needsCompute := s.Bounds.IsEmpty() ||
-		(s.Bounds == (Rect{}) && (len(s.Contours) > 0 || len(s.Outline) > 0 || len(s.Points) > 0))
+		(s.Bounds == (Rect{}) && (len(s.Contours) > 0 || len(s.Outline) > 0 || len(s.SubStrokes) > 0 || len(s.Points) > 0))
 	if !needsCompute {
 		return
 	}
@@ -1119,6 +1202,14 @@ func ensureStrokeBounds(s *Stroke) {
 	}
 	if len(s.Outline) > 0 {
 		s.Bounds = RectFromPoints(s.Outline)
+		return
+	}
+	if len(s.SubStrokes) > 0 {
+		b := EmptyRect()
+		for _, seg := range s.SubStrokes {
+			b = b.Union(RectFromPoints(seg.Outline))
+		}
+		s.Bounds = b
 		return
 	}
 	if len(s.Points) > 0 {

@@ -287,10 +287,15 @@ func TestToolbarStateDefaultsI18nOpacityStatusAndEdgeDocking(t *testing.T) {
 		t.Fatalf("unexpected tuned defaults: width=%v thinning=%v zoomScale=%v dwell=%v",
 			st.StrokeWidth.Peek(), st.Thinning.Peek(), st.ZoomScale.Peek(), st.ZoomDwellDuration())
 	}
-	if !st.SniperSlowdown.Peek() || st.PrecisionScale.Peek() != 0.50 || !st.BeautifyEnabled.Peek() || !st.PredictionEnabled.Peek() {
-		t.Fatalf("unexpected handwriting-feel defaults: sniper=%v scale=%v beautify=%v predict=%v",
-			st.SniperSlowdown.Peek(), st.PrecisionScale.Peek(), st.BeautifyEnabled.Peek(), st.PredictionEnabled.Peek())
+	if !st.SniperSlowdown.Peek() || st.PrecisionScale.Peek() != 0.50 || !st.BeautifyEnabled.Peek() || !st.PredictionEnabled.Peek() || st.LigatureMode.Peek() {
+		t.Fatalf("unexpected handwriting-feel defaults: sniper=%v scale=%v beautify=%v predict=%v ligature=%v",
+			st.SniperSlowdown.Peek(), st.PrecisionScale.Peek(), st.BeautifyEnabled.Peek(), st.PredictionEnabled.Peek(), st.LigatureMode.Peek())
 	}
+	st.SetLigatureMode(true)
+	if !st.LigatureMode.Peek() {
+		t.Fatal("SetLigatureMode(true) did not update signal")
+	}
+	st.SetLigatureMode(false)
 	if st.HandwriteFontSize.Peek() != 32.0 || st.TouchpadEnabled.Peek() || st.TouchpadAvailable.Peek() ||
 		st.TouchpadTarget.Peek() != TouchpadTargetZoomBox || !st.TouchpadSuppressMouse.Peek() {
 		t.Fatalf("unexpected handwrite/touchpad defaults: fontSize=%v tpEnabled=%v tpAvail=%v tpTarget=%q tpSuppress=%v",
@@ -446,6 +451,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		precisionScales  []float64
 		beautifyVals     []bool
 		predictionVals   []bool
+		ligatureVals     []bool
 		zoomScaleChanges []float64
 		zoomDwellChanges []time.Duration
 		holdToDrawVals   []bool
@@ -478,6 +484,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		OnPrecisionScaleChange: func(sc float64) { precisionScales = append(precisionScales, sc) },
 		OnBeautifyChange:       func(v bool) { beautifyVals = append(beautifyVals, v) },
 		OnPredictionChange:     func(v bool) { predictionVals = append(predictionVals, v) },
+		OnLigatureModeChange:   func(v bool) { ligatureVals = append(ligatureVals, v) },
 		OnZoomScaleChange:      func(sc float64) { zoomScaleChanges = append(zoomScaleChanges, sc) },
 		OnZoomDwellChange:     func(d time.Duration) { zoomDwellChanges = append(zoomDwellChanges, d) },
 		OnHoldToDrawChange:    func(v bool) { holdToDrawVals = append(holdToDrawVals, v) },
@@ -686,6 +693,13 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 	if st.PredictionEnabled.Peek() || len(predictionVals) != 1 || predictionVals[0] {
 		t.Fatalf("PredictionEnabled = %v (cb=%v), want false", st.PredictionEnabled.Peek(), predictionVals)
+	}
+
+	if err := view.Click("Cursive Ligature"); err != nil {
+		t.Fatalf("Click(Cursive Ligature): %v", err)
+	}
+	if !st.LigatureMode.Peek() || len(ligatureVals) != 1 || !ligatureVals[0] {
+		t.Fatalf("LigatureMode = %v (cb=%v), want true", st.LigatureMode.Peek(), ligatureVals)
 	}
 
 	if err := view.Focus("Zoom Box Scale Slider"); err != nil {
