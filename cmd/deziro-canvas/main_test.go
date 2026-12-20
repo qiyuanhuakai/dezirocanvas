@@ -656,10 +656,47 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 		}
 		tester.Scroll(center, 0, dy)
 	}
+	clickSettings := func(label string) error {
+		if err := tester.Click(label); err == nil {
+			return nil
+		}
+		scrollSettings(-4000)
+		if err := tester.Click(label); err == nil {
+			return nil
+		}
+		var lastErr error
+		for i := 0; i < 30; i++ {
+			scrollSettings(100)
+			if err := tester.Click(label); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+		return lastErr
+	}
+	focusSettings := func(label string) error {
+		if err := tester.Focus(label); err == nil {
+			return nil
+		}
+		scrollSettings(-4000)
+		if err := tester.Focus(label); err == nil {
+			return nil
+		}
+		var lastErr error
+		for i := 0; i < 30; i++ {
+			scrollSettings(100)
+			if err := tester.Focus(label); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+		return lastErr
+	}
 
 	// Scroll to Language selector at bottom of Settings popover and click English & Esperanto.
-	scrollSettings(1000)
-	if err := tester.Click("English"); err != nil {
+	if err := clickSettings("English"); err != nil {
 		t.Fatalf("Click(English) in Settings: %v", err)
 	}
 	if got := app.canvasCtrl.Locale(); got != i18n.LocaleEn {
@@ -669,7 +706,7 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 		t.Fatalf("expected clicking English to propagate to ZoomBox, got %v", got)
 	}
 
-	if err := tester.Click("Esperanto"); err != nil {
+	if err := clickSettings("Esperanto"); err != nil {
 		t.Fatalf("Click(Esperanto) in Settings: %v", err)
 	}
 	if got := app.canvasCtrl.Locale(); got != i18n.LocaleEo {
@@ -680,14 +717,12 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 	}
 
 	// Switch back to English and scroll back to top to test sliders + handwriting-feel switches.
-	scrollSettings(400)
-	if err := tester.Click("English"); err != nil {
+	if err := clickSettings("English"); err != nil {
 		t.Fatalf("Click(English) second time: %v", err)
 	}
-	scrollSettings(-1400)
 
 	// Pressure Thinning slider -> OnThinningChange -> canvasCtrl.Thinning()
-	if err := tester.Focus("Pressure Thinning Slider"); err != nil {
+	if err := focusSettings("Pressure Thinning Slider"); err != nil {
 		t.Fatalf("Focus(Pressure Thinning Slider): %v", err)
 	}
 	tester.Key(0, ui.KeyRight)
@@ -696,7 +731,7 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 	}
 
 	// Slowdown Ratio slider -> OnPrecisionScaleChange -> canvasCtrl.PrecisionScale()
-	if err := tester.Focus("Slowdown Ratio Slider"); err != nil {
+	if err := focusSettings("Slowdown Ratio Slider"); err != nil {
 		t.Fatalf("Focus(Slowdown Ratio Slider): %v", err)
 	}
 	tester.Key(0, ui.KeyRight)
@@ -705,28 +740,28 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 	}
 
 	// Precision Slowdown / Post-Stroke Beautify / 1-Frame Prediction switches -> canvasCtrl
-	if err := tester.Click("Precision Slowdown"); err != nil {
+	if err := clickSettings("Precision Slowdown"); err != nil {
 		t.Fatalf("Click(Precision Slowdown): %v", err)
 	}
 	if app.canvasCtrl.SniperSlowdown() {
 		t.Fatal("expected clicking Precision Slowdown switch to disable canvasCtrl.SniperSlowdown")
 	}
 
-	if err := tester.Click("Post-Stroke Beautify"); err != nil {
+	if err := clickSettings("Post-Stroke Beautify"); err != nil {
 		t.Fatalf("Click(Post-Stroke Beautify): %v", err)
 	}
 	if app.canvasCtrl.BeautifyEnabled() {
 		t.Fatal("expected clicking Post-Stroke Beautify switch to disable canvasCtrl.BeautifyEnabled")
 	}
 
-	if err := tester.Click("1-Frame Prediction"); err != nil {
+	if err := clickSettings("1-Frame Prediction"); err != nil {
 		t.Fatalf("Click(1-Frame Prediction): %v", err)
 	}
 	if app.canvasCtrl.PredictionEnabled() {
 		t.Fatal("expected clicking 1-Frame Prediction switch to disable canvasCtrl.PredictionEnabled")
 	}
 
-	if err := tester.Click("Cursive Ligature"); err != nil {
+	if err := clickSettings("Cursive Ligature"); err != nil {
 		t.Fatalf("Click(Cursive Ligature): %v", err)
 	}
 	if !app.canvasCtrl.LigatureMode() || !app.canvasCtrl.ZoomBox().LigatureMode() {
@@ -734,7 +769,7 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 	}
 
 	// Zoom Box Scale & Dwell sliders -> OnZoomScaleChange / OnZoomDwellChange -> canvasCtrl
-	if err := tester.Focus("Zoom Box Scale Slider"); err != nil {
+	if err := focusSettings("Zoom Box Scale Slider"); err != nil {
 		t.Fatalf("Focus(Zoom Box Scale Slider): %v", err)
 	}
 	tester.Key(0, ui.KeyRight)
@@ -742,7 +777,7 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 		t.Fatalf("expected Zoom Scale slider step to update canvasCtrl.ZoomScale() > %v, got %v", canvas.DefaultZoomScale, got)
 	}
 
-	if err := tester.Focus("Zoom Box Dwell Delay Slider"); err != nil {
+	if err := focusSettings("Zoom Box Dwell Delay Slider"); err != nil {
 		t.Fatalf("Focus(Zoom Box Dwell Delay Slider): %v", err)
 	}
 	tester.Key(0, ui.KeyRight)

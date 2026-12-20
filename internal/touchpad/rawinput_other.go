@@ -38,8 +38,10 @@ func (r *Reader) Start() error {
 	return nil
 }
 
-// Stop is a no-op on non-Windows platforms.
-func (r *Reader) Stop() {}
+// Stop disables the reader on non-Windows platforms for mouse safety parity.
+func (r *Reader) Stop() {
+	r.enabled.Store(false)
+}
 
 // Close stops the reader and implements io.Closer.
 func (r *Reader) Close() error {

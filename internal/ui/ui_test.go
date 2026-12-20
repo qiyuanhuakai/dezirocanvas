@@ -624,9 +624,46 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		center := mygoui.Point{X: bounds.X + bounds.W/2, Y: bounds.Y + bounds.H/2}
 		view.Scroll(center, 0, dy)
 	}
+	clickSettings := func(label string) error {
+		if err := view.Click(label); err == nil {
+			return nil
+		}
+		scrollSettings(-4000)
+		if err := view.Click(label); err == nil {
+			return nil
+		}
+		var lastErr error
+		for i := 0; i < 30; i++ {
+			scrollSettings(100)
+			if err := view.Click(label); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+		return lastErr
+	}
+	focusSettings := func(label string) error {
+		if err := view.Focus(label); err == nil {
+			return nil
+		}
+		scrollSettings(-4000)
+		if err := view.Focus(label); err == nil {
+			return nil
+		}
+		var lastErr error
+		for i := 0; i < 30; i++ {
+			scrollSettings(100)
+			if err := view.Focus(label); err == nil {
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+		return lastErr
+	}
 
-	scrollSettings(900)
-	if err := view.Click("English"); err != nil {
+	if err := clickSettings("English"); err != nil {
 		t.Fatalf("Click(English) in Settings: %v", err)
 	}
 	if st.Locale.Peek() != i18n.LocaleEn || len(localeChanges) != 1 || localeChanges[0] != i18n.LocaleEn {
@@ -637,8 +674,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// 6. Scroll back to top and interact with ALL sliders & new handwriting-feel controls in English.
-	scrollSettings(-1200)
-	if err := view.Focus("Stroke Width Slider"); err != nil {
+	if err := focusSettings("Stroke Width Slider"); err != nil {
 		t.Fatalf("Focus(Stroke Width Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -646,7 +682,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("Stroke Width slider did not step up: val=%v cb=%v", st.StrokeWidth.Peek(), widthChanges)
 	}
 
-	if err := view.Focus("Pressure Thinning Slider"); err != nil {
+	if err := focusSettings("Pressure Thinning Slider"); err != nil {
 		t.Fatalf("Focus(Pressure Thinning Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -654,7 +690,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("Thinning slider did not step up: val=%v cb=%v", st.Thinning.Peek(), thinningChanges)
 	}
 
-	if err := view.Focus("Smoothing Slider"); err != nil {
+	if err := focusSettings("Smoothing Slider"); err != nil {
 		t.Fatalf("Focus(Smoothing Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -666,7 +702,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// New handwriting-feel controls: Slowdown Ratio slider, Precision Slowdown, Post-Stroke Beautify, 1-Frame Prediction.
-	if err := view.Focus("Slowdown Ratio Slider"); err != nil {
+	if err := focusSettings("Slowdown Ratio Slider"); err != nil {
 		t.Fatalf("Focus(Slowdown Ratio Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -674,35 +710,35 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("Slowdown Ratio slider did not step up: val=%v cb=%v", st.PrecisionScale.Peek(), precisionScales)
 	}
 
-	if err := view.Click("Precision Slowdown"); err != nil {
+	if err := clickSettings("Precision Slowdown"); err != nil {
 		t.Fatalf("Click(Precision Slowdown): %v", err)
 	}
 	if st.SniperSlowdown.Peek() || len(sniperVals) != 1 || sniperVals[0] {
 		t.Fatalf("SniperSlowdown = %v (cb=%v), want false", st.SniperSlowdown.Peek(), sniperVals)
 	}
 
-	if err := view.Click("Post-Stroke Beautify"); err != nil {
+	if err := clickSettings("Post-Stroke Beautify"); err != nil {
 		t.Fatalf("Click(Post-Stroke Beautify): %v", err)
 	}
 	if st.BeautifyEnabled.Peek() || len(beautifyVals) != 1 || beautifyVals[0] {
 		t.Fatalf("BeautifyEnabled = %v (cb=%v), want false", st.BeautifyEnabled.Peek(), beautifyVals)
 	}
 
-	if err := view.Click("1-Frame Prediction"); err != nil {
+	if err := clickSettings("1-Frame Prediction"); err != nil {
 		t.Fatalf("Click(1-Frame Prediction): %v", err)
 	}
 	if st.PredictionEnabled.Peek() || len(predictionVals) != 1 || predictionVals[0] {
 		t.Fatalf("PredictionEnabled = %v (cb=%v), want false", st.PredictionEnabled.Peek(), predictionVals)
 	}
 
-	if err := view.Click("Cursive Ligature"); err != nil {
+	if err := clickSettings("Cursive Ligature"); err != nil {
 		t.Fatalf("Click(Cursive Ligature): %v", err)
 	}
 	if !st.LigatureMode.Peek() || len(ligatureVals) != 1 || !ligatureVals[0] {
 		t.Fatalf("LigatureMode = %v (cb=%v), want true", st.LigatureMode.Peek(), ligatureVals)
 	}
 
-	if err := view.Focus("Zoom Box Scale Slider"); err != nil {
+	if err := focusSettings("Zoom Box Scale Slider"); err != nil {
 		t.Fatalf("Focus(Zoom Box Scale Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -710,7 +746,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("Zoom Scale slider did not step up: val=%v cb=%v", st.ZoomScale.Peek(), zoomScaleChanges)
 	}
 
-	if err := view.Focus("Zoom Box Dwell Delay Slider"); err != nil {
+	if err := focusSettings("Zoom Box Dwell Delay Slider"); err != nil {
 		t.Fatalf("Focus(Zoom Box Dwell Delay Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -719,22 +755,21 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// 7. Scroll down for Trigger Key, Hold-to-Draw, Dwell Shape Snapping, Handwrite Size, Touchpad Tablet, Theme, and Language in English.
-	scrollSettings(500)
-	if err := view.Click("Z"); err != nil {
+	if err := clickSettings("Z"); err != nil {
 		t.Fatalf("Click(Z): %v", err)
 	}
 	if st.HoldKey.Peek() != ink.HoldKeyZ || len(holdKeyVals) != 1 || holdKeyVals[0] != ink.HoldKeyZ {
 		t.Fatalf("HoldKey = %v (cb=%v), want Z", st.HoldKey.Peek(), holdKeyVals)
 	}
 
-	if err := view.Click("Hold-to-Draw (Keyboard Pen)"); err != nil {
+	if err := clickSettings("Hold-to-Draw (Keyboard Pen)"); err != nil {
 		t.Fatalf("Click(Hold-to-Draw): %v", err)
 	}
 	if st.HoldToDraw.Peek() || len(holdToDrawVals) != 1 || holdToDrawVals[0] {
 		t.Fatalf("HoldToDraw = %v (cb=%v), want false", st.HoldToDraw.Peek(), holdToDrawVals)
 	}
 
-	if err := view.Click("Dwell Shape Snapping"); err != nil {
+	if err := clickSettings("Dwell Shape Snapping"); err != nil {
 		t.Fatalf("Click(Dwell Shape Snapping): %v", err)
 	}
 	if st.ShapeSnapping.Peek() || len(snapVals) != 1 || snapVals[0] {
@@ -742,8 +777,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// Handwrite Size slider ([16..72] px) & Precision Touchpad Tablet controls.
-	scrollSettings(400)
-	if err := view.Focus("Handwrite Size Slider"); err != nil {
+	if err := focusSettings("Handwrite Size Slider"); err != nil {
 		t.Fatalf("Focus(Handwrite Size Slider): %v", err)
 	}
 	view.Key(0, mygoui.KeyRight)
@@ -752,7 +786,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// Initially TouchpadAvailable=false: clicking Touchpad Tablet should be disabled.
-	_ = view.Click("Touchpad Tablet")
+	_ = clickSettings("Touchpad Tablet")
 	if st.TouchpadEnabled.Peek() || len(tpEnabledVals) != 0 {
 		t.Fatalf("TouchpadEnabled should remain false when TouchpadAvailable=false, got enabled=%v cb=%v", st.TouchpadEnabled.Peek(), tpEnabledVals)
 	}
@@ -760,29 +794,28 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	// Simulate Precision Touchpad hardware detected -> toggle, map target, lock cursor become interactive!
 	st.SetTouchpadAvailable(true)
 	view.Frame()
-	if err := view.Click("Touchpad Tablet"); err != nil {
+	if err := clickSettings("Touchpad Tablet"); err != nil {
 		t.Fatalf("Click(Touchpad Tablet) after available=true: %v", err)
 	}
 	if !st.TouchpadEnabled.Peek() || len(tpEnabledVals) != 1 || !tpEnabledVals[0] {
 		t.Fatalf("TouchpadEnabled = %v (cb=%v), want true", st.TouchpadEnabled.Peek(), tpEnabledVals)
 	}
 
-	if err := view.Click("Full Canvas"); err != nil {
+	if err := clickSettings("Full Canvas"); err != nil {
 		t.Fatalf("Click(Full Canvas): %v", err)
 	}
 	if st.TouchpadTarget.Peek() != TouchpadTargetCanvas || len(tpTargetVals) != 1 || tpTargetVals[0] != TouchpadTargetCanvas {
 		t.Fatalf("TouchpadTarget = %q (cb=%v), want %q", st.TouchpadTarget.Peek(), tpTargetVals, TouchpadTargetCanvas)
 	}
 
-	if err := view.Click("Lock Cursor on Touch"); err != nil {
+	if err := clickSettings("Lock Cursor on Touch"); err != nil {
 		t.Fatalf("Click(Lock Cursor on Touch): %v", err)
 	}
 	if st.TouchpadSuppressMouse.Peek() || len(tpSuppressVals) != 1 || tpSuppressVals[0] {
 		t.Fatalf("TouchpadSuppressMouse = %v (cb=%v), want false", st.TouchpadSuppressMouse.Peek(), tpSuppressVals)
 	}
 
-	scrollSettings(300)
-	if err := view.Click("Light"); err != nil {
+	if err := clickSettings("Light"); err != nil {
 		t.Fatalf("Click(Light): %v", err)
 	}
 	if tm.Mode() != ThemeLight || tm.IsDark() || !st.SettingsOpen.Peek() {
@@ -790,8 +823,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// 8. Switch Language -> Esperanto right inside Settings Popover and verify Esperanto labels!
-	scrollSettings(200)
-	if err := view.Click("Esperanto"); err != nil {
+	if err := clickSettings("Esperanto"); err != nil {
 		t.Fatalf("Click(Esperanto): %v", err)
 	}
 	if st.Locale.Peek() != i18n.LocaleEo || len(localeChanges) != 2 || localeChanges[1] != i18n.LocaleEo {
@@ -799,17 +831,14 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 
 	// Verify Esperanto Touchpad & handwriting-feel switch labels are live inside Settings.
-	// Scroll smoothly up just enough from the bottom Language row to reveal Touchpad Lock Cursor.
-	scrollSettings(-100)
-	if err := view.Click("Bloki kursoron dum tuŝo"); err != nil {
+	if err := clickSettings("Bloki kursoron dum tuŝo"); err != nil {
 		t.Fatalf("Click(Bloki kursoron dum tuŝo) in Esperanto: %v", err)
 	}
 	if !st.TouchpadSuppressMouse.Peek() || len(tpSuppressVals) != 2 || !tpSuppressVals[1] {
 		t.Fatalf("TouchpadSuppressMouse after Esperanto click = %v (cb=%v), want true", st.TouchpadSuppressMouse.Peek(), tpSuppressVals)
 	}
 
-	scrollSettings(-800)
-	if err := view.Click("Post-streka beligo"); err != nil {
+	if err := clickSettings("Post-streka beligo"); err != nil {
 		t.Fatalf("Click(Post-streka beligo) in Esperanto: %v", err)
 	}
 	if !st.BeautifyEnabled.Peek() || len(beautifyVals) != 2 || !beautifyVals[1] {
