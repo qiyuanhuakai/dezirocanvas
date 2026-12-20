@@ -181,7 +181,10 @@ type Strings struct {
 	TouchpadTargetZoomBoxLabel   string
 	TouchpadTargetCanvasLabel    string
 	TouchpadSuppressLabel        string
-	ThemeSectionLabel        string
+	SurfaceThemeLabel            string
+	SurfaceFlatWhiteLabel        string
+	SurfaceLiquidGlassLabel      string
+	ThemeSectionLabel            string
 	ThemeSystemLabel         string
 	ThemeLightLabel          string
 	ThemeDarkLabel           string
@@ -417,6 +420,9 @@ var catalogZhCN = Strings{
 	TouchpadTargetZoomBoxLabel:   "缩放书写盒",
 	TouchpadTargetCanvasLabel:    "整屏画布",
 	TouchpadSuppressLabel:        "落笔拦截鼠标",
+	SurfaceThemeLabel:            "外观材质",
+	SurfaceFlatWhiteLabel:        "平白",
+	SurfaceLiquidGlassLabel:      "液态玻璃",
 	ThemeSectionLabel:            "主题",
 	ThemeSystemLabel:       "系统",
 	ThemeLightLabel:        "浅色",
@@ -559,6 +565,9 @@ var catalogEn = Strings{
 	TouchpadTargetZoomBoxLabel:   "Zoom Box",
 	TouchpadTargetCanvasLabel:    "Full Canvas",
 	TouchpadSuppressLabel:        "Lock Cursor on Touch",
+	SurfaceThemeLabel:            "Surface Style",
+	SurfaceFlatWhiteLabel:        "FlatWhite",
+	SurfaceLiquidGlassLabel:      "Liquid Glass",
 	ThemeSectionLabel:            "Theme",
 	ThemeSystemLabel:       "System",
 	ThemeLightLabel:        "Light",
@@ -701,6 +710,9 @@ var catalogEo = Strings{
 	TouchpadTargetZoomBoxLabel:   "Zoma skatolo",
 	TouchpadTargetCanvasLabel:    "Plena kanvaso",
 	TouchpadSuppressLabel:        "Bloki kursoron dum tuŝo",
+	SurfaceThemeLabel:            "Surfaca stilo",
+	SurfaceFlatWhiteLabel:        "Plata blanko",
+	SurfaceLiquidGlassLabel:      "Likva vitro",
 	ThemeSectionLabel:            "Etoso",
 	ThemeSystemLabel:       "Sistemo",
 	ThemeLightLabel:        "Hela",

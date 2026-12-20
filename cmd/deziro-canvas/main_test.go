@@ -1306,7 +1306,7 @@ func TestTransparentOverlayBackdropLightAndDark(t *testing.T) {
 	app.SetMode(ink.ToolPen)
 	checkTransparent("Light+Draw")
 
-	// Verify StatusBadge keeps a readable light Mica fill (not turned black);
+	// Verify StatusBadge keeps a readable light FlatWhite/Liquid Glass fill (not turned black);
 	// alpha reflects ToolbarOpacityIdle (0.94 * 255 ≈ 240) over the transparent root.
 	if badgeRect, ok := tester.Find(app.toolbarState.StatusText()); ok {
 		img := tester.Image()
@@ -1357,6 +1357,25 @@ func TestTransparentOverlayBackdropLightAndDark(t *testing.T) {
 	app.themeMgr.SetMode(uipkg.ThemeLight)
 	app.applyThemeMode(uipkg.ThemeLight)
 	checkTransparent("Light+PassThrough")
+
+	// 4. Switch between both deziro-ui v0.8.0 MIT surface themes (平白 / 液态玻璃)
+	// in both Light and Dark modes: overlay root MUST stay strictly transparent (A == 0),
+	// and canvas / ZoomBox MUST stay in sync with the active surface recipe ID.
+	app.SetMode(ink.ToolPen)
+	for _, surf := range []uipkg.SurfaceTheme{uipkg.SurfaceLiquidGlass, uipkg.SurfaceFlatWhite} {
+		app.SetSurfaceTheme(surf)
+		if app.canvasCtrl.SurfaceTheme() != surf.RecipeID() || app.canvasCtrl.ZoomBox().SurfaceTheme() != surf.RecipeID() {
+			t.Fatalf("surface sync mismatch for %v: canvas=%q zoom=%q",
+				surf, app.canvasCtrl.SurfaceTheme(), app.canvasCtrl.ZoomBox().SurfaceTheme())
+		}
+		app.themeMgr.SetMode(uipkg.ThemeLight)
+		app.applyThemeMode(uipkg.ThemeLight)
+		checkTransparent(string(surf) + "+Light")
+
+		app.themeMgr.SetMode(uipkg.ThemeDark)
+		app.applyThemeMode(uipkg.ThemeDark)
+		checkTransparent(string(surf) + "+Dark")
+	}
 }
 
 func TestPassThroughToolbarClickableAndPopoverInputRegion(t *testing.T) {

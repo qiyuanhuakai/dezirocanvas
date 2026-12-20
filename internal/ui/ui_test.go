@@ -17,9 +17,50 @@ func TestThemeManagerModesAndSystemFollow(t *testing.T) {
 		t.Fatalf("initial state = (%v, dark=%v, resolved=%q), want (system, false, light)", tm.Mode(), tm.IsDark(), tm.ResolvedMode())
 	}
 
-	// Verify ButtonRadius matches deziro-ui Mica button radius (8px).
+	// Verify default MIT surface theme is FlatWhite (平白, "macos") with 8px button radius.
+	if tm.Surface() != SurfaceFlatWhite || tm.Surface().RecipeID() != "macos" {
+		t.Fatalf("initial surface = (%v, recipe=%q), want (macos, macos)", tm.Surface(), tm.Surface().RecipeID())
+	}
 	if r := tm.ButtonRadius(nil); r != 8 {
-		t.Fatalf("ButtonRadius(nil) = %v, want 8", r)
+		t.Fatalf("FlatWhite ButtonRadius(nil) = %v, want 8", r)
+	}
+
+	// Verify localized SurfaceTheme labels across all 3 locales and normalization.
+	if SurfaceFlatWhite.LabelFor(i18n.LocaleZhCN) != "平白" ||
+		SurfaceFlatWhite.LabelFor(i18n.LocaleEn) != "FlatWhite" ||
+		SurfaceFlatWhite.LabelFor(i18n.LocaleEo) != "Plata blanko" ||
+		SurfaceLiquidGlass.LabelFor(i18n.LocaleZhCN) != "液态玻璃" ||
+		SurfaceLiquidGlass.LabelFor(i18n.LocaleEn) != "Liquid Glass" ||
+		SurfaceLiquidGlass.LabelFor(i18n.LocaleEo) != "Likva vitro" {
+		t.Fatalf("unexpected SurfaceTheme.LabelFor results")
+	}
+	if NormalizeSurfaceTheme("liquid-glass") != SurfaceLiquidGlass ||
+		NormalizeSurfaceTheme("液态玻璃") != SurfaceLiquidGlass ||
+		NormalizeSurfaceTheme("macos") != SurfaceFlatWhite ||
+		NormalizeSurfaceTheme("平白") != SurfaceFlatWhite ||
+		NormalizeSurfaceTheme("unknown") != SurfaceFlatWhite {
+		t.Fatal("NormalizeSurfaceTheme failed")
+	}
+
+	var surfaceEvents []SurfaceTheme
+	tm.OnSurfaceChange(func(s SurfaceTheme) {
+		surfaceEvents = append(surfaceEvents, s)
+	})
+
+	// Switch live to Liquid Glass (液态玻璃, "liquid-glass") -> 10px button radius & updated tokens.
+	tm.SetSurface(SurfaceLiquidGlass)
+	if tm.Surface() != SurfaceLiquidGlass || tm.SurfaceSignal().Peek() != SurfaceLiquidGlass {
+		t.Fatalf("after SetSurface(LiquidGlass): surface=%v sig=%v", tm.Surface(), tm.SurfaceSignal().Peek())
+	}
+	if r := tm.ButtonRadius(nil); r != 10 {
+		t.Fatalf("Liquid Glass ButtonRadius(nil) = %v, want 10", r)
+	}
+	if len(surfaceEvents) != 1 || surfaceEvents[0] != SurfaceLiquidGlass {
+		t.Fatalf("expected 1 OnSurfaceChange(liquid-glass), got %v", surfaceEvents)
+	}
+	tm.SetSurface(SurfaceFlatWhite)
+	if r := tm.ButtonRadius(nil); r != 8 || len(surfaceEvents) != 2 {
+		t.Fatalf("after switching back to FlatWhite: radius=%v events=%v", r, surfaceEvents)
 	}
 
 	// Verify localized ThemeMode labels across all 3 locales.
@@ -97,6 +138,22 @@ func TestThemeManagerModesAndSystemFollow(t *testing.T) {
 	}
 	if tm.ToolbarPattern() == nil || tm.FormPattern() == nil || tm.InputsPattern() == nil {
 		t.Fatal("expected non-nil deziro-ui patterns in dark mode")
+	}
+
+	// Verify Liquid Glass dark & light tokens also differ from FlatWhite and produce non-nil patterns.
+	tm.SetSurface(SurfaceLiquidGlass)
+	tm.SetMode(ThemeLight)
+	lgLight := tm.Tokens()
+	tm.SetMode(ThemeDark)
+	lgDark := tm.Tokens()
+	if lgLight.Background == lgDark.Background || lgLight.Radius != 10 || lgDark.Radius != 10 {
+		t.Fatalf("unexpected Liquid Glass tokens: light=%+v dark=%+v", lgLight, lgDark)
+	}
+	if lgDark.Background == darkTokens.Background {
+		t.Fatalf("expected Liquid Glass dark background %q to differ from FlatWhite %q", lgDark.Background, darkTokens.Background)
+	}
+	if tm.ToolbarPattern() == nil || tm.FormPattern() == nil || tm.InputsPattern() == nil {
+		t.Fatal("expected non-nil deziro-ui patterns in Liquid Glass dark mode")
 	}
 }
 
@@ -491,6 +548,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		tpTargetVals     []string
 		tpSuppressVals   []bool
 		themeChanges     []ThemeMode
+		surfaceChanges   []SurfaceTheme
 		whiteboardVals   []bool
 		zoomToggles      int
 		undoClicks       int
@@ -526,6 +584,7 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		OnTouchpadTargetChange:        func(target string) { tpTargetVals = append(tpTargetVals, target) },
 		OnTouchpadSuppressMouseChange: func(v bool) { tpSuppressVals = append(tpSuppressVals, v) },
 		OnThemeChange:                 func(m ThemeMode, _ bool) { themeChanges = append(themeChanges, m) },
+		OnSurfaceChange:               func(s SurfaceTheme) { surfaceChanges = append(surfaceChanges, s) },
 		OnWhiteboardModeChange:        func(v bool) { whiteboardVals = append(whiteboardVals, v) },
 		OnToggleZoomBox:               func() { zoomToggles++ },
 		OnUndo:                func() { undoClicks++ },
@@ -862,6 +921,20 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	}
 	if st.TouchpadSuppressMouse.Peek() || len(tpSuppressVals) != 1 || tpSuppressVals[0] {
 		t.Fatalf("TouchpadSuppressMouse = %v (cb=%v), want false", st.TouchpadSuppressMouse.Peek(), tpSuppressVals)
+	}
+
+	// Switch MIT Surface Style live between FlatWhite and Liquid Glass inside Settings without closing popover.
+	if err := clickSettings("Liquid Glass"); err != nil {
+		t.Fatalf("Click(Liquid Glass) in Settings: %v", err)
+	}
+	if tm.Surface() != SurfaceLiquidGlass || st.Surface.Peek() != SurfaceLiquidGlass || !st.SettingsOpen.Peek() || len(surfaceChanges) != 1 || surfaceChanges[0] != SurfaceLiquidGlass {
+		t.Fatalf("after clicking Liquid Glass: tm=%v st=%v open=%v cb=%v", tm.Surface(), st.Surface.Peek(), st.SettingsOpen.Peek(), surfaceChanges)
+	}
+	if err := clickSettings("FlatWhite"); err != nil {
+		t.Fatalf("Click(FlatWhite) in Settings: %v", err)
+	}
+	if tm.Surface() != SurfaceFlatWhite || st.Surface.Peek() != SurfaceFlatWhite || !st.SettingsOpen.Peek() || len(surfaceChanges) != 2 || surfaceChanges[1] != SurfaceFlatWhite {
+		t.Fatalf("after clicking FlatWhite: tm=%v st=%v open=%v cb=%v", tm.Surface(), st.Surface.Peek(), st.SettingsOpen.Peek(), surfaceChanges)
 	}
 
 	if err := clickSettings("Light"); err != nil {

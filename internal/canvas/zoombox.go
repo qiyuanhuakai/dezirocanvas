@@ -9,8 +9,6 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
-	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/theme"
-	recipesnative "github.com/qiyuanhuakai/deziro-ui/packages/ui-presets/recipes/native"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
@@ -85,6 +83,7 @@ type ZoomBoxConfig struct {
 	AdvanceGap    float64
 	LineSpacing   float64
 	Locale            *ui.Signal[i18n.Locale]
+	SurfaceTheme      *ui.Signal[string]
 	BeautifyEnabled   *bool // nil defaults to true
 	PredictionEnabled *bool // nil defaults to true
 	LigatureMode      bool  // opt-in Continuous Chinese Cursive Ligature Mode
@@ -153,6 +152,7 @@ type ZoomBox struct {
 	scaleSig         *ui.Signal[float64]
 	dwellSig         *ui.Signal[time.Duration]
 	localeSig        *ui.Signal[i18n.Locale]
+	surfaceSig       *ui.Signal[string]
 	dwellTimerCancel func()
 	dwellTimerGen    uint64
 	afterFunc        func(d time.Duration, fn func()) func()
@@ -211,6 +211,12 @@ func NewZoomBox(cfg ZoomBoxConfig) *ZoomBox {
 	if localeSig == nil {
 		localeSig = ui.NewSignal(i18n.DefaultLocale)
 	}
+	surfaceSig := cfg.SurfaceTheme
+	if surfaceSig == nil {
+		surfaceSig = ui.NewSignal(SurfaceFlatWhiteID)
+	} else {
+		surfaceSig.Set(NormalizeSurfaceID(surfaceSig.Peek()))
+	}
 	beautifyEnabled := true
 	if cfg.BeautifyEnabled != nil {
 		beautifyEnabled = *cfg.BeautifyEnabled
@@ -240,6 +246,7 @@ func NewZoomBox(cfg ZoomBoxConfig) *ZoomBox {
 		scaleSig:      ui.NewSignal(scale),
 		dwellSig:      ui.NewSignal(dwell),
 		localeSig:     localeSig,
+		surfaceSig:    surfaceSig,
 		styleProvider: cfg.StyleProvider,
 		isDark:        cfg.IsDark,
 		onCommit:      cfg.OnCommit,
@@ -380,6 +387,29 @@ func (z *ZoomBox) LocaleSignal() *ui.Signal[i18n.Locale] {
 	z.sigMu.Lock()
 	defer z.sigMu.Unlock()
 	return z.localeSig
+}
+
+// SurfaceTheme returns the active deziro-ui v0.8.0 MIT surface theme ID.
+func (z *ZoomBox) SurfaceTheme() string {
+	z.sigMu.Lock()
+	sig := z.surfaceSig
+	z.sigMu.Unlock()
+	if sig == nil {
+		return SurfaceFlatWhiteID
+	}
+	return NormalizeSurfaceID(sig.Peek())
+}
+
+// SetSurfaceTheme updates the reactive MIT surface theme ID ("macos" or "liquid-glass").
+func (z *ZoomBox) SetSurfaceTheme(id string) {
+	norm := NormalizeSurfaceID(id)
+	z.sigMu.Lock()
+	sig := z.surfaceSig
+	z.sigMu.Unlock()
+	if sig != nil {
+		sig.Set(norm)
+	}
+	z.Repaint()
 }
 
 func (z *ZoomBox) peekLocale() i18n.Locale {
@@ -1165,13 +1195,6 @@ func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 		return false
 	}
 
-	dark := resolveDark()
-	mode := "light"
-	if dark {
-		mode = "dark"
-	}
-	frame := recipesnative.FloatingPanel("mica", mode)
-
 	padW, padH := z.PadSize()
 
 	return ui.Column().
@@ -1196,30 +1219,22 @@ func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 					}),
 				).
 				Children(func() {
-					controls.FloatingPanelShade(ctx, frame, func() style.Color {
-						if th := ctx.Theme(); th != nil && th.Surface.IsSet() {
-							return th.Surface.Alpha(0.94)
-						}
-						if resolveDark() {
-							return style.RGBA(28, 30, 36, 0.94)
-						}
-						return style.RGBA(250, 250, 252, 0.95)
-					}, 12, 10).Children(func() {
+					buildFloatingSurfaceCard(ctx, z.surfaceSig, resolveDark, 12, 10).Children(func() {
 						// Reactive Card Header: Localized Title + Status Hint + deziro-ui scale & action buttons.
-						// Kept separate from the writing pad below so scale/locale updates never unmount the pad.
+						// Kept separate from the writing pad below so scale/locale/surface updates never unmount the pad.
 						ui.Dynamic(func() {
 							loc := z.localeSig.Get()
 							scale := z.scaleSig.Get()
+							surfaceID := SurfaceFlatWhiteID
+							if z.surfaceSig != nil {
+								surfaceID = z.surfaceSig.Get()
+							}
 							_ = z.dwellSig.Get()
 							_ = z.statusRevSig.Get()
 							strings := i18n.For(loc)
 
 							curDark := resolveDark()
-							curMode := "light"
-							if curDark {
-								curMode = "dark"
-							}
-							kit := controls.NewKit(theme.Select(curMode), curDark).WithCompactControls()
+							kit := compiledSurfaceKit(surfaceID, curDark)
 
 							z.mu.Lock()
 							statusText := z.formatStatusTextLocked(loc)
@@ -1333,15 +1348,23 @@ func (z *ZoomBox) MountOverlay(ctx *ui.Context) ui.Element {
 							Style(
 								style.Width(float32(padW)),
 								style.Height(float32(padH)),
-								style.Radius(8),
 								style.BorderWidth(1),
 								style.BorderColor(style.Palette.Border),
 								style.Cursor(style.CursorNone),
 								style.Dynamic(func() style.Attr {
-									if th := ctx.Theme(); th != nil && th.Background.IsSet() {
-										return style.Background(th.Background.Alpha(0.75))
+									surfaceID := SurfaceFlatWhiteID
+									if z.surfaceSig != nil {
+										surfaceID = z.surfaceSig.Get()
 									}
-									return style.Background(style.RGBA(255, 255, 255, 0.78))
+									spec := resolveCanvasSurface(surfaceID, resolveDark())
+									bg := style.RGBA(255, 255, 255, 0.78)
+									if th := ctx.Theme(); th != nil && th.Background.IsSet() {
+										bg = th.Background.Alpha(0.75)
+									}
+									return style.Of(
+										style.Radius(spec.buttonRadius),
+										style.Background(bg),
+									)
 								}),
 							).
 							Draw(z.drawPad).

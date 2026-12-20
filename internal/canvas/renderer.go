@@ -120,6 +120,11 @@ type Config struct {
 	// so ZoomBox UI strings update live across zh-CN / en / eo.
 	Locale *ui.Signal[i18n.Locale]
 
+	// SurfaceTheme optionally shares the reactive deziro-ui v0.8.0 MIT surface
+	// theme ID ("macos" for FlatWhite / 平白, "liquid-glass" for Liquid Glass / 液态玻璃)
+	// so ZoomBox and inline text input repaint live on surface switches.
+	SurfaceTheme *ui.Signal[string]
+
 	// IsDark optionally reports whether dark theme is active for deziro-ui ZoomBox styling.
 	IsDark func() bool
 
@@ -235,6 +240,7 @@ type Controller struct {
 	textAnchorSig   *ui.Signal[ink.Vec2]
 	textStyleSig    *ui.Signal[handwrite.TextStyle]
 	localeSig       *ui.Signal[i18n.Locale]
+	surfaceSig      *ui.Signal[string]
 	snapTimerCancel func()
 	snapTimerGen    uint64
 	afterFunc       func(d time.Duration, fn func()) func()
@@ -334,6 +340,12 @@ func NewController(cfg Config) *Controller {
 	if localeSig == nil {
 		localeSig = ui.NewSignal(i18n.DefaultLocale)
 	}
+	surfaceSig := cfg.SurfaceTheme
+	if surfaceSig == nil {
+		surfaceSig = ui.NewSignal(SurfaceFlatWhiteID)
+	} else {
+		surfaceSig.Set(NormalizeSurfaceID(surfaceSig.Peek()))
+	}
 
 	beautifyCfg := ink.DefaultBeautifyConfig()
 	beautifyCfg.Enabled = beautifyEnabled
@@ -370,6 +382,7 @@ func NewController(cfg Config) *Controller {
 		textAnchorSig:      ui.NewSignal(ink.Vec2{}),
 		textStyleSig:       ui.NewSignal(textStyle),
 		localeSig:          localeSig,
+		surfaceSig:         surfaceSig,
 		isDark:             cfg.IsDark,
 		onDrawingChanged:   cfg.OnDrawingChanged,
 		onHistoryChanged:   cfg.OnHistoryChanged,
@@ -388,6 +401,7 @@ func NewController(cfg Config) *Controller {
 		PadWidth:          cfg.ZoomPadWidth,
 		PadHeight:         cfg.ZoomPadHeight,
 		Locale:            localeSig,
+		SurfaceTheme:      surfaceSig,
 		BeautifyEnabled:   &beautifyEnabled,
 		PredictionEnabled: &predictionEnabled,
 		LigatureMode:      cfg.LigatureMode,
@@ -609,6 +623,25 @@ func (c *Controller) SetLocale(loc i18n.Locale) {
 // LocaleSignal returns the reactive UI locale signal backing the ZoomBox overlay.
 func (c *Controller) LocaleSignal() *ui.Signal[i18n.Locale] {
 	return c.zoom.LocaleSignal()
+}
+
+// SurfaceTheme returns the active deziro-ui v0.8.0 MIT surface theme ID
+// ("macos" for FlatWhite / 平白, "liquid-glass" for Liquid Glass / 液态玻璃).
+func (c *Controller) SurfaceTheme() string {
+	return c.zoom.SurfaceTheme()
+}
+
+// SetSurfaceTheme updates the reactive MIT surface theme for ZoomBox and inline text input.
+func (c *Controller) SetSurfaceTheme(id string) {
+	norm := NormalizeSurfaceID(id)
+	c.sigMu.Lock()
+	sig := c.surfaceSig
+	c.sigMu.Unlock()
+	if sig != nil {
+		sig.Set(norm)
+	}
+	c.zoom.SetSurfaceTheme(norm)
+	c.requestRepaint(false, true)
 }
 
 // Smoothing returns the One Euro Filter smoothing factor in [0, 1].

@@ -171,4 +171,16 @@ func TestAllCatalogFieldsPopulatedAndDistinct(t *testing.T) {
 		t.Fatalf("unexpected TextStylePrintLabel across locales: zh=%q en=%q eo=%q",
 			zh.TextStylePrintLabel, en.TextStylePrintLabel, eo.TextStylePrintLabel)
 	}
+	if zh.SurfaceThemeLabel != "外观材质" || en.SurfaceThemeLabel != "Surface Style" || eo.SurfaceThemeLabel != "Surfaca stilo" {
+		t.Fatalf("unexpected SurfaceThemeLabel across locales: zh=%q en=%q eo=%q",
+			zh.SurfaceThemeLabel, en.SurfaceThemeLabel, eo.SurfaceThemeLabel)
+	}
+	if zh.SurfaceFlatWhiteLabel != "平白" || en.SurfaceFlatWhiteLabel != "FlatWhite" || eo.SurfaceFlatWhiteLabel != "Plata blanko" {
+		t.Fatalf("unexpected SurfaceFlatWhiteLabel across locales: zh=%q en=%q eo=%q",
+			zh.SurfaceFlatWhiteLabel, en.SurfaceFlatWhiteLabel, eo.SurfaceFlatWhiteLabel)
+	}
+	if zh.SurfaceLiquidGlassLabel != "液态玻璃" || en.SurfaceLiquidGlassLabel != "Liquid Glass" || eo.SurfaceLiquidGlassLabel != "Likva vitro" {
+		t.Fatalf("unexpected SurfaceLiquidGlassLabel across locales: zh=%q en=%q eo=%q",
+			zh.SurfaceLiquidGlassLabel, en.SurfaceLiquidGlassLabel, eo.SurfaceLiquidGlassLabel)
+	}
 }

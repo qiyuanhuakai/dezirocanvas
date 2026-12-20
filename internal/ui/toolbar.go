@@ -95,6 +95,7 @@ func localizedModeLabel(loc i18n.Locale, mode ink.ToolMode) string {
 // toolbar, settings popover, color/RGB picker, canvas controller, and main window.
 type ToolbarState struct {
 	Locale              *mygoui.Signal[i18n.Locale]
+	Surface             *mygoui.Signal[SurfaceTheme]
 	Mode                *mygoui.Signal[ink.ToolMode]
 	LastDrawMode        *mygoui.Signal[ink.ToolMode]
 	Color               *mygoui.Signal[uint32]
@@ -145,6 +146,7 @@ func NewToolbarState() *ToolbarState {
 	r, g, b, _ := UnpackRGBA(defColor)
 	return &ToolbarState{
 		Locale:              mygoui.NewSignal(i18n.DefaultLocale),
+		Surface:             mygoui.NewSignal(DefaultSurfaceTheme),
 		Mode:                mygoui.NewSignal(ink.ToolPen),
 		LastDrawMode:        mygoui.NewSignal(ink.ToolPen),
 		Color:               mygoui.NewSignal(defColor),
@@ -187,6 +189,12 @@ func NewToolbarState() *ToolbarState {
 // SetLocale updates the active UI language across Toolbar, Settings, and ZoomBox.
 func (s *ToolbarState) SetLocale(loc i18n.Locale) {
 	s.Locale.Set(i18n.ParseLocale(string(loc)))
+}
+
+// SetSurface updates the active deziro-ui v0.8.0 MIT surface theme
+// (SurfaceFlatWhite / 平白 or SurfaceLiquidGlass / 液态玻璃).
+func (s *ToolbarState) SetSurface(surface SurfaceTheme) {
+	s.Surface.Set(NormalizeSurfaceTheme(string(surface)))
 }
 
 // SetMode updates the active tool mode and remembers the last non-passthrough
@@ -534,6 +542,7 @@ type ToolbarCallbacks struct {
 	OnTouchpadTargetChange        func(target string)
 	OnTouchpadSuppressMouseChange func(suppress bool)
 	OnThemeChange                 func(mode ThemeMode, dark bool)
+	OnSurfaceChange               func(surface SurfaceTheme)
 	OnWhiteboardModeChange        func(enabled bool)
 	OnToggleZoomBox               func()
 	OnUndo                func()
@@ -689,20 +698,9 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			}
 		})
 
-		// Apply deziro-ui card/floating panel surface styling reactively with
-		// concentric corner radius matching the inner rounded-square buttons.
-		tb.theme.DynamicKit().PaintCard(c, capsule, nil, false)
-		capsule.Style(style.Dynamic(func() style.Attr {
-			_ = tb.theme.DarkSignal().Get()
-			palette := tb.theme.DynamicKit().Theme(c)
-			outerRadius := tb.theme.ButtonRadius(c) + 6
-			return style.Of(
-				style.Radius(outerRadius),
-				style.BorderWidth(1),
-				style.BorderColor(palette.Border),
-				style.Shadow(style.BoxShadow{Y: 4, Blur: 16, Color: style.RGBA(0, 0, 0, 0.18)}),
-			)
-		}))
+		// Apply deziro-ui v0.8.0 MIT surface card styling (平白 / 液态玻璃) reactively
+		// with concentric corner radius matching the inner rounded-square buttons.
+		tb.theme.PaintSurfaceCard(c, capsule, style.BoxShadow{Y: 4, Blur: 16, Color: style.RGBA(0, 0, 0, 0.18)})
 
 		// Enable smooth spring drag-to-dock along screen edges.
 		capsule.Draggable(tb.state.ToolbarOffset, mygoui.DraggableOptions{
@@ -766,6 +764,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			// 5. Subtle deziro-ui status badge showing active mode & Hold-to-Draw key.
 			mygoui.Dynamic(func() {
 				_ = tb.theme.DarkSignal().Get()
+				_ = tb.theme.SurfaceSignal().Get()
 				_ = tb.state.Locale.Get()
 				patterns.StatusBadge(tb.state.StatusText(), tb.state.StatusActive())
 			})
@@ -833,7 +832,7 @@ func (tb *Toolbar) renderToolbarIconButton(
 			style.Justify(style.Center),
 			style.Cursor(cursor),
 			style.Disabled(style.Cursor(style.CursorDefault)),
-			tb.theme.DynamicKit().ActionButtonPaint(c, active),
+			tb.theme.ActionButtonPaint(c, active),
 		)
 	if onClick != nil {
 		btn.OnClick(onClick)
@@ -926,7 +925,7 @@ func (tb *Toolbar) renderColorGroup(c *mygoui.Context) {
 			)
 
 			mygoui.PopoverBase(moreBtn, tb.state.PaletteOpen, func(panel mygoui.Element) {
-				tb.theme.DynamicKit().PaintDialog(c, panel)
+				tb.theme.PaintDialogSurface(c, panel)
 				panel.Label(func() string {
 					return i18n.For(tb.state.Locale.Get()).ExpandedPaletteLabel
 				}).Style(
@@ -949,6 +948,7 @@ func (tb *Toolbar) renderColorGroup(c *mygoui.Context) {
 func (tb *Toolbar) renderPaletteContent(c *mygoui.Context) {
 	mygoui.Dynamic(func() {
 		_ = tb.theme.DarkSignal().Get()
+		_ = tb.theme.SurfaceSignal().Get()
 		loc := tb.state.Locale.Get()
 		str := i18n.For(loc)
 		kit := tb.theme.Kit()
@@ -972,6 +972,7 @@ func (tb *Toolbar) renderPaletteContent(c *mygoui.Context) {
 			style.Height(1),
 			style.Dynamic(func() style.Attr {
 				_ = tb.theme.DarkSignal().Get()
+				_ = tb.theme.SurfaceSignal().Get()
 				return style.Background(tb.theme.Kit().Theme(c).Border)
 			}),
 		)
@@ -990,6 +991,7 @@ func (tb *Toolbar) renderPaletteContent(c *mygoui.Context) {
 							style.Height(26),
 							style.Dynamic(func() style.Attr {
 								_ = tb.theme.DarkSignal().Get()
+								_ = tb.theme.SurfaceSignal().Get()
 								palette := tb.theme.DynamicKit().Theme(c)
 								return style.Of(
 									style.Radius(tb.theme.ButtonRadius(c)),
@@ -1078,6 +1080,7 @@ func (tb *Toolbar) renderColorSwatch(c *mygoui.Context, preset ColorPreset, size
 			style.Cursor(style.CursorPointer),
 			style.Dynamic(func() style.Attr {
 				_ = tb.theme.DarkSignal().Get()
+				_ = tb.theme.SurfaceSignal().Get()
 				palette := tb.theme.DynamicKit().Theme(c)
 				borderColor := palette.Border
 				borderWidth := float32(1.5)
@@ -1168,7 +1171,7 @@ func (tb *Toolbar) renderActionGroup(c *mygoui.Context) {
 				},
 			)
 			mygoui.PopoverBase(settingsBtn, tb.state.SettingsOpen, func(panel mygoui.Element) {
-				tb.theme.DynamicKit().PaintDialog(c, panel)
+				tb.theme.PaintDialogSurface(c, panel)
 				panel.Label(func() string {
 					return i18n.For(tb.state.Locale.Get()).SettingsPanelLabel
 				}).Style(
@@ -1298,6 +1301,7 @@ func (tb *Toolbar) renderDivider(c *mygoui.Context) {
 		style.Height(20),
 		style.Dynamic(func() style.Attr {
 			_ = tb.theme.DarkSignal().Get()
+			_ = tb.theme.SurfaceSignal().Get()
 			return style.Background(tb.theme.DynamicKit().Theme(c).Border)
 		}),
 	)

@@ -9,9 +9,6 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/controls"
-	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/patterns"
-	"github.com/qiyuanhuakai/deziro-ui/packages/ui-native/theme"
-	recipesnative "github.com/qiyuanhuakai/deziro-ui/packages/ui-presets/recipes/native"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/handwrite"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/i18n"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
@@ -320,13 +317,11 @@ func (c *Controller) mountTextInputOverlay(ctx *ui.Context) ui.Element {
 	}
 
 	dark := resolveDark()
-	mode := "light"
-	if dark {
-		mode = "dark"
+	initSurface := SurfaceFlatWhiteID
+	if c.surfaceSig != nil {
+		initSurface = NormalizeSurfaceID(c.surfaceSig.Peek())
 	}
-	frame := recipesnative.FloatingPanel("mica", mode)
-	kit := controls.NewKit(theme.Select(mode), dark).WithCompactControls()
-	inputs := patterns.NewInputs(recipesnative.Inputs("mica", mode), "", nil).WithRecipe(&kit)
+	inputs := compiledSurfaceInputs(initSurface, dark)
 
 	computePos := func(anchor ink.Vec2) (left, top float32) {
 		c.mu.Lock()
@@ -387,15 +382,7 @@ func (c *Controller) mountTextInputOverlay(ctx *ui.Context) ui.Element {
 					}),
 				).
 				Children(func() {
-					controls.FloatingPanelShade(ctx, frame, func() style.Color {
-						if th := ctx.Theme(); th != nil && th.Surface.IsSet() {
-							return th.Surface.Alpha(0.95)
-						}
-						if resolveDark() {
-							return style.RGBA(28, 30, 36, 0.95)
-						}
-						return style.RGBA(250, 250, 252, 0.96)
-					}, 10, 8).Children(func() {
+					buildFloatingSurfaceCard(ctx, c.surfaceSig, resolveDark, 10, 8).Children(func() {
 						ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
 							// Keep the native IME TextArea OUTSIDE ui.Dynamic so keystrokes,
 							// Pinyin composition, and locale updates never unmount or blur it.
@@ -443,13 +430,13 @@ func (c *Controller) mountTextInputOverlay(ctx *ui.Context) ui.Element {
 							ui.Dynamic(func() {
 								loc := c.localeSig.Get()
 								curStyle := handwrite.NormalizeStyle(string(c.textStyleSig.Get()))
+								surfaceID := SurfaceFlatWhiteID
+								if c.surfaceSig != nil {
+									surfaceID = c.surfaceSig.Get()
+								}
 								str := i18n.For(loc)
 								curDark := resolveDark()
-								curMode := "light"
-								if curDark {
-									curMode = "dark"
-								}
-								btnKit := controls.NewKit(theme.Select(curMode), curDark).WithCompactControls()
+								btnKit := compiledSurfaceKit(surfaceID, curDark)
 
 								ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
 									ui.Text(str.HandwriteInputHint).Style(

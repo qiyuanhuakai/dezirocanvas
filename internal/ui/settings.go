@@ -251,7 +251,7 @@ func MountSettingsPopover(c *mygoui.Context, anchor mygoui.Element, tm *ThemeMan
 // comfortably accessible even on compact 1280x720 screens.
 func (sp *SettingsPopover) Attach(c *mygoui.Context, anchor mygoui.Element) {
 	mygoui.PopoverBase(anchor, sp.state.SettingsOpen, func(panel mygoui.Element) {
-		sp.theme.DynamicKit().PaintDialog(c, panel)
+		sp.theme.PaintDialogSurface(c, panel)
 		panel.Label(func() string {
 			return i18n.For(sp.state.Locale.Get()).SettingsPanelLabel
 		}).Style(
@@ -269,6 +269,7 @@ func (sp *SettingsPopover) Attach(c *mygoui.Context, anchor mygoui.Element) {
 func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 	mygoui.Dynamic(func() {
 		_ = sp.theme.DarkSignal().Get()
+		_ = sp.theme.SurfaceSignal().Get()
 		loc := sp.state.Locale.Get()
 		str := i18n.For(loc)
 		sp.theme.Kit().DialogTitle(c, str.SettingsTitle)
@@ -287,6 +288,7 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 		Children(func() {
 			mygoui.Dynamic(func() {
 				_ = sp.theme.DarkSignal().Get()
+				_ = sp.theme.SurfaceSignal().Get()
 				loc := sp.state.Locale.Get()
 				str := i18n.For(loc)
 				form := sp.theme.FormPattern()
@@ -543,6 +545,7 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 					Children(func() {
 						mygoui.Dynamic(func() {
 							_ = sp.theme.DarkSignal().Get()
+							_ = sp.theme.SurfaceSignal().Get()
 							if sp.state.TouchpadAvailable.Get() {
 								patterns.StatusBadge(str.TouchpadActiveBadge, true)
 							} else {
@@ -594,7 +597,31 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						}
 					})
 
-				// 18. Theme Mode selector (System / Light / Dark) using deziro-ui segmented choices.
+				// 18. MIT Surface Style selector (平白 FlatWhite / 液态玻璃 Liquid Glass).
+				form.Row(c, patterns.FormRowOptions{}).Children(func() {
+					form.Label(c, str.SurfaceThemeLabel)
+					form.Choices(
+						c,
+						str.SurfaceThemeLabel,
+						func() string { return string(sp.theme.SurfaceSignal().Get()) },
+						[]controls.RadioOption{
+							{Value: string(SurfaceFlatWhite), Label: str.SurfaceFlatWhiteLabel},
+							{Value: string(SurfaceLiquidGlass), Label: str.SurfaceLiquidGlassLabel},
+						},
+						true,
+						nil,
+						func(val string) {
+							surface := NormalizeSurfaceTheme(val)
+							sp.state.SetSurface(surface)
+							sp.theme.SetSurface(surface)
+							if sp.cb.OnSurfaceChange != nil {
+								sp.cb.OnSurfaceChange(surface)
+							}
+						},
+					)
+				})
+
+				// 19. Theme Mode selector (System / Light / Dark) using deziro-ui segmented choices.
 				form.Row(c, patterns.FormRowOptions{}).Children(func() {
 					form.Label(c, str.ThemeSectionLabel)
 					form.Choices(

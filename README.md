@@ -1,6 +1,6 @@
 # DeziroCanvas
 
-**DeziroCanvas** 是一款专为 PPT 演示与屏幕教学打造的纯原生桌面透明白板工具。项目基于 **Go + MyGo Native (`-tags mygo_nowebview`) + deziro-ui** 构建，零 WebView 依赖，致力于在不更换普通鼠标的前提下，通过输入解耦、运动学滤波、虚拟笔锋建模与演示专属交互，带来流畅跟手的屏幕书写体验。
+**DeziroCanvas** 是一款专为 PPT 演示与屏幕教学打造的纯原生桌面透明白板工具。项目基于 **Go + MyGo Native (`-tags mygo_nowebview`) + [deziro-ui v0.8.0](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.8.0/packages/ui-native)** 构建，零 WebView 依赖，致力于在不更换普通鼠标的前提下，通过输入解耦、运动学滤波、虚拟笔锋建模与演示专属交互，带来流畅跟手的屏幕书写体验。
 
 ---
 
@@ -18,7 +18,7 @@
 - **可调倍率局部放大书写盒（Zoom Box）**：按 `Tab` 在屏幕底部呼出放大书写框，支持在放大盒顶栏或手感设置中实时调节放大倍率（`1.5×–4.0×`，默认 `2.5×`）与抬笔自动提交停顿时间（默认 `1.5s`，可调 `800ms–3000ms`），也可按 `Enter` 立即按 `1 / 倍率` 等比缩小落位到主画布指定锚点，并依据实际笔迹宽度紧凑右移，自然连贯书写下一字。
 - **停顿几何吸附（Shape Snapping）**：笔画末端停顿 ≥ `450ms` 时自动检测线性度与闭合度，将手绘线条矫正为标准直线、箭头、矩形或椭圆，并针对短笔画与复杂汉字做防误触拦截。
 - **演示激光笔**：抬笔 `1.5s` 后平滑淡出消失，适合临时圈注重点而不污染 PPT 版面。
-- **100% `deziro-ui` 原生控件、RGB 自定义取色器与多语言（i18n）**：悬浮工具条、调色板（含 R/G/B `0–255` 实时滑块与 `#RRGGBB` 预览）、手感配置 Popover 与放大盒均统一采用 `deziro-ui` 主题圆角按钮与控件；支持拖拽停靠边缘、书写时自动半透明淡化、浅色 / 深色 / 跟随系统主题切换，以及 **简体中文 / English / Esperanto（世界语）** 实时无刷新语言切换。
+- **100% `deziro-ui v0.8.0` 原生控件、平白 / 液态玻璃双 MIT 材质主题、RGB 自定义取色器与多语言（i18n）**：悬浮工具条、调色板（含 R/G/B `0–255` 实时滑块与 `#RRGGBB` 预览）、手感配置 Popover、放大书写盒与内联速打输入框均统一采用 `deziro-ui v0.8.0`（`packages/ui-native`）MIT 控件与编译主题配方；默认使用 **平白（FlatWhite，`macos`）**，可在手感设置中实时无缝切换至 **液态玻璃（Liquid Glass，`liquid-glass`）**（含实时毛玻璃着色器与圆角/边框联动），两者均完整支持浅色 / 深色 / 跟随系统配色模式；同时支持拖拽停靠边缘、书写时自动半透明淡化，以及 **简体中文 / English / Esperanto（世界语）** 实时无刷新语言切换。
 
 ---
 
@@ -62,10 +62,11 @@ DeziroCanvas/
 │   ├── canvas/              # 双层渲染与交互
 │   │   ├── raster.go        # 物理 DPI 离屏预乘 RGBA 解析光栅化器（支持变透明游丝分段、NonZero / EvenOdd，无 MaskAtlas 限制）
 │   │   ├── renderer.go      # Static Layer（持久化 Bitmap）+ Active Layer（实时游丝/预测预览、触控板绝对输入与 SDF 准星）
+│   │   ├── surface.go       # deziro-ui v0.8.0 平白 / 液态玻璃 MIT 悬浮卡片材质与毛玻璃着色器封装
 │   │   ├── handwrite_input.go # 原生 IME 内联手写文本输入卡片与实时矢量手写预览
 │   │   └── zoombox.go       # 可调倍率（1.5×–4.0×）、等比游丝阈值缩放与可调停顿（默认 1.5s）局部放大书写盒
-│   └── ui/                  # 100% 基于 deziro-ui 的原生界面层
-│       ├── theme.go         # deziro-ui 主题上下文、透明根节点绑定、统一圆角令牌与明暗/系统主题切换
+│   └── ui/                  # 100% 基于 deziro-ui v0.8.0（MIT）的原生界面层
+│       ├── theme.go         # deziro-ui v0.8.0 平白 / 液态玻璃 MIT 主题管理、透明根节点绑定与明暗/系统主题切换
 │       ├── toolbar.go       # 可停靠悬浮工具条（实时交互区域跟踪）、RGB 自定义取色器与状态指示器
 │       └── settings.go      # 笔迹/手感/连写模式/放大盒/手写字号/触控板数位板/多语言设置 Popover
 ├── .github/workflows/       # CI 验证与跨平台自动发布工作流
@@ -129,7 +130,10 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ---
 
-## 字体与开源致谢
+## 开源协议（License）与致谢
 
-- 拟真手写体速打功能内嵌开源手写字体 **龙藏体（Long Cang）**（[googlefonts/longcang](https://github.com/googlefonts/longcang)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。
-- 清晰打印体速打功能内嵌开源无衬线静态字体 **Noto Sans SC（思源黑体简体中文）**（[notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL-NotoSansSC.txt](internal/handwrite/fonts/OFL-NotoSansSC.txt)。
+- **DeziroCanvas 源代码**：采用 **[MITNC-1.0](LICENSE)**（MIT + NO CLAUDE，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）协议开源，完整许可文本见根目录 [LICENSE](LICENSE)。第 2 条列出了对 Anthropic 及相关方的限制。
+- **UI 控件与主题**：采用 [deziro-ui v0.8.0](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.8.0/packages/ui-native) 原生控件及随附的 **平白（FlatWhite）**、**液态玻璃（Liquid Glass）** 主题，均保留其 **MIT** 许可；其他第三方 Go 依赖保留各自开源许可。
+- **内置字体**：
+  - 拟真手写体速打功能内嵌开源手写字体 **龙藏体（Long Cang）**（[googlefonts/longcang](https://github.com/googlefonts/longcang)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。
+  - 清晰打印体速打功能内嵌开源无衬线静态字体 **Noto Sans SC（思源黑体简体中文）**（[notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL-NotoSansSC.txt](internal/handwrite/fonts/OFL-NotoSansSC.txt)。

@@ -144,6 +144,8 @@ func NewAppController(host overlayHost) *AppController {
 	}
 	themeMgr := uipkg.NewThemeManager(uipkg.ThemeSystem, sysDark)
 	toolbarState := uipkg.NewToolbarState()
+	toolbarState.SetSurface(themeMgr.Surface())
+	surfaceSig := ui.NewSignal(themeMgr.Surface().RecipeID())
 
 	a := &AppController{
 		host:         host,
@@ -178,6 +180,7 @@ func NewAppController(host overlayHost) *AppController {
 		TextStyle:         handwrite.NormalizeStyle(toolbarState.TextStyle.Peek()),
 		WhiteboardMode:    toolbarState.WhiteboardMode.Peek(),
 		Locale:            toolbarState.Locale,
+		SurfaceTheme:      surfaceSig,
 		IsDark:            themeMgr.IsDark,
 		OnDrawingChanged: func(drawing bool) {
 			toolbarState.SetDrawing(drawing)
@@ -280,6 +283,9 @@ func NewAppController(host overlayHost) *AppController {
 		OnThemeChange: func(mode uipkg.ThemeMode, _ bool) {
 			a.applyThemeMode(mode)
 		},
+		OnSurfaceChange: func(surface uipkg.SurfaceTheme) {
+			a.SetSurfaceTheme(surface)
+		},
 		OnWhiteboardModeChange: func(enabled bool) {
 			a.SetWhiteboardMode(enabled)
 		},
@@ -312,9 +318,14 @@ func NewAppController(host overlayHost) *AppController {
 		},
 	})
 
-	// Keep canvas backdrop synced whenever theme changes (e.g. Light whiteboard <-> Dark blackboard).
+	// Keep canvas backdrop and floating overlays synced whenever theme mode or
+	// MIT surface theme (平白 / 液态玻璃) changes.
 	themeMgr.OnChange(func(_ uipkg.ThemeMode, _ bool) {
 		a.canvasCtrl.Repaint()
+	})
+	themeMgr.OnSurfaceChange(func(surface uipkg.SurfaceTheme) {
+		toolbarState.SetSurface(surface)
+		a.canvasCtrl.SetSurfaceTheme(surface.RecipeID())
 	})
 
 	// Seed initial display geometry if a host is attached.
@@ -625,6 +636,17 @@ func (a *AppController) SetLocale(locale i18n.Locale) {
 	norm := i18n.ParseLocale(string(locale))
 	a.toolbarState.SetLocale(norm)
 	a.canvasCtrl.SetLocale(norm)
+}
+
+// SetSurfaceTheme switches the live deziro-ui v0.8.0 MIT surface theme
+// (FlatWhite / 平白 or Liquid Glass / 液态玻璃) across Toolbar, Settings,
+// Palette, ZoomBox, and inline text input while keeping the overlay root transparent.
+func (a *AppController) SetSurfaceTheme(surface uipkg.SurfaceTheme) {
+	norm := uipkg.NormalizeSurfaceTheme(string(surface))
+	a.toolbarState.SetSurface(norm)
+	a.themeMgr.SetSurface(norm)
+	a.canvasCtrl.SetSurfaceTheme(norm.RecipeID())
+	a.applyContextTheme()
 }
 
 // OnSystemThemeUpdated refreshes deziro-ui theme tokens whenever the OS switches
