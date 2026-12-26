@@ -90,6 +90,8 @@ jobs:
         if: matrix.os != 'windows'
         run: go test -race -count=1 -tags mygo_nowebview ./...
 
+      # Keep the first architecture's unpacked files outside the checkout.
+      # Otherwise Go sees untracked files and stamps the next build +dirty.
       - name: Build & package Windows archives (amd64 & arm64)
         if: matrix.os == 'windows'
         shell: pwsh
@@ -97,7 +99,7 @@ jobs:
           $ver = $env:RELEASE_VERSION
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           foreach ($arch in @('amd64', 'arm64')) {
-            $stage = "stage/deziro-canvas_${ver}_windows_${arch}"
+            $stage = "$env:RUNNER_TEMP/deziro-canvas_${ver}_windows_${arch}"
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
             $env:CGO_ENABLED = '0'
             $env:GOOS = 'windows'
@@ -106,6 +108,10 @@ jobs:
               -ldflags "-s -w -H=windowsgui -X main.Version=$ver" `
               -o "$stage/deziro-canvas.exe" ./cmd/deziro-canvas
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $info = go version -m "$stage/deziro-canvas.exe"
+            if ($LASTEXITCODE -ne 0 -or -not ($info -match 'vcs\.modified=false$')) {
+              throw "Expected a clean checkout for Windows $arch"
+            }
             Copy-Item README.md "$stage/README.md"
             New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
             Copy-Item docs/continuous-writing.md, docs/continuous-demo.png, docs/handwriting-models.md -Destination "$stage/docs"
@@ -125,12 +131,13 @@ jobs:
           ver="${RELEASE_VERSION}"
           mkdir -p dist
           for arch in amd64 arm64; do
-            stage="stage/deziro-canvas_${ver}_linux_${arch}"
+            stage="${RUNNER_TEMP}/deziro-canvas_${ver}_linux_${arch}"
             mkdir -p "${stage}"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
               -tags mygo_nowebview -trimpath \
               -ldflags "-s -w -X main.Version=${ver}" \
               -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
+            go version -m "${stage}/deziro-canvas" | grep -F 'vcs.modified=false'
             chmod 0755 "${stage}/deziro-canvas"
             if [[ "${arch}" == "amd64" ]]; then
               LDD_OUT="$(ldd "${stage}/deziro-canvas" 2>&1 || true)"
@@ -160,12 +167,13 @@ jobs:
           ver="${RELEASE_VERSION}"
           mkdir -p dist
           for arch in arm64 amd64; do
-            stage="stage/deziro-canvas_${ver}_darwin_${arch}"
+            stage="${RUNNER_TEMP}/deziro-canvas_${ver}_darwin_${arch}"
             mkdir -p "${stage}"
             CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build \
               -tags mygo_nowebview -trimpath \
               -ldflags "-s -w -X main.Version=${ver}" \
               -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
+            go version -m "${stage}/deziro-canvas" | grep -F 'vcs.modified=false'
             chmod 0755 "${stage}/deziro-canvas"
             cp README.md "${stage}/README.md"
             mkdir -p "${stage}/docs"
