@@ -13,6 +13,7 @@ import (
 )
 
 type cliOptions struct {
+	practice         bool
 	showVersion      bool
 	startDraw        bool
 	startPassThrough bool
@@ -21,6 +22,7 @@ type cliOptions struct {
 func parseFlags(args []string) (cliOptions, error) {
 	var opts cliOptions
 	fs := flag.NewFlagSet("deziro-canvas", flag.ContinueOnError)
+	fs.BoolVar(&opts.practice, "practice", false, "open the local mouse handwriting comparison instead of the overlay")
 	fs.BoolVar(&opts.showVersion, "version", false, "print DeziroCanvas version and exit")
 	fs.BoolVar(&opts.startDraw, "draw", false, "start in Pen Draw Mode (default; kept for backwards compatibility)")
 	fs.BoolVar(&opts.startPassThrough, "passthrough", false, "start in Pass-through Mode (mouse events pass through) instead of Draw Mode")
@@ -158,6 +160,10 @@ func main() {
 
 	mygo.App.SetName("DeziroCanvas")
 	mygo.App.SetVersion(Version)
+	if opts.practice {
+		runPractice()
+		return
+	}
 	if !mygo.App.RequestSingleInstanceLock() {
 		log.Println("deziro-canvas: another instance is already running")
 		return
@@ -177,6 +183,7 @@ func main() {
 		}
 		win := mygo.NewWindow(winOpts)
 		host.setWindow(win)
+		appCtrl.attachMouse(newWindowMouse(win.NativeHandle()))
 		appCtrl.canvasCtrl.SetDisplaySize(initialDisp.Bounds.Width, initialDisp.Bounds.Height, initialDisp.ScaleFactor)
 
 		win.OnBlur(func() {

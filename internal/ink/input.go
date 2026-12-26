@@ -70,7 +70,7 @@ type InputConfig struct {
 	TriggerKey HoldKey
 	// MouseFallbackEnabled keeps traditional left mouse button press as fallback pen-down.
 	MouseFallbackEnabled bool
-	// Smoothing configures the internal Spring-Mass-Damper filter in [0, 1].
+	// Smoothing controls optional stabilization of the rendered centerline only.
 	Smoothing float64
 	// DwellRadius is the movement threshold (px) used for DwellDuration tracking.
 	DwellRadius float64
@@ -131,11 +131,11 @@ func (a InputAction) String() string {
 // InputResult carries the outcome of an InputController event method.
 type InputResult struct {
 	Action         InputAction
-	Point          RawPoint   // latest filtered nib point (or erase position)
-	Points         []RawPoint // completed stroke points on ActionStrokeEnd
-	CornerReset    bool       // true when SpringFilter2D reset inertia on a corner
-	NeedCursorWarp bool       // true when a sniper-slowed stroke ended with nib != rawCursor and the OS cursor should warp to WarpPos
-	WarpPos        Vec2       // target logical coordinates for OS cursor warp when NeedCursorWarp is true
+	Point          RawPoint     // latest document target (or cursor/erase position)
+	Points         []RawPoint   // unfiltered document targets on ActionStrokeEnd
+	Input          *StrokeInput // complete capture including button times, never predicted
+	NeedCursorWarp bool         // true when a sniper-slowed stroke ended with nib != rawCursor and the OS cursor should warp to WarpPos
+	WarpPos        Vec2         // target logical coordinates for OS cursor warp when NeedCursorWarp is true
 }
 
 // InputController implements the Hold-to-Draw input decoupling state machine
@@ -143,28 +143,31 @@ type InputResult struct {
 // and mouse left-button fallback so pressing/releasing both concurrently never
 // triggers a premature pen-up, applies optional Sniper Slowdown delta scaling
 // during keyboard Hold-to-Draw, manages tool mode transitions safely, and tracks
-// both raw cursor and Spring-Mass-Damper filtered nib positions.
+// the raw cursor independently of the virtual pen target.
 type InputController struct {
 	cfg  InputConfig
 	mode ToolMode
 
-	keyDown      bool
+	heldKey      HoldKey // the key that actually went down owns the matching release
 	mouseDown    bool
 	drawing      bool
 	erasing      bool
 	sniperActive bool
 
-	hasCursor     bool
-	rawCursor     Vec2
-	virtualPos    Vec2
-	filteredNib   Vec2
-	hoverOffset   Vec2      // virtual nib minus rawCursor after sniper pen-up (zeroed on warp or smoothly bled off on hover)
-	pendingWarp   bool      // true immediately after sniper pen-up until OnCursorWarped or next pointer move
-	lastEventTime time.Time // timestamp of most recent event (for seeding cursorFilter cleanly)
-	cursorFilter  *SpringFilter2D
-	strokeFilter  *SpringFilter2D
+	hasCursor   bool
+	rawCursor   Vec2
+	virtualPos  Vec2
+	hoverOffset Vec2 // virtual nib minus rawCursor until warp or gradual hover decay
+	pendingWarp bool
 
-	activePoints []RawPoint
+	mouseSource, activeMouse RelativeMouse
+	mouseGain                float64
+	clutched                 bool
+	firstLegacyMove          time.Time
+
+	viewScale    float64 // local DIPs per document DIP, latched on pen down
+	capture      StrokeInput
+	pressure     pressureTracker
 	dwellAnchor  Vec2
 	lastMoveTime time.Time
 }
@@ -173,10 +176,9 @@ type InputController struct {
 func NewInputController(cfg InputConfig) *InputController {
 	cfg = sanitizeInputConfig(cfg)
 	return &InputController{
-		cfg:          cfg,
-		mode:         ToolPassThrough,
-		cursorFilter: NewSpringFilterFromSmoothing(cfg.Smoothing),
-		strokeFilter: NewSpringFilterFromSmoothing(cfg.Smoothing),
+		cfg:       cfg,
+		mode:      ToolPassThrough,
+		viewScale: 1,
 	}
 }
 
@@ -207,8 +209,6 @@ func (c *InputController) Config() InputConfig {
 func (c *InputController) SetConfig(cfg InputConfig) {
 	cfg = sanitizeInputConfig(cfg)
 	c.cfg = cfg
-	c.cursorFilter.SetSmoothing(cfg.Smoothing)
-	c.strokeFilter.SetSmoothing(cfg.Smoothing)
 }
 
 // SetTriggerKey changes the Hold-to-Draw trigger key (e.g. HoldKeySpace or HoldKeyZ).
@@ -217,33 +217,32 @@ func (c *InputController) SetTriggerKey(key HoldKey) {
 	if norm == "" {
 		return
 	}
-	if norm != c.cfg.TriggerKey {
-		c.keyDown = false
-	}
 	c.cfg.TriggerKey = norm
 }
 
 // SetHoldToDraw toggles keyboard Hold-to-Draw mode.
 func (c *InputController) SetHoldToDraw(enabled bool) {
 	c.cfg.HoldToDrawEnabled = enabled
-	if !enabled {
-		c.keyDown = false
-	}
 }
 
 // SetMouseFallback toggles mouse left-button fallback pen-down.
 func (c *InputController) SetMouseFallback(enabled bool) {
 	c.cfg.MouseFallbackEnabled = enabled
-	if !enabled {
-		c.mouseDown = false
-	}
 }
 
-// SetSmoothing updates the Spring-Mass-Damper smoothing factor in [0, 1].
+// SetViewScale describes the pointer coordinate system for the next stroke.
+// The nib and host cursor stay in view coordinates. Targets, velocity and
+// geometry use document DIPs from the first sample, even in a magnified pad.
+func (c *InputController) SetViewScale(scale float64) {
+	if !isFinite(scale) || scale <= 0 {
+		scale = 1
+	}
+	c.viewScale = scale
+}
+
+// SetSmoothing updates the rendering preference without changing capture.
 func (c *InputController) SetSmoothing(smoothing float64) {
 	c.cfg.Smoothing = clamp(smoothing, 0, 1)
-	c.cursorFilter.SetSmoothing(c.cfg.Smoothing)
-	c.strokeFilter.SetSmoothing(c.cfg.Smoothing)
 }
 
 // SetSniperSlowdown enables or disables Hold-to-Draw software low-DPI delta scaling.
@@ -289,20 +288,18 @@ func (c *InputController) SetMode(mode ToolMode, now time.Time) InputResult {
 		res = c.finishStroke(ensureTime(now))
 	}
 	c.erasing = false
-	c.keyDown = false
+	c.heldKey = ""
 	c.mouseDown = false
 	c.sniperActive = false
 	c.mode = mode
 	if mode == ToolPassThrough {
 		c.hoverOffset = Vec2{}
 		c.pendingWarp = false
-		c.cursorFilter.Reset()
-		c.strokeFilter.Reset()
+		c.virtualPos = c.rawCursor
 	} else if prevMode == ToolPassThrough && c.hasCursor {
 		c.hoverOffset = Vec2{}
 		c.pendingWarp = false
-		c.cursorFilter.Reset()
-		c.filteredNib = c.rawCursor
+		c.virtualPos = c.rawCursor
 	}
 	return res
 }
@@ -316,10 +313,9 @@ func (c *InputController) IsErasing() bool { return c.erasing }
 // IsPenDown reports whether either Hold-to-Draw key or mouse fallback is engaged.
 func (c *InputController) IsPenDown() bool { return c.isEngaged() }
 
-// NibPosition returns the One-Euro-filtered cursor/nib position for drawing the
-// minimalist crosshair in Draw Mode.
+// NibPosition returns the exact virtual target in the host view, without filtering or prediction.
 func (c *InputController) NibPosition() (Vec2, bool) {
-	return c.filteredNib, c.hasCursor
+	return c.virtualPos, c.hasCursor
 }
 
 // RawCursorPosition returns the latest unfiltered pointer position.
@@ -348,22 +344,20 @@ func (c *InputController) OnCursorWarped(x, y float64) {
 	c.pendingWarp = false
 	if !c.drawing {
 		c.virtualPos = pos
-		c.filteredNib = pos
-		c.cursorFilter.Reset()
-		if !c.lastEventTime.IsZero() {
-			c.cursorFilter.Filter(RawPoint{X: x, Y: y, T: c.lastEventTime})
-		}
 	}
 }
 
-// ActivePoints returns a copy of the filtered points accumulated in the
+// SampleCount reports the number of real targets, excluding any preview tip.
+func (c *InputController) SampleCount() int { return len(c.capture.Targets) }
+
+// ActivePoints returns a copy of the unfiltered document targets in the
 // currently active stroke (nil if not drawing).
 func (c *InputController) ActivePoints() []RawPoint {
-	if !c.drawing || len(c.activePoints) == 0 {
+	if !c.drawing || len(c.capture.Targets) == 0 {
 		return nil
 	}
-	out := make([]RawPoint, len(c.activePoints))
-	copy(out, c.activePoints)
+	out := make([]RawPoint, len(c.capture.Targets))
+	copy(out, c.capture.Targets)
 	return out
 }
 
@@ -371,33 +365,33 @@ func (c *InputController) ActivePoints() []RawPoint {
 // actively drawing (and false when hovering, stopped, or right after a corner
 // reset). It never mutates recorded stroke points.
 func (c *InputController) PredictedNib(horizon time.Duration) (Vec2, bool) {
-	if !c.drawing || c.strokeFilter.LastCornerDetected() || len(c.activePoints) < 2 {
-		return c.filteredNib, false
+	if !c.drawing || len(c.capture.Targets) < 2 {
+		return c.virtualPos, false
 	}
-	pred, ok := PredictStrokeTip(c.activePoints, horizon)
+	pred, ok := PredictStrokeTip(c.capture.Targets, horizon)
 	if !ok {
-		return c.filteredNib, false
+		return c.virtualPos, false
 	}
-	return pred.Vec2(), true
+	return pred.Vec2().Scale(c.capture.Scale), true
 }
 
 // PredictedPoints returns a fresh copy of ActivePoints with a single transient
 // 1-frame predicted tip appended when moving smoothly. It NEVER mutates the
-// controller's recorded activePoints slice.
+// controller's recorded targets.
 func (c *InputController) PredictedPoints(horizon time.Duration) []RawPoint {
-	if !c.drawing || len(c.activePoints) == 0 {
+	if !c.drawing || len(c.capture.Targets) == 0 {
 		return nil
 	}
-	if c.strokeFilter.LastCornerDetected() || len(c.activePoints) < 2 {
+	if len(c.capture.Targets) < 2 {
 		return c.ActivePoints()
 	}
-	pred, ok := PredictStrokeTip(c.activePoints, horizon)
+	pred, ok := PredictStrokeTip(c.capture.Targets, horizon)
 	if !ok {
 		return c.ActivePoints()
 	}
-	out := make([]RawPoint, len(c.activePoints)+1)
-	copy(out, c.activePoints)
-	out[len(c.activePoints)] = pred
+	out := make([]RawPoint, len(c.capture.Targets)+1)
+	copy(out, c.capture.Targets)
+	out[len(c.capture.Targets)] = pred
 	return out
 }
 
@@ -421,18 +415,17 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 		return InputResult{Action: ActionNone}
 	}
 	t = ensureTime(t)
-	c.lastEventTime = t
 	prevRaw := c.rawCursor
 	hadCursor := c.hasCursor
 	c.rawCursor = Vec2{X: x, Y: y}
 	c.hasCursor = true
 
 	if c.mode == ToolPassThrough {
-		// Keep filteredNib aligned with rawCursor so re-entering Draw Mode
+		// Keep the nib aligned with rawCursor so re-entering Draw Mode
 		// immediately displays the nib crosshair at the current cursor location.
 		c.hoverOffset = Vec2{}
 		c.pendingWarp = false
-		c.filteredNib = c.rawCursor
+		c.virtualPos = c.rawCursor
 		return InputResult{Action: ActionNone}
 	}
 
@@ -442,7 +435,7 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 			c.decayHoverOffset(c.rawCursor.Sub(prevRaw).Len())
 		}
 		eff := c.effectiveCursor()
-		c.filteredNib = eff
+		c.virtualPos = eff
 		return InputResult{
 			Action: ActionErase,
 			Point:  RawPoint{X: eff.X, Y: eff.Y, T: t},
@@ -451,38 +444,24 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 
 	if c.drawing && c.mode.IsDrawingTool() {
 		c.pendingWarp = false
-		wasEmpty := len(c.activePoints) == 0
-		var targetPos Vec2
-		if c.sniperActive {
-			if !hadCursor || wasEmpty {
-				c.virtualPos = c.effectiveCursor()
-			} else {
-				delta := c.rawCursor.Sub(prevRaw)
-				c.virtualPos = c.virtualPos.Add(delta.Scale(c.cfg.PrecisionScale))
+		if c.activeMouse != nil {
+			c.recordPointer(t)
+			if c.firstLegacyMove.IsZero() && c.rawCursor != prevRaw {
+				c.firstLegacyMove = t
 			}
-			targetPos = c.virtualPos
+			// Keep host cursor tracking for fallback and pen-up warp. Only
+			// raw reports move the virtual pen while this source owns it.
+			return InputResult{Action: ActionNone}
+		}
+		if !hadCursor || len(c.capture.Targets) == 0 {
+			c.virtualPos = c.effectiveCursor()
+		} else if c.sniperActive {
+			delta := c.rawCursor.Sub(prevRaw)
+			c.virtualPos = c.virtualPos.Add(delta.Scale(c.capture.Gain))
 		} else {
-			targetPos = c.effectiveCursor()
-			c.virtualPos = targetPos
+			c.virtualPos = c.effectiveCursor()
 		}
-
-		pts, corner := c.strokeFilter.FilterCornerAware(RawPoint{X: targetPos.X, Y: targetPos.Y, T: t})
-		for _, fp := range pts {
-			c.activePoints = append(c.activePoints, fp)
-		}
-		lastPt := pts[len(pts)-1]
-		c.filteredNib = lastPt.Vec2()
-		if wasEmpty {
-			c.dwellAnchor = lastPt.Vec2()
-			c.lastMoveTime = t
-		} else {
-			c.updateDwell(lastPt.Vec2(), t)
-		}
-		return InputResult{
-			Action:      ActionStrokeUpdate,
-			Point:       lastPt,
-			CornerReset: corner,
-		}
+		return InputResult{Action: ActionStrokeUpdate, Point: c.recordSample(t)}
 	}
 
 	// Hovering (not drawing, not erasing).
@@ -498,12 +477,9 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 				// (without an explicit OnCursorWarped call): zero hoverOffset seamlessly.
 				c.hoverOffset = Vec2{}
 				c.virtualPos = c.rawCursor
-				c.filteredNib = c.rawCursor
-				c.cursorFilter.Reset()
-				c.cursorFilter.Filter(RawPoint{X: c.rawCursor.X, Y: c.rawCursor.Y, T: t})
 				return InputResult{
 					Action: ActionCursorMove,
-					Point:  RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: t},
+					Point:  RawPoint{X: c.virtualPos.X, Y: c.virtualPos.Y, T: t},
 				}
 			}
 		}
@@ -512,13 +488,11 @@ func (c *InputController) OnPointerMove(x, y float64, t time.Time) InputResult {
 	if hadCursor && c.hoverOffset.Len() > 0 {
 		c.decayHoverOffset(c.rawCursor.Sub(prevRaw).Len())
 	}
-	eff := c.effectiveCursor()
-	nibPos, _ := c.cursorFilter.FilterPoint(eff.X, eff.Y, t)
-	c.filteredNib = nibPos
+	c.virtualPos = c.effectiveCursor()
 
 	return InputResult{
 		Action: ActionCursorMove,
-		Point:  RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: t},
+		Point:  RawPoint{X: c.virtualPos.X, Y: c.virtualPos.Y, T: t},
 	}
 }
 
@@ -534,21 +508,16 @@ func (c *InputController) OnKeyDown(key string, t time.Time) (InputResult, bool)
 		return InputResult{Action: ActionNone}, false
 	}
 	// Ignore OS key auto-repeat while already held.
-	if c.keyDown {
+	if c.heldKey != "" {
 		return InputResult{Action: ActionNone}, true
 	}
 	wasEngaged := c.isEngaged()
-	c.keyDown = true
+	c.heldKey = c.cfg.TriggerKey
 	if wasEngaged {
-		// Mouse was already holding pen down; continue seamlessly and engage
-		// sniper slowdown from the current stroke anchor without jumping.
-		if c.drawing && c.cfg.SniperSlowdownEnabled && !c.sniperActive {
-			c.sniperActive = true
-			c.virtualPos = c.effectiveCursor()
-		}
+		// The first trigger owns the gain until both triggers are released.
 		return InputResult{Action: ActionNone}, true
 	}
-	return c.engage(ensureTime(t)), true
+	return c.engage(ensureTime(t), true), true
 }
 
 // OnKeyUp handles a key-release event. Only lifts the pen when no other input
@@ -557,10 +526,10 @@ func (c *InputController) OnKeyUp(key string, t time.Time) (InputResult, bool) {
 	if !c.matchesTriggerKey(key) {
 		return InputResult{Action: ActionNone}, false
 	}
-	if !c.keyDown {
+	if c.heldKey == "" {
 		return InputResult{Action: ActionNone}, c.cfg.HoldToDrawEnabled && c.mode != ToolPassThrough
 	}
-	c.keyDown = false
+	c.heldKey = ""
 	if c.isEngaged() {
 		// Mouse fallback is still held down -> do NOT lift pen prematurely.
 		return InputResult{Action: ActionNone}, true
@@ -570,6 +539,12 @@ func (c *InputController) OnKeyUp(key string, t time.Time) (InputResult, bool) {
 
 // OnMouseDown handles a left mouse button press (fallback pen-down).
 func (c *InputController) OnMouseDown(t time.Time) InputResult {
+	return c.OnPointerDown(t, true)
+}
+
+// OnPointerDown allows an absolute touchpad or stylus to explicitly opt out
+// of relative mouse input even if a mouse is connected.
+func (c *InputController) OnPointerDown(t time.Time, mouse bool) InputResult {
 	if c.mode == ToolPassThrough || !c.cfg.MouseFallbackEnabled {
 		return InputResult{Action: ActionNone}
 	}
@@ -582,7 +557,7 @@ func (c *InputController) OnMouseDown(t time.Time) InputResult {
 		// Keyboard Hold-to-Draw is already active -> continue seamlessly.
 		return InputResult{Action: ActionNone}
 	}
-	return c.engage(ensureTime(t))
+	return c.engage(ensureTime(t), mouse)
 }
 
 // OnMouseUp handles a left mouse button release. Only lifts the pen when the
@@ -602,7 +577,7 @@ func (c *InputController) OnMouseUp(t time.Time) InputResult {
 // OnFocusLost safely releases any latched key/mouse state and completes an
 // in-progress stroke so keys never stay stuck after window focus changes.
 func (c *InputController) OnFocusLost(t time.Time) InputResult {
-	c.keyDown = false
+	c.heldKey = ""
 	c.mouseDown = false
 	return c.disengage(ensureTime(t))
 }
@@ -610,40 +585,33 @@ func (c *InputController) OnFocusLost(t time.Time) InputResult {
 // Cancel aborts any active stroke without emitting ActionStrokeEnd and clears
 // held input latches.
 func (c *InputController) Cancel() {
-	wasSniper := c.sniperActive
-	c.keyDown = false
+	wasSniper := c.sniperActive || c.activeMouse != nil
+	c.stopMouse()
+	c.heldKey = ""
 	c.mouseDown = false
 	c.drawing = false
 	c.erasing = false
 	c.sniperActive = false
-	c.activePoints = nil
+	c.capture = StrokeInput{}
 	c.lastMoveTime = time.Time{}
-	c.strokeFilter.Reset()
 	if wasSniper && c.hasCursor {
-		// Preserve visual nib position without jumping back to rawCursor.
-		c.hoverOffset = c.filteredNib.Sub(c.rawCursor)
-		if c.hoverOffset.Len() <= sniperWarpThreshold {
-			c.hoverOffset = Vec2{}
-		}
+		c.retainNibOffset()
 		c.pendingWarp = false
-		c.cursorFilter.Reset()
-		if !c.lastEventTime.IsZero() {
-			c.cursorFilter.Filter(RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: c.lastEventTime})
-		}
 	}
 }
 
 func (c *InputController) isEngaged() bool {
-	return (c.cfg.HoldToDrawEnabled && c.keyDown) ||
-		(c.cfg.MouseFallbackEnabled && c.mouseDown)
+	return c.heldKey != "" || c.mouseDown
 }
 
 func (c *InputController) matchesTriggerKey(key string) bool {
+	if c.heldKey != "" {
+		return NormalizeHoldKey(key) == c.heldKey
+	}
 	return NormalizeHoldKey(key) == c.cfg.TriggerKey
 }
 
-func (c *InputController) engage(t time.Time) InputResult {
-	c.lastEventTime = t
+func (c *InputController) engage(t time.Time, mouse bool) InputResult {
 	c.pendingWarp = false
 	if c.mode == ToolPassThrough {
 		return InputResult{Action: ActionNone}
@@ -664,27 +632,50 @@ func (c *InputController) engage(t time.Time) InputResult {
 	}
 
 	c.drawing = true
-	c.sniperActive = c.cfg.SniperSlowdownEnabled && c.keyDown
-	c.strokeFilter.Reset()
-	c.activePoints = c.activePoints[:0]
-
+	c.sniperActive = c.cfg.SniperSlowdownEnabled && c.heldKey != ""
+	c.capture = StrokeInput{DownAt: t, Scale: c.viewScale, Gain: 1}
+	if c.sniperActive {
+		c.capture.Gain = c.cfg.PrecisionScale
+	}
+	c.pressure = pressureTracker{}
+	c.lastMoveTime = t
 	if !c.hasCursor {
-		c.lastMoveTime = t
 		return InputResult{Action: ActionStrokeStart}
 	}
-
-	startPos := c.effectiveCursor()
-	c.virtualPos = startPos
-	startPt := c.strokeFilter.Filter(RawPoint{X: startPos.X, Y: startPos.Y, T: t})
-	c.filteredNib = startPt.Vec2()
-	c.activePoints = append(c.activePoints, startPt)
-	c.dwellAnchor = startPt.Vec2()
-	c.lastMoveTime = t
-
-	return InputResult{
-		Action: ActionStrokeStart,
-		Point:  startPt,
+	if mouse && c.mode == ToolPen && c.mouseSource != nil && c.mouseSource.Begin() {
+		c.activeMouse = c.mouseSource
+		c.capture.MouseGain = c.mouseGain
 	}
+	c.virtualPos = c.effectiveCursor()
+	return InputResult{Action: ActionStrokeStart, Point: c.recordSample(t)}
+}
+
+func (c *InputController) recordSample(t time.Time) RawPoint {
+	c.recordPointer(t)
+	return c.recordTarget(t)
+}
+
+func (c *InputController) recordPointer(t time.Time) {
+	c.capture.RawPoints = append(c.capture.RawPoints, RawPoint{X: c.rawCursor.X, Y: c.rawCursor.Y, T: t})
+}
+
+// recordTarget keeps pressure and geometry on the same document scale.
+func (c *InputController) recordTarget(t time.Time) RawPoint {
+	trace := &c.capture
+	p := RawPoint{X: c.virtualPos.X / trace.Scale, Y: c.virtualPos.Y / trace.Scale, T: t}
+	if n := len(trace.Targets); n == 0 {
+		p.Pressure = 0.5
+		c.dwellAnchor = p.Vec2()
+		c.lastMoveTime = t
+	} else {
+		p.Pressure = c.pressure.next(trace.Targets[n-1], p)
+		if n == 1 {
+			trace.Targets[0].Pressure = p.Pressure
+		}
+		c.updateDwell(p.Vec2(), t)
+	}
+	trace.Targets = append(trace.Targets, p)
+	return p
 }
 
 func (c *InputController) disengage(t time.Time) InputResult {
@@ -699,69 +690,49 @@ func (c *InputController) disengage(t time.Time) InputResult {
 }
 
 func (c *InputController) finishStroke(t time.Time) InputResult {
-	wasSniper := c.sniperActive
+	c.FlushMouse(t)
+	if c.activeMouse != nil && len(c.capture.MouseDeltas) == 0 {
+		c.fallbackMouse()
+	}
+	wasSniper := c.sniperActive || c.activeMouse != nil
+	c.stopMouse()
 	c.drawing = false
 	c.sniperActive = false
 	c.lastMoveTime = time.Time{}
-	if !t.IsZero() {
-		c.lastEventTime = t
-	}
-
-	var needWarp bool
-	var warpPos Vec2
+	result := InputResult{}
 	if wasSniper && c.hasCursor {
-		// Pin visual nib at the exact pen-up nib position instead of snapping back
-		// to rawCursor (zero jump on key-up!). Emit NeedCursorWarp + WarpPos so the
-		// host OS can warp the system cursor seamlessly, and retain hoverOffset as a
-		// smooth non-jumping fallback if the host cannot warp.
-		nibPos := c.filteredNib
-		if len(c.activePoints) > 0 {
-			nibPos = c.activePoints[len(c.activePoints)-1].Vec2()
-		} else {
-			nibPos = c.virtualPos
-		}
-		c.filteredNib = nibPos
-		c.virtualPos = nibPos
-		c.cursorFilter.Reset()
-		c.cursorFilter.Filter(RawPoint{X: nibPos.X, Y: nibPos.Y, T: t})
-		c.hoverOffset = nibPos.Sub(c.rawCursor)
-		if c.hoverOffset.Len() > sniperWarpThreshold {
-			needWarp = true
-			warpPos = nibPos
-			c.pendingWarp = true
-		} else {
-			c.hoverOffset = Vec2{}
-			c.pendingWarp = false
-		}
-	} else if c.hasCursor {
-		c.cursorFilter.Reset()
-		c.cursorFilter.Filter(RawPoint{X: c.filteredNib.X, Y: c.filteredNib.Y, T: t})
-	}
-
-	if len(c.activePoints) == 0 {
-		c.activePoints = nil
-		return InputResult{
-			Action:         ActionNone,
-			NeedCursorWarp: needWarp,
-			WarpPos:        warpPos,
+		c.retainNibOffset()
+		if c.pendingWarp {
+			result.NeedCursorWarp = true
+			result.WarpPos = c.virtualPos
 		}
 	}
-
-	// Preserve accurate pen-up timestamp on final sample for dwell/laser timing.
-	pts := make([]RawPoint, len(c.activePoints))
-	copy(pts, c.activePoints)
-	last := pts[len(pts)-1]
-	if !t.IsZero() && t.After(last.T) {
-		pts = append(pts, RawPoint{X: last.X, Y: last.Y, T: t})
+	n := len(c.capture.Targets)
+	if n > 0 {
+		// Keyboard lifts may have no accompanying move. Keep the release time
+		// for dwell and laser timing without changing the preceding sample.
+		if t.After(c.capture.Targets[n-1].T) {
+			c.recordTarget(t)
+		}
+		if last := c.capture.RawPoints[len(c.capture.RawPoints)-1]; t.After(last.T) {
+			c.recordPointer(t)
+		}
+		c.capture.UpAt = t
+		trace := c.capture
+		result.Action = ActionStrokeEnd
+		result.Input = &trace
+		result.Points = trace.Targets
+		result.Point = trace.Targets[len(trace.Targets)-1]
 	}
-	c.activePoints = nil
+	c.capture = StrokeInput{}
+	return result
+}
 
-	return InputResult{
-		Action:         ActionStrokeEnd,
-		Point:          pts[len(pts)-1],
-		Points:         pts,
-		NeedCursorWarp: needWarp,
-		WarpPos:        warpPos,
+func (c *InputController) retainNibOffset() {
+	c.hoverOffset = c.virtualPos.Sub(c.rawCursor)
+	c.pendingWarp = c.hoverOffset.Len() > sniperWarpThreshold
+	if !c.pendingWarp {
+		c.hoverOffset = Vec2{}
 	}
 }
 

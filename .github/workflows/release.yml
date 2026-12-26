@@ -107,6 +107,10 @@ jobs:
               -o "$stage/deziro-canvas.exe" ./cmd/deziro-canvas
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Copy-Item README.md "$stage/README.md"
+            New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
+            Copy-Item docs/continuous-writing.md, docs/continuous-demo.png -Destination "$stage/docs"
+            Copy-Item docs/practice.cmd "$stage/practice.cmd"
+            Copy-Item internal/handwrite/fonts/OFL*.txt -Destination "$stage"
             if (Test-Path LICENSE) { Copy-Item LICENSE "$stage/LICENSE" }
             Compress-Archive -Path "$stage/*" -DestinationPath "dist/deziro-canvas_${ver}_windows_${arch}.zip" -Force
           }
@@ -134,6 +138,9 @@ jobs:
               fi
             fi
             cp README.md "${stage}/README.md"
+            mkdir -p "${stage}/docs"
+            cp docs/continuous-writing.md docs/continuous-demo.png "${stage}/docs/"
+            cp internal/handwrite/fonts/OFL*.txt "${stage}/"
             if [[ -f LICENSE ]]; then
               cp LICENSE "${stage}/LICENSE"
             fi
@@ -155,6 +162,9 @@ jobs:
               -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
             chmod 0755 "${stage}/deziro-canvas"
             cp README.md "${stage}/README.md"
+            mkdir -p "${stage}/docs"
+            cp docs/continuous-writing.md docs/continuous-demo.png "${stage}/docs/"
+            cp internal/handwrite/fonts/OFL*.txt "${stage}/"
             if [[ -f LICENSE ]]; then
               cp LICENSE "${stage}/LICENSE"
             fi

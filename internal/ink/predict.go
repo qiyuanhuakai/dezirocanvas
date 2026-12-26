@@ -131,9 +131,10 @@ func PredictStrokeTip(points []RawPoint, horizon time.Duration) (RawPoint, bool)
 	}
 
 	pred := RawPoint{
-		X: pLast.X + disp.X,
-		Y: pLast.Y + disp.Y,
-		T: pLast.T.Add(horizon),
+		X:        pLast.X + disp.X,
+		Y:        pLast.Y + disp.Y,
+		T:        pLast.T.Add(horizon),
+		Pressure: pLast.Pressure,
 	}
 	if !isFinite(pred.X) || !isFinite(pred.Y) {
 		return RawPoint{}, false

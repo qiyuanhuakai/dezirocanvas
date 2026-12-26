@@ -34,9 +34,9 @@ func clearStaticDirtyForTest(c *Controller) {
 
 func TestPhysicalSizeDPIScaling(t *testing.T) {
 	cases := []struct {
-		name           string
-		w, h, scale    float64
-		wantW, wantH   int
+		name         string
+		w, h, scale  float64
+		wantW, wantH int
 	}{
 		{"100% 1080p", 1920, 1080, 1.0, 1920, 1080},
 		{"125% fractional", 1536, 864, 1.25, 1920, 1080},
@@ -577,7 +577,7 @@ func TestHandwritingFeelControlsPredictionBeautifyAndSniper(t *testing.T) {
 	ctrl.mu.Lock()
 	realPts := ctrl.input.ActivePoints()
 	predPts := ctrl.input.PredictedPoints(ctrl.predictionHorizon)
-	outlineWithPred := cloneOutline(ctrl.activeOutline)
+	outlineWithPred := append([][2]float64(nil), ctrl.activeOutline...)
 	ctrl.mu.Unlock()
 
 	if len(predPts) != len(realPts)+1 {
@@ -592,7 +592,7 @@ func TestHandwritingFeelControlsPredictionBeautifyAndSniper(t *testing.T) {
 	maxXWithPred := ink.RectFromPoints(outlineWithPred).MaxX
 	ctrl.SetPredictionEnabled(false)
 	ctrl.mu.Lock()
-	outlineWithoutPred := cloneOutline(ctrl.activeOutline)
+	outlineWithoutPred := append([][2]float64(nil), ctrl.activeOutline...)
 	realPtsAfter := ctrl.input.ActivePoints()
 	ctrl.mu.Unlock()
 	if len(realPtsAfter) != len(realPts) {
@@ -835,4 +835,3 @@ func TestSniperKeyUpZeroJumpWithOnCursorWarp(t *testing.T) {
 		}
 	})
 }
-

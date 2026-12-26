@@ -814,7 +814,7 @@ func TestMountedLigatureModeSilkThreadAlphaAndSnapSuppression(t *testing.T) {
 		Mode:            ink.ToolPen,
 		Color:           ink.RGB(0xE5, 0x39, 0x35),
 		BaseWidth:       6.0,
-		Smoothing:       0.0, // raw deterministic kinematics for exact coordinate probing
+		Smoothing:       0.0,           // raw deterministic kinematics for exact coordinate probing
 		BeautifyEnabled: boolPtr(true), // real app default: must NOT distort ligature kinematics on pen-up
 		ShapeSnapping:   true,
 		LigatureMode:    true,
@@ -848,7 +848,8 @@ func TestMountedLigatureModeSilkThreadAlphaAndSnapSuppression(t *testing.T) {
 		ts = ts.Add(16 * time.Millisecond)
 		ctrl.HandlePointerAt(ui.PointerMove, 120+float64(i)*3.0, 100, 0, ts)
 	}
-	// Check live Active Layer produced SubStrokes before pen-up.
+	// Check the last painted frame before pen-up.
+	tester.Frame()
 	ctrl.mu.Lock()
 	liveSegCount := len(ctrl.activeSubStrokes)
 	ctrl.mu.Unlock()

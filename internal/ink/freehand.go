@@ -50,6 +50,12 @@ func GenerateStrokeOutline(points []RawPoint, style StrokeStyle) [][2]float64 {
 // While incomplete, trailing velocity tip extension is toned down slightly to
 // avoid cursor jitter at the live nib.
 func GenerateStrokeOutlineWithOptions(points []RawPoint, style StrokeStyle, isComplete bool) [][2]float64 {
+	if style.inView() {
+		pts, doc := style.toDocument(points)
+		outline := GenerateStrokeOutlineWithOptions(pts, doc, isComplete)
+		scalePolygon(outline, style.ViewScale)
+		return outline
+	}
 	if len(points) == 0 {
 		return nil
 	}
@@ -98,8 +104,7 @@ func GenerateLigatureSubStrokes(points []RawPoint, style StrokeStyle, cfg Ligatu
 		return nil, nil
 	}
 	sanitized := sanitizeLigatureConfig(cfg)
-	ligSamples := AnalyzeLigature(points, sanitized)
-	return generateLigatureSubStrokesInternal(points, style, ligSamples, sanitized, isComplete)
+	return generateLigatureSubStrokesInternal(points, style, nil, sanitized, isComplete)
 }
 
 // GenerateLigatureSubStrokesWithSamples is like GenerateLigatureSubStrokes but
@@ -150,6 +155,18 @@ func alignLigatureSamples(n int, src []LigatureSample) []LigatureSample {
 }
 
 func generateLigatureSubStrokesInternal(points []RawPoint, style StrokeStyle, ligSamples []LigatureSample, cfg LigatureConfig, isComplete bool) ([][2]float64, []StrokeSegment) {
+	if style.inView() {
+		pts, doc := style.toDocument(points)
+		outline, segments := generateLigatureSubStrokesInternal(pts, doc, ligSamples, cfg, isComplete)
+		scalePolygon(outline, style.ViewScale)
+		for _, seg := range segments {
+			scalePolygon(seg.Outline, style.ViewScale)
+		}
+		return outline, segments
+	}
+	if ligSamples == nil {
+		ligSamples = AnalyzeLigature(points, cfg)
+	}
 	if len(points) == 0 {
 		return nil, nil
 	}
@@ -209,6 +226,11 @@ func generateFreehandOutline(pts []RawPoint, style StrokeStyle, isComplete bool)
 func generateFreehandOutlineWithLigature(pts []RawPoint, ligSamples []LigatureSample, style StrokeStyle, ligCfg LigatureConfig, isComplete bool) ([][2]float64, []StrokeSegment) {
 	hasLigature := len(ligSamples) == len(pts) && len(ligSamples) > 0
 
+	// InputController has already measured the pressure in document space.
+	// Imported samples may lack pressure. Fill those before subdivision,
+	// while the original distances and timestamps are still available.
+	fillMissingPressure(pts, style.BaseWidth)
+
 	// Subdivide sparse segments (e.g. a fast 2-point flick or 8px quick drag)
 	// so start/end tapers never collapse the stroke body to sub-pixel thickness.
 	maxSegLen := math.Min(12.0, math.Max(style.BaseWidth, 2.0))
@@ -228,11 +250,7 @@ func generateFreehandOutlineWithLigature(pts []RawPoint, ligSamples []LigatureSa
 		pressure: 0.55,
 	}
 
-	// Pass 1: compute per-sample distance, direction, dt-clamped EMA velocity,
-	// and low-pass smoothed inverse-velocity pressure.
-	hasValidTime := hasMonotonicTimestamps(pts)
-	emaVel := halfPressureVelocity
-	smoothedPressure := 0.5
+	// Pass 1: geometry only. Extra vertices interpolate measured pressure.
 	cumDist := 0.0
 
 	for i := 1; i < n; i++ {
@@ -249,43 +267,17 @@ func generateFreehandOutlineWithLigature(pts []RawPoint, ligSamples []LigatureSa
 			dir = samples[i-1].dir
 		}
 
-		// Inverse velocity-to-pressure mapping with dt clamped to [4ms, 50ms]
-		// and EMA velocity smoothing to eliminate OS-stall / burst jitter.
-		var rawPressure float64
-		if hasValidTime {
-			dt := clamp(curr.T.Sub(prev.T).Seconds(), minFrameDtSec, maxFrameDtSec)
-			instVel := d / dt
-			if i == 1 {
-				emaVel = instVel
-			} else {
-				emaVel = emaVel + (instVel-emaVel)*velocityEMAAlpha
-			}
-			// Smooth monotonic inverse curve: 1 / (1 + (v / v_half)^1.15)
-			rawPressure = 1.0 / (1.0 + math.Pow(emaVel/halfPressureVelocity, 1.15))
-		} else {
-			// Fallback spatial velocity simulation (matching perfect-freehand).
-			sp := math.Min(1.0, d/math.Max(style.BaseWidth*2.5, 1.0))
-			rawPressure = clamp(1.0-sp, 0.05, 1.0)
-		}
-
-		// Low-pass filter simulated pressure so width varies organically.
-		if i == 1 {
-			smoothedPressure = rawPressure
-		} else {
-			smoothedPressure = smoothedPressure + (rawPressure-smoothedPressure)*pressureLowPassAlpha
-		}
-
 		samples[i] = strokeSample{
 			pos:      curr.Vec2(),
 			dir:      dir,
 			dist:     d,
 			cumDist:  cumDist,
-			pressure: smoothedPressure,
+			pressure: curr.Pressure,
 		}
 	}
 	if n > 1 {
 		samples[0].dir = samples[1].dir
-		samples[0].pressure = samples[1].pressure
+		samples[0].pressure = pts[0].Pressure
 	}
 
 	totalLen := cumDist
@@ -300,7 +292,7 @@ func generateFreehandOutlineWithLigature(pts []RawPoint, ligSamples []LigatureSa
 
 	// Disable taper on very short micro-strokes (dots, commas, Chinese 点) so
 	// they render as crisp, visible strokes instead of sub-pixel needles, and
-	// scale tapers proportionally on medium-short strokes so they never overlap.
+	// scale tapers proportionally so at least 55% of a short stroke retains its full body.
 	startTaper := style.StartTaper
 	if !isFinite(startTaper) || startTaper < 0 {
 		startTaper = 0
@@ -312,10 +304,19 @@ func generateFreehandOutlineWithLigature(pts []RawPoint, ligSamples []LigatureSa
 	if totalLen <= style.BaseWidth*1.5 {
 		startTaper = 0
 		endTaper = 0
-	} else if startTaper+endTaper > totalLen*0.85 {
-		scale := (totalLen * 0.85) / (startTaper + endTaper)
+	} else if startTaper+endTaper > totalLen*0.45 {
+		scale := (totalLen * 0.45) / (startTaper + endTaper)
 		startTaper *= scale
 		endTaper *= scale
+	}
+
+	// A terminal hook is a stroke in its own right. A long stem must not
+	// cause the hook to be drawn entirely inside the fading tail.
+	for i := n - 2; i > 0 && totalLen-samples[i].cumDist < endTaper; i-- {
+		if samples[i].dir.Dot(samples[i+1].dir) < 0.42 {
+			endTaper = (totalLen - samples[i].cumDist) * 0.45
+			break
+		}
 	}
 
 	// Pass 2: map smoothed pressure to steady Chinese-tuned width range
@@ -691,8 +692,46 @@ func GenerateShapeOutline(shape *SnappedShape, style StrokeStyle) (outline [][2]
 // Bounds, and timestamps. If snapped != nil, it generates crisp geometric
 // outlines for the snapped shape; otherwise it generates the freehand outline.
 func BuildStroke(points []RawPoint, style StrokeStyle, snapped *SnappedShape) *Stroke {
-	ptsCopy := make([]RawPoint, len(points))
-	copy(ptsCopy, points)
+	if style.inView() {
+		pts, doc := style.toDocument(points)
+		scale := style.ViewScale
+		if snapped != nil {
+			snapped = transformShape(snapped, 1/scale, 1/scale, 0, 0)
+		}
+		out := buildStroke(pts, doc, snapped, true).Transform(scale, scale, 0, 0)
+		out.Style = style
+		return out
+	}
+	return buildStroke(append([]RawPoint(nil), points...), style, snapped, true)
+}
+
+// The legacy ZoomStyle helpers take points in projected units. Normalize
+// once at their API boundary so the same document-space algorithms apply.
+func (s StrokeStyle) inView() bool { return isFinite(s.ViewScale) && s.ViewScale > 1 }
+
+func (s StrokeStyle) toDocument(points []RawPoint) ([]RawPoint, StrokeStyle) {
+	scale := s.ViewScale
+	s.ViewScale = 0
+	s.BaseWidth /= scale
+	s.StartTaper /= scale
+	s.EndTaper /= scale
+	pts := append([]RawPoint(nil), points...)
+	for i := range pts {
+		pts[i].X /= scale
+		pts[i].Y /= scale
+	}
+	return pts, s
+}
+
+func scalePolygon(outline [][2]float64, scale float64) {
+	for i := range outline {
+		outline[i][0] *= scale
+		outline[i][1] *= scale
+	}
+}
+
+// buildStroke takes ownership of its centerline.
+func buildStroke(ptsCopy []RawPoint, style StrokeStyle, snapped *SnappedShape, complete bool) *Stroke {
 
 	s := &Stroke{
 		Points:       ptsCopy,
@@ -714,22 +753,19 @@ func BuildStroke(points []RawPoint, style StrokeStyle, snapped *SnappedShape) *S
 
 	if snapped != nil && snapped.Kind != ShapeNone {
 		s.Outline, s.Contours = GenerateShapeOutline(snapped, style)
-		if len(s.Outline) == 0 && len(s.Contours) == 0 && len(ptsCopy) > 0 {
-			s.SnappedShape = nil
-			if style.LigatureEnabled && style.Mode == ToolPen {
-				cfg := DefaultLigatureConfig()
-				cfg.Enabled = true
-				s.Outline, s.SubStrokes = GenerateLigatureSubStrokes(ptsCopy, style, cfg, true)
-			} else {
-				s.Outline = GenerateStrokeOutline(ptsCopy, style)
-			}
+	}
+	if len(s.Outline) == 0 && len(s.Contours) == 0 {
+		s.SnappedShape = nil
+		if style.Continuous && style.Mode == ToolPen {
+			s.Transfers = AnalyzeTransfers(ptsCopy, style.BaseWidth, complete)
+			s.renderContinuous(complete)
+		} else if style.LigatureEnabled && style.Mode == ToolPen {
+			cfg := DefaultLigatureConfig()
+			cfg.Enabled = true
+			s.Outline, s.SubStrokes = GenerateLigatureSubStrokes(ptsCopy, style, cfg, complete)
+		} else {
+			s.Outline = GenerateStrokeOutlineWithOptions(ptsCopy, style, complete)
 		}
-	} else if style.LigatureEnabled && style.Mode == ToolPen {
-		cfg := DefaultLigatureConfig()
-		cfg.Enabled = true
-		s.Outline, s.SubStrokes = GenerateLigatureSubStrokes(ptsCopy, style, cfg, true)
-	} else {
-		s.Outline = GenerateStrokeOutline(ptsCopy, style)
 	}
 	ensureStrokeBounds(s)
 	return s
@@ -957,9 +993,11 @@ func cleanPoints(points []RawPoint) []RawPoint {
 	if !hasFinite || len(out) == 0 {
 		return nil
 	}
-	// Preserve final timestamp if last finite raw point was skipped due to dwell.
-	if !lastFinite.T.IsZero() && lastFinite.T.After(out[len(out)-1].T) {
-		out[len(out)-1].T = lastFinite.T
+	// Decimation may skip intermediate subpixel samples, never the lift.
+	if len(out) > 1 {
+		out[len(out)-1] = lastFinite
+	} else if lastFinite.T.After(out[0].T) {
+		out[0].T = lastFinite.T
 	}
 	return out
 }
@@ -972,12 +1010,13 @@ func cleanPointsWithSamples(points []RawPoint, ligSamples []LigatureSample) ([]R
 	outPts := make([]RawPoint, 0, len(points))
 	outLig := make([]LigatureSample, 0, len(points))
 	var lastFinite RawPoint
+	var lastLig LigatureSample
 	hasFinite := false
 	for i, curr := range points {
 		if !isFinite(curr.X) || !isFinite(curr.Y) {
 			continue
 		}
-		lastFinite = curr
+		lastFinite, lastLig = curr, aligned[i]
 		hasFinite = true
 		if len(outPts) == 0 {
 			outPts = append(outPts, curr)
@@ -995,8 +1034,10 @@ func cleanPointsWithSamples(points []RawPoint, ligSamples []LigatureSample) ([]R
 	if !hasFinite || len(outPts) == 0 {
 		return nil, nil
 	}
-	if !lastFinite.T.IsZero() && lastFinite.T.After(outPts[len(outPts)-1].T) {
-		outPts[len(outPts)-1].T = lastFinite.T
+	if n := len(outPts); n > 1 {
+		outPts[n-1], outLig[n-1] = lastFinite, lastLig
+	} else if lastFinite.T.After(outPts[0].T) {
+		outPts[0].T = lastFinite.T
 	}
 	return outPts, outLig
 }
@@ -1050,9 +1091,10 @@ func subdivideSparsePointsWithSamples(pts []RawPoint, lig []LigatureSample, maxS
 					state = sb.State
 				}
 				outPts = append(outPts, RawPoint{
-					X: a.X + (b.X-a.X)*u,
-					Y: a.Y + (b.Y-a.Y)*u,
-					T: ts,
+					X:        a.X + (b.X-a.X)*u,
+					Y:        a.Y + (b.Y-a.Y)*u,
+					T:        ts,
+					Pressure: a.Pressure + (b.Pressure-a.Pressure)*u,
 				})
 				outLig = append(outLig, LigatureSample{
 					State:      state,
@@ -1108,9 +1150,10 @@ func subdivideSparsePoints(pts []RawPoint, maxSegLen float64) []RawPoint {
 					ts = a.T.Add(time.Duration(float64(dt) * u))
 				}
 				out = append(out, RawPoint{
-					X: a.X + (b.X-a.X)*u,
-					Y: a.Y + (b.Y-a.Y)*u,
-					T: ts,
+					X:        a.X + (b.X-a.X)*u,
+					Y:        a.Y + (b.Y-a.Y)*u,
+					T:        ts,
+					Pressure: a.Pressure + (b.Pressure-a.Pressure)*u,
 				})
 			}
 		}

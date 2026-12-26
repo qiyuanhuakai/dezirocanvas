@@ -21,8 +21,8 @@ const (
 	StrokeWidthStep    float64 = 0.5
 	DefaultStrokeWidth float64 = ink.DefaultPenWidth // 3.5
 
-	MinThinning     float64 = ink.MinThinning        // 0.0
-	MaxThinning     float64 = ink.MaxThinning        // 0.8
+	MinThinning     float64 = ink.MinThinning // 0.0
+	MaxThinning     float64 = ink.MaxThinning // 0.8
 	ThinningStep    float64 = 0.05
 	DefaultThinning float64 = ink.DefaultPenThinning // 0.25
 
@@ -32,7 +32,7 @@ const (
 	DefaultSmoothing float64 = 0.5
 
 	MinPrecisionScale     float64 = 0.40
-	MaxPrecisionScale     float64 = ink.MaxPrecisionScale     // 1.00
+	MaxPrecisionScale     float64 = ink.MaxPrecisionScale // 1.00
 	PrecisionScaleStep    float64 = 0.05
 	DefaultPrecisionScale float64 = ink.DefaultPrecisionScale // 0.50
 
@@ -331,12 +331,15 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						})
 				})
 
-				// 3. Spring-Mass-Damper Smoothing / Anti-shake slider.
+				// 3. Centerline stabilization and optional spring response.
 				form.Row(c, patterns.FormRowOptions{Stacked: true}).Children(func() {
 					mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 						form.Label(c, str.SmoothingLabel)
 						mygoui.Text(func() string {
-							return FormatSmoothingSummaryFor(loc, sp.state.Smoothing.Get())
+							if sp.state.SpringEnabled.Get() && sp.state.Smoothing.Get() > 0 {
+								return FormatSmoothingSummaryFor(loc, sp.state.Smoothing.Get())
+							}
+							return fmt.Sprintf("%.0f%%", sp.state.Smoothing.Get()*100)
 						}).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
 					})
 					inputs.Slider(sp.state.Smoothing, MinSmoothing, MaxSmoothing, SmoothingStep, str.SmoothingSliderLabel).
@@ -349,6 +352,13 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 							}
 						})
 				})
+
+				form.Toggle(c, sp.state.SpringEnabled, str.SpringLabel).
+					OnChange(func() {
+						if sp.cb.OnSpringChange != nil {
+							sp.cb.OnSpringChange(sp.state.SpringEnabled.Peek())
+						}
+					})
 
 				// 4. Sniper Precision Slowdown toggle (Hold-to-Draw software low-DPI).
 				form.Toggle(c, sp.state.SniperSlowdown, str.SniperSlowdownLabel).
@@ -379,6 +389,27 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						})
 				})
 
+				// A mouse count is a device unit, independent of the monitor DPI.
+				if sp.state.RawMouseAvailable.Get() {
+					apply := func() {
+						if sp.cb.OnRawMouseChange != nil {
+							sp.cb.OnRawMouseChange(sp.state.RawMouseEnabled.Peek(), ink.ClampMouseGain(sp.state.MouseGain.Peek()))
+						}
+					}
+					form.Toggle(c, sp.state.RawMouseEnabled, str.RawMouseLabel).
+						Tooltip(str.RawMouseHint).OnChange(apply)
+					form.Row(c, patterns.FormRowOptions{Stacked: true}).Children(func() {
+						mygoui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+							form.Label(c, str.MouseGainLabel)
+							mygoui.Text(func() string { return fmt.Sprintf("%.2f DIP", sp.state.MouseGain.Get()) }).
+								Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+						})
+						inputs.Slider(sp.state.MouseGain, ink.MinMouseGain, ink.MaxMouseGain, 0.05, str.MouseGainSliderLabel).
+							Style(style.Width(style.Fill)).
+							Disabled(func() bool { return !sp.state.RawMouseEnabled.Get() }).OnChange(apply)
+					})
+				}
+
 				// 6. Post-Stroke Beautification toggle (Douglas-Peucker + Catmull-Rom).
 				form.Toggle(c, sp.state.BeautifyEnabled, str.BeautifyEnabledLabel).
 					OnChange(func() {
@@ -397,9 +428,18 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						}
 					})
 
+				form.Toggle(c, sp.state.ContinuousMode, str.ContinuousLabel).
+					Tooltip(str.ContinuousTooltip).
+					OnChange(func() {
+						if sp.cb.OnContinuousChange != nil {
+							sp.cb.OnContinuousChange(sp.state.ContinuousMode.Peek())
+						}
+					})
+
 				// 7.5. Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动行书游丝").
 				form.Toggle(c, sp.state.LigatureMode, str.LigatureModeLabel).
 					Tooltip(str.LigatureModeTooltip).
+					Disabled(sp.state.ContinuousMode.Get).
 					OnChange(func() {
 						enabled := sp.state.LigatureMode.Peek()
 						if sp.cb.OnLigatureModeChange != nil {
@@ -479,6 +519,7 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 
 				// 12. Dwell Shape Snapping toggle (deziro-ui Switch).
 				form.Toggle(c, sp.state.ShapeSnapping, str.ShapeSnappingLabel).
+					Disabled(func() bool { return sp.state.ContinuousMode.Get() || sp.state.LigatureMode.Get() }).
 					OnChange(func() {
 						enabled := sp.state.ShapeSnapping.Peek()
 						if sp.cb.OnShapeSnappingChange != nil {

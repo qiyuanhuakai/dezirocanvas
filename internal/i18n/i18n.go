@@ -81,16 +81,16 @@ type Strings struct {
 	CanvasActionsGroup string
 
 	// Tool modes (labels & tooltips)
-	ModePassThroughLabel   string
-	ModePassThroughTooltip string
-	ModePenLabel           string
-	ModePenTooltip         string
-	ModeHighlighterLabel   string
-	ModeHighlighterTooltip string
-	ModeLaserLabel         string
-	ModeLaserTooltip       string
-	ModeEraserLabel        string
-	ModeEraserTooltip      string
+	ModePassThroughLabel     string
+	ModePassThroughTooltip   string
+	ModePenLabel             string
+	ModePenTooltip           string
+	ModeHighlighterLabel     string
+	ModeHighlighterTooltip   string
+	ModeLaserLabel           string
+	ModeLaserTooltip         string
+	ModeEraserLabel          string
+	ModeEraserTooltip        string
 	ModeHandwriteTextLabel   string
 	ModeHandwriteTextTooltip string
 
@@ -111,19 +111,19 @@ type Strings struct {
 	WhiteboardModeLabel     string
 	WhiteboardToggleTooltip string
 	SettingsLabel           string
-	SettingsTooltip   string
-	ThemeLabel        string
-	ThemeTooltipFmt   string // fmt: themeModeLabel
-	UndoLabel         string
-	UndoTooltip       string
-	RedoLabel         string
-	RedoTooltip       string
-	ClearLabel        string
-	ClearTooltip      string
-	MinimizeLabel     string
-	MinimizeTooltip   string
-	QuitLabel         string
-	QuitTooltip       string
+	SettingsTooltip         string
+	ThemeLabel              string
+	ThemeTooltipFmt         string // fmt: themeModeLabel
+	UndoLabel               string
+	UndoTooltip             string
+	RedoLabel               string
+	RedoTooltip             string
+	ClearLabel              string
+	ClearTooltip            string
+	MinimizeLabel           string
+	MinimizeTooltip         string
+	QuitLabel               string
+	QuitTooltip             string
 
 	// Color palette & RGB custom color picker
 	MoreColorsLabel       string
@@ -143,32 +143,39 @@ type Strings struct {
 	ColorPresetUnknownLbl string
 
 	// Settings popover
-	SettingsTitle            string
-	SettingsPanelLabel       string
-	StrokeWidthLabel         string
-	StrokeWidthSliderLabel   string
-	ThinningLabel            string
-	ThinningSliderLabel      string
-	SmoothingLabel           string
-	SmoothingSliderLabel     string
-	SmoothingSpringFmt       string // fmt: percent int, stiffness float64, damping float64
-	SniperSlowdownLabel      string
-	PrecisionScaleLabel      string
-	PrecisionScaleSliderLbl  string
-	BeautifyEnabledLabel     string
-	PredictionEnabledLabel   string
-	LigatureModeLabel        string
-	LigatureModeTooltip      string
-	ZoomScaleLabel           string
-	ZoomScaleSliderLabel     string
-	ZoomDwellLabel           string
-	ZoomDwellSliderLabel     string
-	HoldToDrawLabel          string
-	TriggerKeyLabel          string
-	KeySpaceLabel            string
-	KeyZLabel                string
-	ShapeSnappingLabel       string
-	AutoDimLabel             string
+	SettingsTitle                string
+	SettingsPanelLabel           string
+	StrokeWidthLabel             string
+	StrokeWidthSliderLabel       string
+	ThinningLabel                string
+	ThinningSliderLabel          string
+	SmoothingLabel               string
+	SmoothingSliderLabel         string
+	SmoothingSpringFmt           string // fmt: percent int, stiffness float64, damping float64
+	SniperSlowdownLabel          string
+	PrecisionScaleLabel          string
+	PrecisionScaleSliderLbl      string
+	BeautifyEnabledLabel         string
+	PredictionEnabledLabel       string
+	RawMouseLabel                string
+	RawMouseHint                 string
+	MouseGainLabel               string
+	MouseGainSliderLabel         string
+	SpringLabel                  string
+	ContinuousLabel              string
+	ContinuousTooltip            string
+	LigatureModeLabel            string
+	LigatureModeTooltip          string
+	ZoomScaleLabel               string
+	ZoomScaleSliderLabel         string
+	ZoomDwellLabel               string
+	ZoomDwellSliderLabel         string
+	HoldToDrawLabel              string
+	TriggerKeyLabel              string
+	KeySpaceLabel                string
+	KeyZLabel                    string
+	ShapeSnappingLabel           string
+	AutoDimLabel                 string
 	HandwriteFontSizeLabel       string
 	HandwriteFontSizeSliderLabel string
 	TextFontStyleLabel           string
@@ -185,23 +192,29 @@ type Strings struct {
 	SurfaceFlatWhiteLabel        string
 	SurfaceLiquidGlassLabel      string
 	ThemeSectionLabel            string
-	ThemeSystemLabel         string
-	ThemeLightLabel          string
-	ThemeDarkLabel           string
-	LanguageLabel            string
+	ThemeSystemLabel             string
+	ThemeLightLabel              string
+	ThemeDarkLabel               string
+	LanguageLabel                string
 
 	// ZoomBox overlay
-	ZoomBoxHeaderFmt          string // fmt: scale float64
-	ZoomBoxScaleDecTooltip    string
-	ZoomBoxScaleIncTooltip    string
-	ZoomBoxDwellBadgeFmt      string // fmt: dwellSec float64
-	ZoomBoxDwellHintFmt       string // fmt: dwellSec float64
-	ZoomBoxCommitLabel        string
-	ZoomBoxClearLabel         string
-	ZoomBoxCloseLabel         string
-	ZoomBoxStatusIdleFmt      string // fmt: x, y, dwellSec
-	ZoomBoxStatusPendingOne   string // fmt: x, y, dwellSec
-	ZoomBoxStatusPendingMany  string // fmt: count, x, y, dwellSec
+	ZoomBoxHeaderFmt         string // fmt: scale float64
+	ZoomBoxScaleDecTooltip   string
+	ZoomBoxScaleIncTooltip   string
+	ZoomBoxDwellBadgeFmt     string // fmt: dwellSec float64
+	ZoomBoxDwellHintFmt      string // fmt: dwellSec float64
+	ZoomCommitMode           string
+	ZoomTimed                string
+	ZoomStrip                string
+	ZoomManual               string
+	ZoomStripHint            string
+	ZoomStripReady           string
+	ZoomBoxCommitLabel       string
+	ZoomBoxClearLabel        string
+	ZoomBoxCloseLabel        string
+	ZoomBoxStatusIdleFmt     string // fmt: x, y, dwellSec
+	ZoomBoxStatusPendingOne  string // fmt: x, y, dwellSec
+	ZoomBoxStatusPendingMany string // fmt: count, x, y, dwellSec
 }
 
 // For returns the full localized Strings catalog for loc (defaulting to zh-CN).
@@ -309,14 +322,14 @@ var catalogZhCN = Strings{
 	QuickColorGroup:    "快捷色板",
 	CanvasActionsGroup: "画布操作",
 
-	ModePassThroughLabel:   "穿透",
-	ModePassThroughTooltip: "鼠标穿透模式 (Alt+D)",
-	ModePenLabel:           "画笔",
-	ModePenTooltip:         "锋利画笔（压感收尖）",
-	ModeHighlighterLabel:   "荧光笔",
-	ModeHighlighterTooltip: "半透明荧光笔",
-	ModeLaserLabel:         "激光笔",
-	ModeLaserTooltip:       "演示激光笔（1.5秒自动消散）",
+	ModePassThroughLabel:     "穿透",
+	ModePassThroughTooltip:   "鼠标穿透模式 (Alt+D)",
+	ModePenLabel:             "画笔",
+	ModePenTooltip:           "画笔 · 写完按 R 轻整横竖，再按还原",
+	ModeHighlighterLabel:     "荧光笔",
+	ModeHighlighterTooltip:   "半透明荧光笔",
+	ModeLaserLabel:           "激光笔",
+	ModeLaserTooltip:         "演示激光笔（1.5秒自动消散）",
 	ModeEraserLabel:          "橡皮擦",
 	ModeEraserTooltip:        "整笔橡皮擦",
 	ModeHandwriteTextLabel:   "手写速打",
@@ -336,19 +349,19 @@ var catalogZhCN = Strings{
 	WhiteboardModeLabel:     "白板背景",
 	WhiteboardToggleTooltip: "切换白板 / 透明背景 (B)",
 	SettingsLabel:           "设置",
-	SettingsTooltip:   "笔迹与手感设置",
-	ThemeLabel:        "主题",
-	ThemeTooltipFmt:   "主题：%s（点击切换）",
-	UndoLabel:         "撤销",
-	UndoTooltip:       "撤销 (Ctrl+Z)",
-	RedoLabel:         "重做",
-	RedoTooltip:       "重做 (Ctrl+Y)",
-	ClearLabel:        "清屏",
-	ClearTooltip:      "清空屏幕 (Ctrl+Del)",
-	MinimizeLabel:     "最小化",
-	MinimizeTooltip:   "最小化",
-	QuitLabel:         "退出",
-	QuitTooltip:       "退出 DeziroCanvas",
+	SettingsTooltip:         "笔迹与手感设置",
+	ThemeLabel:              "主题",
+	ThemeTooltipFmt:         "主题：%s（点击切换）",
+	UndoLabel:               "撤销",
+	UndoTooltip:             "撤销 (Ctrl+Z)",
+	RedoLabel:               "重做",
+	RedoTooltip:             "重做 (Ctrl+Y)",
+	ClearLabel:              "清屏",
+	ClearTooltip:            "清空屏幕 (Ctrl+Del)",
+	MinimizeLabel:           "最小化",
+	MinimizeTooltip:         "最小化",
+	QuitLabel:               "退出",
+	QuitTooltip:             "退出 DeziroCanvas",
 
 	MoreColorsLabel:       "更多颜色",
 	MoreColorsTooltip:     "更多颜色与自定义 RGB",
@@ -382,31 +395,38 @@ var catalogZhCN = Strings{
 		"slate":     "石墨灰",
 	},
 
-	SettingsTitle:           "笔迹与手感",
-	SettingsPanelLabel:      "笔迹与手感设置",
-	StrokeWidthLabel:        "笔迹粗细",
-	StrokeWidthSliderLabel:  "笔迹粗细滑块",
-	ThinningLabel:           "压感粗细变化",
-	ThinningSliderLabel:     "压感粗细变化滑块",
-	SmoothingLabel:          "弹簧阻尼防抖",
-	SmoothingSliderLabel:    "弹簧阻尼防抖滑块",
-	SmoothingSpringFmt:      "%d%% · k=%.0f / d=%.1f",
-	SniperSlowdownLabel:     "落笔降速",
-	PrecisionScaleLabel:     "降速系数",
-	PrecisionScaleSliderLbl: "降速系数滑块",
-	BeautifyEnabledLabel:    "抬笔自动美化",
-	PredictionEnabledLabel:  "1帧运动预测",
-	LigatureModeLabel:       "连写模式",
-	LigatureModeTooltip:     "中文一笔连写 · 自动行书游丝",
-	ZoomScaleLabel:          "书写盒放大倍数",
-	ZoomScaleSliderLabel:   "书写盒放大倍数滑块",
-	ZoomDwellLabel:         "书写盒自动落笔延迟",
-	ZoomDwellSliderLabel:   "书写盒自动落笔延迟滑块",
-	HoldToDrawLabel:        "按住按键落笔（键盘画笔）",
-	TriggerKeyLabel:        "触发按键",
-	KeySpaceLabel:          "空格",
-	KeyZLabel:              "Z",
-	ShapeSnappingLabel:     "停顿图形规整",
+	SettingsTitle:                "笔迹与手感",
+	SettingsPanelLabel:           "笔迹与手感设置",
+	StrokeWidthLabel:             "笔迹粗细",
+	StrokeWidthSliderLabel:       "笔迹粗细滑块",
+	ThinningLabel:                "压感粗细变化",
+	ThinningSliderLabel:          "压感粗细变化滑块",
+	SmoothingLabel:               "笔迹稳定度",
+	RawMouseLabel:                "鼠标原始输入（实验）",
+	RawMouseHint:                 "只在钢笔落笔期间读取相对位移。按住 X 可移动鼠标而不移动笔尖。",
+	MouseGainLabel:               "每个鼠标计数的位移",
+	MouseGainSliderLabel:         "原始输入增益滑块",
+	SpringLabel:                  "弹簧手感",
+	ContinuousLabel:              "连续书写",
+	ContinuousTooltip:            "连续书写 (C) · 按住左键写多笔，换笔时稍停再移向下一笔。Shift + 单击连接处可断开或恢复。",
+	SmoothingSliderLabel:         "笔迹稳定度滑块",
+	SmoothingSpringFmt:           "%d%% · k=%.0f / d=%.1f",
+	SniperSlowdownLabel:          "落笔降速",
+	PrecisionScaleLabel:          "降速系数",
+	PrecisionScaleSliderLbl:      "降速系数滑块",
+	BeautifyEnabledLabel:         "抬笔自动美化",
+	PredictionEnabledLabel:       "1帧运动预测",
+	LigatureModeLabel:            "行书游丝",
+	LigatureModeTooltip:          "中文一笔连写 · 自动行书游丝",
+	ZoomScaleLabel:               "书写盒放大倍数",
+	ZoomScaleSliderLabel:         "书写盒放大倍数滑块",
+	ZoomDwellLabel:               "书写盒自动落笔延迟",
+	ZoomDwellSliderLabel:         "书写盒自动落笔延迟滑块",
+	HoldToDrawLabel:              "按住按键落笔（键盘画笔）",
+	TriggerKeyLabel:              "触发按键",
+	KeySpaceLabel:                "空格",
+	KeyZLabel:                    "Z",
+	ShapeSnappingLabel:           "停顿图形规整",
 	AutoDimLabel:                 "书写时自动淡出工具栏",
 	HandwriteFontSizeLabel:       "手写字号",
 	HandwriteFontSizeSliderLabel: "手写字号滑块",
@@ -424,16 +444,22 @@ var catalogZhCN = Strings{
 	SurfaceFlatWhiteLabel:        "平白",
 	SurfaceLiquidGlassLabel:      "液态玻璃",
 	ThemeSectionLabel:            "主题",
-	ThemeSystemLabel:       "系统",
-	ThemeLightLabel:        "浅色",
-	ThemeDarkLabel:         "深色",
-	LanguageLabel:          "语言",
+	ThemeSystemLabel:             "系统",
+	ThemeLightLabel:              "浅色",
+	ThemeDarkLabel:               "深色",
+	LanguageLabel:                "语言",
 
 	ZoomBoxHeaderFmt:         "%.1f× 放大书写盒",
 	ZoomBoxScaleDecTooltip:   "减小放大倍数",
 	ZoomBoxScaleIncTooltip:   "增大放大倍数",
 	ZoomBoxDwellBadgeFmt:     "停顿 %.1fs",
 	ZoomBoxDwellHintFmt:      "停顿 %.1f 秒自动落笔",
+	ZoomCommitMode:           "放大盒提交方式",
+	ZoomTimed:                "停顿提交",
+	ZoomStrip:                "连续书写带",
+	ZoomManual:               "手动提交",
+	ZoomStripHint:            "写到右侧色带后，回到左侧落笔即可接着写。Enter 随时提交。",
+	ZoomStripReady:           "回到左侧色带落笔，上一组会自动提交。留在原处可继续补笔。",
 	ZoomBoxCommitLabel:       "落笔 (Enter)",
 	ZoomBoxClearLabel:        "清空",
 	ZoomBoxCloseLabel:        "关闭 (Esc)",
@@ -454,14 +480,14 @@ var catalogEn = Strings{
 	QuickColorGroup:    "Quick Color Palette",
 	CanvasActionsGroup: "Canvas Actions",
 
-	ModePassThroughLabel:   "Pass-through",
-	ModePassThroughTooltip: "Pass-through Mode (Alt+D)",
-	ModePenLabel:           "Pen",
-	ModePenTooltip:         "Brush Pen (Tapered Ink)",
-	ModeHighlighterLabel:   "Highlighter",
-	ModeHighlighterTooltip: "Highlighter (Translucent)",
-	ModeLaserLabel:         "Laser",
-	ModeLaserTooltip:       "Presentation Laser (1.5s Auto-Fade)",
+	ModePassThroughLabel:     "Pass-through",
+	ModePassThroughTooltip:   "Pass-through Mode (Alt+D)",
+	ModePenLabel:             "Pen",
+	ModePenTooltip:           "Pen · Press R after writing to straighten near-horizontal or vertical strokes. Press again to restore.",
+	ModeHighlighterLabel:     "Highlighter",
+	ModeHighlighterTooltip:   "Highlighter (Translucent)",
+	ModeLaserLabel:           "Laser",
+	ModeLaserTooltip:         "Presentation Laser (1.5s Auto-Fade)",
 	ModeEraserLabel:          "Eraser",
 	ModeEraserTooltip:        "Whole-Stroke Eraser",
 	ModeHandwriteTextLabel:   "Handwrite",
@@ -481,19 +507,19 @@ var catalogEn = Strings{
 	WhiteboardModeLabel:     "Whiteboard",
 	WhiteboardToggleTooltip: "Toggle Whiteboard / Transparent (B)",
 	SettingsLabel:           "Settings",
-	SettingsTooltip:   "Pen & Feel Settings",
-	ThemeLabel:        "Theme",
-	ThemeTooltipFmt:   "Theme: %s (Click to switch)",
-	UndoLabel:         "Undo",
-	UndoTooltip:       "Undo (Ctrl+Z)",
-	RedoLabel:         "Redo",
-	RedoTooltip:       "Redo (Ctrl+Y)",
-	ClearLabel:        "Clear",
-	ClearTooltip:      "Clear Screen (Ctrl+Del)",
-	MinimizeLabel:     "Minimize",
-	MinimizeTooltip:   "Minimize",
-	QuitLabel:         "Quit",
-	QuitTooltip:       "Quit DeziroCanvas",
+	SettingsTooltip:         "Pen & Feel Settings",
+	ThemeLabel:              "Theme",
+	ThemeTooltipFmt:         "Theme: %s (Click to switch)",
+	UndoLabel:               "Undo",
+	UndoTooltip:             "Undo (Ctrl+Z)",
+	RedoLabel:               "Redo",
+	RedoTooltip:             "Redo (Ctrl+Y)",
+	ClearLabel:              "Clear",
+	ClearTooltip:            "Clear Screen (Ctrl+Del)",
+	MinimizeLabel:           "Minimize",
+	MinimizeTooltip:         "Minimize",
+	QuitLabel:               "Quit",
+	QuitTooltip:             "Quit DeziroCanvas",
 
 	MoreColorsLabel:       "More Colors",
 	MoreColorsTooltip:     "More Colors & Custom RGB",
@@ -527,31 +553,38 @@ var catalogEn = Strings{
 		"slate":     "Graphite Slate",
 	},
 
-	SettingsTitle:           "Pen & Feel",
-	SettingsPanelLabel:      "Pen & Feel Settings",
-	StrokeWidthLabel:        "Stroke Width",
-	StrokeWidthSliderLabel:  "Stroke Width Slider",
-	ThinningLabel:           "Pressure / Thinning",
-	ThinningSliderLabel:     "Pressure Thinning Slider",
-	SmoothingLabel:          "Spring Damping / Anti-Shake",
-	SmoothingSliderLabel:    "Smoothing Slider",
-	SmoothingSpringFmt:      "%d%% · k=%.0f / d=%.1f",
-	SniperSlowdownLabel:     "Precision Slowdown",
-	PrecisionScaleLabel:     "Slowdown Ratio",
-	PrecisionScaleSliderLbl: "Slowdown Ratio Slider",
-	BeautifyEnabledLabel:    "Post-Stroke Beautify",
-	PredictionEnabledLabel:  "1-Frame Prediction",
-	LigatureModeLabel:       "Cursive Ligature",
-	LigatureModeTooltip:     "Continuous Chinese cursive silk-thread ligatures",
-	ZoomScaleLabel:          "Zoom Box Scale",
-	ZoomScaleSliderLabel:   "Zoom Box Scale Slider",
-	ZoomDwellLabel:         "Zoom Box Dwell Delay",
-	ZoomDwellSliderLabel:   "Zoom Box Dwell Delay Slider",
-	HoldToDrawLabel:        "Hold-to-Draw (Keyboard Pen)",
-	TriggerKeyLabel:        "Trigger Key",
-	KeySpaceLabel:          "Space",
-	KeyZLabel:              "Z",
-	ShapeSnappingLabel:     "Dwell Shape Snapping",
+	SettingsTitle:                "Pen & Feel",
+	SettingsPanelLabel:           "Pen & Feel Settings",
+	StrokeWidthLabel:             "Stroke Width",
+	StrokeWidthSliderLabel:       "Stroke Width Slider",
+	ThinningLabel:                "Pressure / Thinning",
+	ThinningSliderLabel:          "Pressure Thinning Slider",
+	SmoothingLabel:               "Stroke stabilization",
+	RawMouseLabel:                "Raw mouse input (experimental)",
+	RawMouseHint:                 "Use relative motion during pen strokes. Hold X to reposition the mouse without moving the tip.",
+	MouseGainLabel:               "Distance per count",
+	MouseGainSliderLabel:         "Raw input gain slider",
+	SpringLabel:                  "Spring response",
+	ContinuousLabel:              "Continuous writing",
+	ContinuousTooltip:            "Continuous writing (C) · Hold the mouse button and pause briefly between strokes. Shift-click a connection to split or restore it.",
+	SmoothingSliderLabel:         "Smoothing Slider",
+	SmoothingSpringFmt:           "%d%% · k=%.0f / d=%.1f",
+	SniperSlowdownLabel:          "Precision Slowdown",
+	PrecisionScaleLabel:          "Slowdown Ratio",
+	PrecisionScaleSliderLbl:      "Slowdown Ratio Slider",
+	BeautifyEnabledLabel:         "Post-Stroke Beautify",
+	PredictionEnabledLabel:       "1-Frame Prediction",
+	LigatureModeLabel:            "Cursive Ligature",
+	LigatureModeTooltip:          "Continuous Chinese cursive silk-thread ligatures",
+	ZoomScaleLabel:               "Zoom Box Scale",
+	ZoomScaleSliderLabel:         "Zoom Box Scale Slider",
+	ZoomDwellLabel:               "Zoom Box Dwell Delay",
+	ZoomDwellSliderLabel:         "Zoom Box Dwell Delay Slider",
+	HoldToDrawLabel:              "Hold-to-Draw (Keyboard Pen)",
+	TriggerKeyLabel:              "Trigger Key",
+	KeySpaceLabel:                "Space",
+	KeyZLabel:                    "Z",
+	ShapeSnappingLabel:           "Dwell Shape Snapping",
 	AutoDimLabel:                 "Auto-Dim While Writing",
 	HandwriteFontSizeLabel:       "Handwrite Size",
 	HandwriteFontSizeSliderLabel: "Handwrite Size Slider",
@@ -569,16 +602,22 @@ var catalogEn = Strings{
 	SurfaceFlatWhiteLabel:        "FlatWhite",
 	SurfaceLiquidGlassLabel:      "Liquid Glass",
 	ThemeSectionLabel:            "Theme",
-	ThemeSystemLabel:       "System",
-	ThemeLightLabel:        "Light",
-	ThemeDarkLabel:         "Dark",
-	LanguageLabel:          "Language",
+	ThemeSystemLabel:             "System",
+	ThemeLightLabel:              "Light",
+	ThemeDarkLabel:               "Dark",
+	LanguageLabel:                "Language",
 
 	ZoomBoxHeaderFmt:         "%.1fx Zoom Box",
 	ZoomBoxScaleDecTooltip:   "Decrease Magnification",
 	ZoomBoxScaleIncTooltip:   "Increase Magnification",
 	ZoomBoxDwellBadgeFmt:     "Dwell %.1fs",
 	ZoomBoxDwellHintFmt:      "Auto-commit after %.1fs dwell",
+	ZoomCommitMode:           "Zoom Box commit mode",
+	ZoomTimed:                "Timed",
+	ZoomStrip:                "Writing strip",
+	ZoomManual:               "Manual",
+	ZoomStripHint:            "Write into the right band, then restart on the left. Enter commits anytime.",
+	ZoomStripReady:           "Start in the left band to advance, or keep adding strokes here.",
 	ZoomBoxCommitLabel:       "Commit (Enter)",
 	ZoomBoxClearLabel:        "Clear",
 	ZoomBoxCloseLabel:        "Close (Esc)",
@@ -599,14 +638,14 @@ var catalogEo = Strings{
 	QuickColorGroup:    "Rapida kolorpaletro",
 	CanvasActionsGroup: "Tolo-agoj",
 
-	ModePassThroughLabel:   "Trapaso",
-	ModePassThroughTooltip: "Trapasa reĝimo (Alt+D)",
-	ModePenLabel:           "Plumo",
-	ModePenTooltip:         "Penika plumo (pintigita inko)",
-	ModeHighlighterLabel:   "Markilo",
-	ModeHighlighterTooltip: "Travidebla markilo",
-	ModeLaserLabel:         "Lasero",
-	ModeLaserTooltip:       "Prezentada lasero (1.5s memmalapero)",
+	ModePassThroughLabel:     "Trapaso",
+	ModePassThroughTooltip:   "Trapasa reĝimo (Alt+D)",
+	ModePenLabel:             "Plumo",
+	ModePenTooltip:           "Plumo · Premu R por rektigi preskaŭ horizontalajn aŭ vertikalajn strekojn. Premu denove por restarigi.",
+	ModeHighlighterLabel:     "Markilo",
+	ModeHighlighterTooltip:   "Travidebla markilo",
+	ModeLaserLabel:           "Lasero",
+	ModeLaserTooltip:         "Prezentada lasero (1.5s memmalapero)",
 	ModeEraserLabel:          "Skrapgumo",
 	ModeEraserTooltip:        "Plenstreka skrapgumo",
 	ModeHandwriteTextLabel:   "Manskribo",
@@ -626,19 +665,19 @@ var catalogEo = Strings{
 	WhiteboardModeLabel:     "Blanktabulo",
 	WhiteboardToggleTooltip: "Ŝalti blanktabulon / travideblon (B)",
 	SettingsLabel:           "Agordoj",
-	SettingsTooltip:   "Agordoj pri plumo kaj aspekto",
-	ThemeLabel:        "Etoso",
-	ThemeTooltipFmt:   "Etoso: %s (klaku por ŝanĝi)",
-	UndoLabel:         "Malfari",
-	UndoTooltip:       "Malfari (Ctrl+Z)",
-	RedoLabel:         "Refari",
-	RedoTooltip:       "Refari (Ctrl+Y)",
-	ClearLabel:        "Forviŝi",
-	ClearTooltip:      "Forviŝi ekranon (Ctrl+Del)",
-	MinimizeLabel:     "Minimumigi",
-	MinimizeTooltip:   "Minimumigi",
-	QuitLabel:         "Eliri",
-	QuitTooltip:       "Eliri el DeziroCanvas",
+	SettingsTooltip:         "Agordoj pri plumo kaj aspekto",
+	ThemeLabel:              "Etoso",
+	ThemeTooltipFmt:         "Etoso: %s (klaku por ŝanĝi)",
+	UndoLabel:               "Malfari",
+	UndoTooltip:             "Malfari (Ctrl+Z)",
+	RedoLabel:               "Refari",
+	RedoTooltip:             "Refari (Ctrl+Y)",
+	ClearLabel:              "Forviŝi",
+	ClearTooltip:            "Forviŝi ekranon (Ctrl+Del)",
+	MinimizeLabel:           "Minimumigi",
+	MinimizeTooltip:         "Minimumigi",
+	QuitLabel:               "Eliri",
+	QuitTooltip:             "Eliri el DeziroCanvas",
 
 	MoreColorsLabel:       "Pli da koloroj",
 	MoreColorsTooltip:     "Pli da koloroj kaj propra RGB",
@@ -672,31 +711,38 @@ var catalogEo = Strings{
 		"slate":     "Grafita ardezo",
 	},
 
-	SettingsTitle:           "Plumo kaj sento",
-	SettingsPanelLabel:      "Agordoj pri plumo kaj sento",
-	StrokeWidthLabel:        "Strekolarĝo",
-	StrokeWidthSliderLabel:  "Ŝovilo de strekolarĝo",
-	ThinningLabel:           "Premo / Maldikiĝo",
-	ThinningSliderLabel:     "Ŝovilo de premmaldikiĝo",
-	SmoothingLabel:          "Risorta glatigo / Kontraŭtremado",
-	SmoothingSliderLabel:    "Ŝovilo de glatigo",
-	SmoothingSpringFmt:      "%d%% · k=%.0f / d=%.1f",
-	SniperSlowdownLabel:     "Preciza malrapidigo",
-	PrecisionScaleLabel:     "Malrapidiga faktoro",
-	PrecisionScaleSliderLbl: "Ŝovilo de malrapidiga faktoro",
-	BeautifyEnabledLabel:    "Post-streka beligo",
-	PredictionEnabledLabel:  "1-kadra antaŭdiro",
-	LigatureModeLabel:       "Kursiva ligaturo",
-	LigatureModeTooltip:     "Kontinua ĉina manskribo · aŭtomataj ligaturoj",
-	ZoomScaleLabel:          "Skalo de zoma skribujo",
-	ZoomScaleSliderLabel:   "Ŝovilo de zoma skalo",
-	ZoomDwellLabel:         "Atendoprokrasto de skribujo",
-	ZoomDwellSliderLabel:   "Ŝovilo de atendoprokrasto",
-	HoldToDrawLabel:        "Tenu-por-desegni (klavara plumo)",
-	TriggerKeyLabel:        "Aktiviga klavo",
-	KeySpaceLabel:          "Spaceto",
-	KeyZLabel:              "Z",
-	ShapeSnappingLabel:     "Haltiga formorektigo",
+	SettingsTitle:                "Plumo kaj sento",
+	SettingsPanelLabel:           "Agordoj pri plumo kaj sento",
+	StrokeWidthLabel:             "Strekolarĝo",
+	StrokeWidthSliderLabel:       "Ŝovilo de strekolarĝo",
+	ThinningLabel:                "Premo / Maldikiĝo",
+	ThinningSliderLabel:          "Ŝovilo de premmaldikiĝo",
+	SmoothingLabel:               "Kontraŭtremado",
+	RawMouseLabel:                "Kruda musenigo (eksperimenta)",
+	RawMouseHint:                 "Uzu relativan movon dum skribado. Tenu X por transloki la muson sen movi la pinton.",
+	MouseGainLabel:               "Distanco por paŝo",
+	MouseGainSliderLabel:         "Ŝovilo de musa gajno",
+	SpringLabel:                  "Risorta glatigo",
+	ContinuousLabel:              "Kontinua skribo",
+	ContinuousTooltip:            "Kontinua skribo (C) · Tenu la musbutonon kaj paŭzu inter strekoj. Disigu aŭ restarigu ligon per Majusklo kaj klako.",
+	SmoothingSliderLabel:         "Ŝovilo de glatigo",
+	SmoothingSpringFmt:           "%d%% · k=%.0f / d=%.1f",
+	SniperSlowdownLabel:          "Preciza malrapidigo",
+	PrecisionScaleLabel:          "Malrapidiga faktoro",
+	PrecisionScaleSliderLbl:      "Ŝovilo de malrapidiga faktoro",
+	BeautifyEnabledLabel:         "Post-streka beligo",
+	PredictionEnabledLabel:       "1-kadra antaŭdiro",
+	LigatureModeLabel:            "Kursiva ligaturo",
+	LigatureModeTooltip:          "Kontinua ĉina manskribo · aŭtomataj ligaturoj",
+	ZoomScaleLabel:               "Skalo de zoma skribujo",
+	ZoomScaleSliderLabel:         "Ŝovilo de zoma skalo",
+	ZoomDwellLabel:               "Atendoprokrasto de skribujo",
+	ZoomDwellSliderLabel:         "Ŝovilo de atendoprokrasto",
+	HoldToDrawLabel:              "Tenu-por-desegni (klavara plumo)",
+	TriggerKeyLabel:              "Aktiviga klavo",
+	KeySpaceLabel:                "Spaceto",
+	KeyZLabel:                    "Z",
+	ShapeSnappingLabel:           "Haltiga formorektigo",
 	AutoDimLabel:                 "Memdiafanigi dum skribado",
 	HandwriteFontSizeLabel:       "Manskriba grando",
 	HandwriteFontSizeSliderLabel: "Ŝovilo de manskriba grando",
@@ -714,16 +760,22 @@ var catalogEo = Strings{
 	SurfaceFlatWhiteLabel:        "Plata blanko",
 	SurfaceLiquidGlassLabel:      "Likva vitro",
 	ThemeSectionLabel:            "Etoso",
-	ThemeSystemLabel:       "Sistemo",
-	ThemeLightLabel:        "Hela",
-	ThemeDarkLabel:         "Malhela",
-	LanguageLabel:          "Lingvo",
+	ThemeSystemLabel:             "Sistemo",
+	ThemeLightLabel:              "Hela",
+	ThemeDarkLabel:               "Malhela",
+	LanguageLabel:                "Lingvo",
 
 	ZoomBoxHeaderFmt:         "%.1f× Zoma skribujo",
 	ZoomBoxScaleDecTooltip:   "Malpligrandigi skalon",
 	ZoomBoxScaleIncTooltip:   "Pligrandigi skalon",
 	ZoomBoxDwellBadgeFmt:     "Atendo %.1fs",
 	ZoomBoxDwellHintFmt:      "Memkonfirmo post %.1fs da halto",
+	ZoomCommitMode:           "Metodo de enmeto",
+	ZoomTimed:                "Tempa",
+	ZoomStrip:                "Skribstrio",
+	ZoomManual:               "Mana",
+	ZoomStripHint:            "Skribu ĝis la dekstra strio, poste rekomencu maldekstre. Enigu per Enter.",
+	ZoomStripReady:           "Rekomencu en la maldekstra strio por antaŭeniri aŭ aldonu strekojn ĉi tie.",
 	ZoomBoxCommitLabel:       "Konfirmi (Enter)",
 	ZoomBoxClearLabel:        "Forviŝi",
 	ZoomBoxCloseLabel:        "Fermi (Esc)",

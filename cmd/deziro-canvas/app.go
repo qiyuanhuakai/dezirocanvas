@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the application version (overridden via -ldflags in release builds).
-var Version = "0.0.4"
+var Version = "0.0.5"
 
 // Default global shortcut accelerators for toggling Pass-through <-> Draw Mode.
 var DefaultGlobalShortcuts = []string{
@@ -74,6 +74,7 @@ type AppController struct {
 	host     overlayHost
 	doc      *ink.Document
 	touchpad touchpadDevice
+	mouse    ink.RelativeMouse
 
 	themeMgr     *uipkg.ThemeManager
 	toolbarState *uipkg.ToolbarState
@@ -172,6 +173,7 @@ func NewAppController(host overlayHost) *AppController {
 		PrecisionScale:    toolbarState.PrecisionScale.Peek(),
 		BeautifyEnabled:   &beautifyEnabled,
 		PredictionEnabled: &predictionEnabled,
+		ContinuousMode:    toolbarState.ContinuousMode.Peek(),
 		LigatureMode:      toolbarState.LigatureMode.Peek(),
 		ShapeSnapping:     toolbarState.ShapeSnapping.Peek(),
 		ZoomScale:         toolbarState.ZoomScale.Peek(),
@@ -247,6 +249,9 @@ func NewAppController(host overlayHost) *AppController {
 		OnPredictionChange: func(enabled bool) {
 			a.canvasCtrl.SetPredictionEnabled(enabled)
 		},
+		OnRawMouseChange:   a.applyRawMouse,
+		OnContinuousChange: a.SetContinuousMode,
+		OnSpringChange:     a.canvasCtrl.SetSpringEnabled,
 		OnLigatureModeChange: func(enabled bool) {
 			a.canvasCtrl.SetLigatureMode(enabled)
 		},
@@ -430,9 +435,6 @@ func (a *AppController) SetMode(mode ink.ToolMode) {
 	if mode == ink.ToolPassThrough {
 		a.toolbarState.SettingsOpen.Set(false)
 		a.toolbarState.PaletteOpen.Set(false)
-		if a.canvasCtrl.ZoomBoxOpen() {
-			a.canvasCtrl.ToggleZoomBox()
-		}
 		a.canvasCtrl.CancelTouchpad()
 		a.canvasCtrl.HandleFocusLost()
 		a.syncTouchpadCaptureState()
@@ -631,6 +633,19 @@ func (a *AppController) ToggleZoomBox() {
 	}
 }
 
+// SetContinuousMode activates the pen and keeps the toolbar and both
+// writing surfaces in sync. Disabling it leaves ordinary pen input intact.
+func (a *AppController) SetContinuousMode(enabled bool) {
+	if enabled && a.toolbarState.Mode.Peek() != ink.ToolPen {
+		a.SetMode(ink.ToolPen)
+	}
+	a.toolbarState.ContinuousMode.Set(enabled)
+	a.canvasCtrl.SetContinuousMode(enabled)
+	if !a.toolbarState.SettingsOpen.Peek() {
+		a.focusRoot()
+	}
+}
+
 // SetLocale switches the shared UI language across Toolbar, Settings, and ZoomBox.
 func (a *AppController) SetLocale(locale i18n.Locale) {
 	norm := i18n.ParseLocale(string(locale))
@@ -721,6 +736,20 @@ func (a *AppController) Minimize() {
 	if a.host != nil {
 		a.host.Hide()
 	}
+}
+
+func (a *AppController) attachMouse(source ink.RelativeMouse) {
+	a.mouse = source
+	a.toolbarState.RawMouseAvailable.Set(source != nil)
+	a.applyRawMouse(a.toolbarState.RawMouseEnabled.Peek(), a.toolbarState.MouseGain.Peek())
+}
+
+func (a *AppController) applyRawMouse(enabled bool, gain float64) {
+	source := a.mouse
+	if !enabled {
+		source = nil
+	}
+	a.canvasCtrl.SetRelativeMouse(source, gain)
 }
 
 // AttachTouchpad connects and starts a Precision Touchpad HID reader, syncing
@@ -961,6 +990,18 @@ func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
 			a.ToggleZoomBox()
 			return true
 		}
+	}
+
+	if key == ui.KeyR && mods == 0 && !e.Repeat &&
+		!a.toolbarState.SettingsOpen.Peek() && !a.toolbarState.PaletteOpen.Peek() {
+		return a.canvasCtrl.ToggleStraightening()
+	}
+
+	if key == ui.KeyC && mods == 0 && !e.Repeat &&
+		a.toolbarState.Mode.Peek() != ink.ToolPassThrough &&
+		!a.toolbarState.SettingsOpen.Peek() && !a.toolbarState.PaletteOpen.Peek() {
+		a.SetContinuousMode(a.toolbarState.Mode.Peek() != ink.ToolPen || !a.toolbarState.ContinuousMode.Peek())
+		return true
 	}
 
 	// B toggles Whiteboard / Transparent backdrop when in Draw Mode.

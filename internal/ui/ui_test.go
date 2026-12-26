@@ -593,15 +593,15 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 			smoothChanges = append(smoothChanges, s)
 			smoothConfigs = append(smoothConfigs, cfg)
 		},
-		OnSniperSlowdownChange: func(v bool) { sniperVals = append(sniperVals, v) },
-		OnPrecisionScaleChange: func(sc float64) { precisionScales = append(precisionScales, sc) },
-		OnBeautifyChange:       func(v bool) { beautifyVals = append(beautifyVals, v) },
-		OnPredictionChange:     func(v bool) { predictionVals = append(predictionVals, v) },
-		OnLigatureModeChange:   func(v bool) { ligatureVals = append(ligatureVals, v) },
-		OnZoomScaleChange:      func(sc float64) { zoomScaleChanges = append(zoomScaleChanges, sc) },
-		OnZoomDwellChange:     func(d time.Duration) { zoomDwellChanges = append(zoomDwellChanges, d) },
-		OnHoldToDrawChange:    func(v bool) { holdToDrawVals = append(holdToDrawVals, v) },
-		OnHoldKeyChange:       func(k ink.HoldKey) { holdKeyVals = append(holdKeyVals, k) },
+		OnSniperSlowdownChange:        func(v bool) { sniperVals = append(sniperVals, v) },
+		OnPrecisionScaleChange:        func(sc float64) { precisionScales = append(precisionScales, sc) },
+		OnBeautifyChange:              func(v bool) { beautifyVals = append(beautifyVals, v) },
+		OnPredictionChange:            func(v bool) { predictionVals = append(predictionVals, v) },
+		OnLigatureModeChange:          func(v bool) { ligatureVals = append(ligatureVals, v) },
+		OnZoomScaleChange:             func(sc float64) { zoomScaleChanges = append(zoomScaleChanges, sc) },
+		OnZoomDwellChange:             func(d time.Duration) { zoomDwellChanges = append(zoomDwellChanges, d) },
+		OnHoldToDrawChange:            func(v bool) { holdToDrawVals = append(holdToDrawVals, v) },
+		OnHoldKeyChange:               func(k ink.HoldKey) { holdKeyVals = append(holdKeyVals, k) },
 		OnShapeSnappingChange:         func(v bool) { snapVals = append(snapVals, v) },
 		OnHandwriteFontSizeChange:     func(sz float64) { fontSizeChanges = append(fontSizeChanges, sz) },
 		OnTextStyleChange:             func(s string) { textStyleVals = append(textStyleVals, s) },
@@ -612,11 +612,11 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		OnSurfaceChange:               func(s SurfaceTheme) { surfaceChanges = append(surfaceChanges, s) },
 		OnWhiteboardModeChange:        func(v bool) { whiteboardVals = append(whiteboardVals, v) },
 		OnToggleZoomBox:               func() { zoomToggles++ },
-		OnUndo:                func() { undoClicks++ },
-		OnRedo:                func() { redoClicks++ },
-		OnClear:               func() { clearClicks++ },
-		OnMinimize:            func() { minimizeClicks++ },
-		OnQuit:                func() { quitClicks++ },
+		OnUndo:                        func() { undoClicks++ },
+		OnRedo:                        func() { redoClicks++ },
+		OnClear:                       func() { clearClicks++ },
+		OnMinimize:                    func() { minimizeClicks++ },
+		OnQuit:                        func() { quitClicks++ },
 	}
 
 	view := mygoui.NewTester(func() {
@@ -857,6 +857,15 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 		t.Fatalf("LigatureMode = %v (cb=%v), want true", st.LigatureMode.Peek(), ligatureVals)
 	}
 
+	// Dwell snapping must not compete with either pen segmentation mode.
+	_ = clickSettings("Dwell Shape Snapping")
+	if st.ShapeSnapping.Peek() || len(snapVals) != 0 {
+		t.Fatal("snap enabled during cursive input")
+	}
+	if err := clickSettings("Cursive Ligature"); err != nil || st.LigatureMode.Peek() {
+		t.Fatalf("turn off ligature: %v", err)
+	}
+
 	if err := focusSettings("Zoom Box Scale Slider"); err != nil {
 		t.Fatalf("Focus(Zoom Box Scale Slider): %v", err)
 	}
@@ -891,8 +900,8 @@ func TestToolbarSettingsRGBAndI18nHeadlessInteraction(t *testing.T) {
 	if err := clickSettings("Dwell Shape Snapping"); err != nil {
 		t.Fatalf("Click(Dwell Shape Snapping): %v", err)
 	}
-	if st.ShapeSnapping.Peek() || len(snapVals) != 1 || snapVals[0] {
-		t.Fatalf("ShapeSnapping = %v (cb=%v), want false", st.ShapeSnapping.Peek(), snapVals)
+	if !st.ShapeSnapping.Peek() || len(snapVals) != 1 || !snapVals[0] {
+		t.Fatalf("ShapeSnapping = %v (cb=%v), want true", st.ShapeSnapping.Peek(), snapVals)
 	}
 
 	// Handwrite Size slider ([16..72] px) & Precision Touchpad Tablet controls.

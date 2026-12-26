@@ -29,6 +29,33 @@ func ClampThinning(v float64) float64 {
 type RawPoint struct {
 	X, Y float64
 	T    time.Time
+	// Pressure is the normalized virtual pressure measured at capture.
+	// Zero denotes an unmeasured sample (e.g. imported geometry).
+	Pressure float64
+}
+
+// StrokeInput retains the device samples separately from the exact virtual
+// targets and the final rendered centerline. Down/up times are independent of
+// move delivery: a keyboard press can precede the first pointer coordinate.
+type StrokeInput struct {
+	RawPoints    []RawPoint   // original view-local coordinates, never transformed
+	MouseDeltas  []MouseDelta // device reports when raw mouse input is in use
+	MouseGain    float64      // view DIPs per raw count, zero for pointer input
+	Targets      []RawPoint   // unfiltered positions in document DIPs, with pressure
+	DownAt, UpAt time.Time
+	Scale        float64 // view DIPs per document DIP at pen down
+	Gain         float64 // virtual movement per pointer DIP, latched at pen down
+}
+
+func (in *StrokeInput) Clone() *StrokeInput {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.RawPoints = append([]RawPoint(nil), in.RawPoints...)
+	out.MouseDeltas = append([]MouseDelta(nil), in.MouseDeltas...)
+	out.Targets = append([]RawPoint(nil), in.Targets...)
+	return &out
 }
 
 // Vec2 returns the spatial coordinates as a Vec2.
@@ -327,14 +354,22 @@ func FromARGB(argb uint32) uint32 {
 type StrokeStyle struct {
 	// Color is packed as 0xRRGGBBAA (see RGBA / UnpackRGBA).
 	Color uint32
+	// ViewScale is set only by the compatibility API for constructing
+	// strokes from already-magnified coordinates. Normal input stays in
+	// document units and leaves this field zero.
+	ViewScale float64
 	// BaseWidth is the nominal stroke diameter in logical pixels.
 	BaseWidth float64
 	// Thinning controls velocity-to-width sensitivity in [MinThinning, MaxThinning] ([0.0, 0.8]).
 	// 0 produces uniform width; higher values make fast strokes thinner and
 	// slow/dwell strokes thicker.
 	Thinning float64
-	// Smoothing controls One Euro Filter strength in [0, 1].
+	// Smoothing controls bounded centerline correction. Zero is exact.
 	Smoothing float64
+	// SpringEnabled opts into bounded spring motion instead of local smoothing.
+	SpringEnabled bool
+	// BeautifyEnabled preserves the release-time choice across gap edits.
+	BeautifyEnabled bool
 	// StartTaper is the distance in logical pixels over which the stroke ramps up at start.
 	StartTaper float64
 	// EndTaper is the distance in logical pixels over which the stroke tapers to a tip at end.
@@ -349,6 +384,9 @@ type StrokeStyle struct {
 	// inter-stroke jumps into translucent silk-thread ligatures without breaking
 	// the stroke. Default is false.
 	LigatureEnabled bool
+	// Continuous separates transfers during a single press. It takes
+	// precedence over the older purely kinematic ligature effect.
+	Continuous bool
 }
 
 // DefaultPenStyle returns a balanced, crisp calligraphic pen preset for presentation writing.
@@ -440,14 +478,14 @@ func (k ShapeKind) String() string {
 // SnappedShape holds canonical geometry for a stroke snapped via dwell recognition.
 type SnappedShape struct {
 	Kind       ShapeKind
-	Start, End Vec2       // endpoints for ShapeLine / ShapeArrow
-	Center     Vec2       // center for ShapeEllipse / ShapeRect
-	RadiusX    float64    // horizontal semi-axis for ShapeEllipse
-	RadiusY    float64    // vertical semi-axis for ShapeEllipse
-	Rect       Rect       // axis-aligned frame for ShapeRect / bounding box
-	Vertices   []Vec2     // canonical polyline/polygon control vertices
-	ArrowHead  [3]Vec2    // [leftBarb, tip, rightBarb] for ShapeArrow
-	Confidence float64    // recognition quality score in [0, 1]
+	Start, End Vec2    // endpoints for ShapeLine / ShapeArrow
+	Center     Vec2    // center for ShapeEllipse / ShapeRect
+	RadiusX    float64 // horizontal semi-axis for ShapeEllipse
+	RadiusY    float64 // vertical semi-axis for ShapeEllipse
+	Rect       Rect    // axis-aligned frame for ShapeRect / bounding box
+	Vertices   []Vec2  // canonical polyline/polygon control vertices
+	ArrowHead  [3]Vec2 // [leftBarb, tip, rightBarb] for ShapeArrow
+	Confidence float64 // recognition quality score in [0, 1]
 }
 
 // Clone returns a deep copy of the SnappedShape.
@@ -495,10 +533,13 @@ type StrokeSegment struct {
 // GPU baking and whole-stroke eraser hit-testing.
 type Stroke struct {
 	ID           uint64
-	Points       []RawPoint
+	Input        *StrokeInput // nil for constructed geometry and typed text
+	Points       []RawPoint   // centerline, unfiltered when indexing continuous writing runs
 	Style        StrokeStyle
 	Outline      [][2]float64
 	Contours     [][][2]float64  // optional multi-subpath contours (e.g. hollow snapped shapes, handwritten text glyphs)
+	Straightened bool            // user-requested, reversible near-axis correction
+	Transfers    []Transfer      // reversible candidate pen lifts within a continuous gesture
 	SubStrokes   []StrokeSegment // optional variable-alpha polygon slices (e.g. cursive silk-thread ligatures)
 	Bounds       Rect
 	CreatedAt    time.Time
@@ -592,6 +633,8 @@ func (s *Stroke) Clone() *Stroke {
 		return nil
 	}
 	cp := *s
+	cp.Input = s.Input.Clone()
+	cp.Transfers = append([]Transfer(nil), s.Transfers...)
 	if len(s.Points) > 0 {
 		cp.Points = make([]RawPoint, len(s.Points))
 		copy(cp.Points, s.Points)
@@ -627,106 +670,58 @@ func (s *Stroke) Clone() *Stroke {
 	return &cp
 }
 
-// Transform returns a new stroke scaled by (scaleX, scaleY) and translated by
-// (offsetX, offsetY). Stroke width and taper lengths scale by the average of
-// |scaleX| and |scaleY|, and outlines/bounds are regenerated cleanly.
-// This is designed for Zoom Box (1/2.5 scaling) and DPI coordinate mapping.
+// Transform projects already resolved geometry. Rebuilding from transformed
+// points would reinterpret velocity, taper, corner and transition thresholds.
 func (s *Stroke) Transform(scaleX, scaleY, offsetX, offsetY float64) *Stroke {
 	if s == nil {
 		return nil
 	}
-	avgScale := (math.Abs(scaleX) + math.Abs(scaleY)) * 0.5
-	if avgScale <= 0 {
-		avgScale = 1
-	}
-
-	style := s.Style
-	style.BaseWidth *= avgScale
-	style.StartTaper *= avgScale
-	style.EndTaper *= avgScale
-
-	if s.Style.Mode == ToolText || s.Text != nil {
-		contours := make([][][2]float64, len(s.Contours))
-		bounds := EmptyRect()
-		for i, c := range s.Contours {
-			cc := make([][2]float64, len(c))
-			for j, pt := range c {
-				nx := pt[0]*scaleX + offsetX
-				ny := pt[1]*scaleY + offsetY
-				cc[j] = [2]float64{nx, ny}
-				bounds = bounds.IncludePoint(nx, ny)
+	out := s.Clone()
+	avg := (math.Abs(scaleX) + math.Abs(scaleY)) * 0.5
+	if avg > 0 {
+		out.Style.BaseWidth *= avg
+		out.Style.StartTaper *= avg
+		out.Style.EndTaper *= avg
+		if out.Style.ViewScale > 0 {
+			out.Style.ViewScale *= avg
+			if math.Abs(out.Style.ViewScale-1) < 1e-9 {
+				out.Style.ViewScale = 0
 			}
-			contours[i] = cc
-		}
-		meta := s.Text.Clone()
-		if meta != nil {
-			meta.AnchorX = meta.AnchorX*scaleX + offsetX
-			meta.AnchorY = meta.AnchorY*scaleY + offsetY
-			meta.FontSize *= avgScale
-		}
-		out := BuildTextStroke(contours, bounds, style, meta)
-		out.ID = s.ID
-		out.CreatedAt = s.CreatedAt
-		out.FinishedAt = s.FinishedAt
-		return out
-	}
-
-	pts := make([]RawPoint, len(s.Points))
-	for i, p := range s.Points {
-		pts[i] = RawPoint{
-			X: p.X*scaleX + offsetX,
-			Y: p.Y*scaleY + offsetY,
-			T: p.T,
 		}
 	}
-
-	var snapped *SnappedShape
+	project := func(x, y float64) (float64, float64) {
+		return x*scaleX + offsetX, y*scaleY + offsetY
+	}
+	projectPoints := func(pts []RawPoint) {
+		for i, p := range pts {
+			pts[i].X, pts[i].Y = project(p.X, p.Y)
+		}
+	}
+	projectPoly := func(poly [][2]float64) {
+		for i, p := range poly {
+			poly[i][0], poly[i][1] = project(p[0], p[1])
+		}
+	}
+	projectPoints(out.Points)
+	if out.Input != nil {
+		projectPoints(out.Input.Targets)
+	}
+	projectPoly(out.Outline)
+	for _, c := range out.Contours {
+		projectPoly(c)
+	}
+	for _, seg := range out.SubStrokes {
+		projectPoly(seg.Outline)
+	}
+	if out.Text != nil {
+		out.Text.AnchorX, out.Text.AnchorY = project(out.Text.AnchorX, out.Text.AnchorY)
+		out.Text.FontSize *= avg
+	}
 	if s.SnappedShape != nil {
-		snapped = transformShape(s.SnappedShape, scaleX, scaleY, offsetX, offsetY)
+		out.SnappedShape = transformShape(s.SnappedShape, scaleX, scaleY, offsetX, offsetY)
 	}
-
-	// Preserve pre-classified variable-alpha ligature SubStrokes across coordinate
-	// transforms (e.g. ZoomBox 1/2.5 downscaling) by transforming Outline and
-	// SubStrokes geometry directly instead of re-running speed/length thresholds
-	// on downscaled coordinates.
-	if snapped == nil && len(s.SubStrokes) > 0 {
-		out := &Stroke{
-			ID:         s.ID,
-			Points:     pts,
-			Style:      style,
-			Bounds:     EmptyRect(),
-			CreatedAt:  s.CreatedAt,
-			FinishedAt: s.FinishedAt,
-		}
-		if len(s.Outline) > 0 {
-			out.Outline = transformPolygon(s.Outline, scaleX, scaleY, offsetX, offsetY)
-		}
-		out.SubStrokes = make([]StrokeSegment, len(s.SubStrokes))
-		for i, seg := range s.SubStrokes {
-			out.SubStrokes[i] = StrokeSegment{
-				Outline:    transformPolygon(seg.Outline, scaleX, scaleY, offsetX, offsetY),
-				AlphaScale: seg.AlphaScale,
-			}
-		}
-		ensureStrokeBounds(out)
-		return out
-	}
-
-	out := BuildStroke(pts, style, snapped)
-	out.ID = s.ID
-	out.CreatedAt = s.CreatedAt
-	out.FinishedAt = s.FinishedAt
-	return out
-}
-
-func transformPolygon(poly [][2]float64, sx, sy, ox, oy float64) [][2]float64 {
-	if len(poly) == 0 {
-		return nil
-	}
-	out := make([][2]float64, len(poly))
-	for i, pt := range poly {
-		out[i] = [2]float64{pt[0]*sx + ox, pt[1]*sy + oy}
-	}
+	out.Bounds = EmptyRect()
+	ensureStrokeBounds(out)
 	return out
 }
 

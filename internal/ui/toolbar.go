@@ -94,26 +94,31 @@ func localizedModeLabel(loc i18n.Locale, mode ink.ToolMode) string {
 // ToolbarState holds all reactive MyGo signals shared between the floating
 // toolbar, settings popover, color/RGB picker, canvas controller, and main window.
 type ToolbarState struct {
-	Locale              *mygoui.Signal[i18n.Locale]
-	Surface             *mygoui.Signal[SurfaceTheme]
-	Mode                *mygoui.Signal[ink.ToolMode]
-	LastDrawMode        *mygoui.Signal[ink.ToolMode]
-	Color               *mygoui.Signal[uint32]
-	ColorR              *mygoui.Signal[float64]
-	ColorG              *mygoui.Signal[float64]
-	ColorB              *mygoui.Signal[float64]
-	StrokeWidth         *mygoui.Signal[float64]
-	Thinning            *mygoui.Signal[float64]
-	Smoothing           *mygoui.Signal[float64]
-	SniperSlowdown      *mygoui.Signal[bool]
-	PrecisionScale      *mygoui.Signal[float64]
-	BeautifyEnabled     *mygoui.Signal[bool]
-	PredictionEnabled   *mygoui.Signal[bool]
-	LigatureMode        *mygoui.Signal[bool]
-	ZoomScale           *mygoui.Signal[float64]
-	ZoomDwellMs         *mygoui.Signal[float64]
-	HoldToDraw          *mygoui.Signal[bool]
-	HoldKey             *mygoui.Signal[ink.HoldKey]
+	Locale                *mygoui.Signal[i18n.Locale]
+	Surface               *mygoui.Signal[SurfaceTheme]
+	Mode                  *mygoui.Signal[ink.ToolMode]
+	LastDrawMode          *mygoui.Signal[ink.ToolMode]
+	Color                 *mygoui.Signal[uint32]
+	ColorR                *mygoui.Signal[float64]
+	ColorG                *mygoui.Signal[float64]
+	ColorB                *mygoui.Signal[float64]
+	StrokeWidth           *mygoui.Signal[float64]
+	Thinning              *mygoui.Signal[float64]
+	Smoothing             *mygoui.Signal[float64]
+	SniperSlowdown        *mygoui.Signal[bool]
+	PrecisionScale        *mygoui.Signal[float64]
+	BeautifyEnabled       *mygoui.Signal[bool]
+	PredictionEnabled     *mygoui.Signal[bool]
+	RawMouseAvailable     *mygoui.Signal[bool]
+	RawMouseEnabled       *mygoui.Signal[bool]
+	MouseGain             *mygoui.Signal[float64]
+	SpringEnabled         *mygoui.Signal[bool]
+	ContinuousMode        *mygoui.Signal[bool]
+	LigatureMode          *mygoui.Signal[bool]
+	ZoomScale             *mygoui.Signal[float64]
+	ZoomDwellMs           *mygoui.Signal[float64]
+	HoldToDraw            *mygoui.Signal[bool]
+	HoldKey               *mygoui.Signal[ink.HoldKey]
 	ShapeSnapping         *mygoui.Signal[bool]
 	AutoDimWhileDrawing   *mygoui.Signal[bool]
 	HandwriteFontSize     *mygoui.Signal[float64]
@@ -127,10 +132,10 @@ type ToolbarState struct {
 	Hovered        *mygoui.Signal[bool]
 	WhiteboardMode *mygoui.Signal[bool]
 	ZoomBoxOpen    *mygoui.Signal[bool]
-	SettingsOpen *mygoui.Signal[bool]
-	PaletteOpen  *mygoui.Signal[bool]
-	CanUndo      *mygoui.Signal[bool]
-	CanRedo      *mygoui.Signal[bool]
+	SettingsOpen   *mygoui.Signal[bool]
+	PaletteOpen    *mygoui.Signal[bool]
+	CanUndo        *mygoui.Signal[bool]
+	CanRedo        *mygoui.Signal[bool]
 
 	ToolbarOffset *mygoui.Signal[mygoui.Point]
 	DockedEdge    *mygoui.Signal[DockEdge]
@@ -145,27 +150,32 @@ func NewToolbarState() *ToolbarState {
 	defColor := DefaultInkColor()
 	r, g, b, _ := UnpackRGBA(defColor)
 	return &ToolbarState{
-		Locale:              mygoui.NewSignal(i18n.DefaultLocale),
-		Surface:             mygoui.NewSignal(DefaultSurfaceTheme),
-		Mode:                mygoui.NewSignal(ink.ToolPen),
-		LastDrawMode:        mygoui.NewSignal(ink.ToolPen),
-		Color:               mygoui.NewSignal(defColor),
-		ColorR:              mygoui.NewSignal(float64(r)),
-		ColorG:              mygoui.NewSignal(float64(g)),
-		ColorB:              mygoui.NewSignal(float64(b)),
-		StrokeWidth:         mygoui.NewSignal(DefaultStrokeWidth),
-		Thinning:            mygoui.NewSignal(DefaultThinning),
-		Smoothing:           mygoui.NewSignal(DefaultSmoothing),
-		SniperSlowdown:      mygoui.NewSignal(true),
-		PrecisionScale:      mygoui.NewSignal(DefaultPrecisionScale),
-		BeautifyEnabled:     mygoui.NewSignal(true),
-		PredictionEnabled:   mygoui.NewSignal(true),
-		LigatureMode:        mygoui.NewSignal(false),
-		ZoomScale:           mygoui.NewSignal(DefaultZoomScale),
-		ZoomDwellMs:         mygoui.NewSignal(DefaultZoomDwellMs),
-		HoldToDraw:          mygoui.NewSignal(true),
-		HoldKey:             mygoui.NewSignal(ink.HoldKeySpace),
-		ShapeSnapping:         mygoui.NewSignal(true),
+		Locale:                mygoui.NewSignal(i18n.DefaultLocale),
+		Surface:               mygoui.NewSignal(DefaultSurfaceTheme),
+		Mode:                  mygoui.NewSignal(ink.ToolPen),
+		LastDrawMode:          mygoui.NewSignal(ink.ToolPen),
+		Color:                 mygoui.NewSignal(defColor),
+		ColorR:                mygoui.NewSignal(float64(r)),
+		ColorG:                mygoui.NewSignal(float64(g)),
+		ColorB:                mygoui.NewSignal(float64(b)),
+		StrokeWidth:           mygoui.NewSignal(DefaultStrokeWidth),
+		Thinning:              mygoui.NewSignal(DefaultThinning),
+		Smoothing:             mygoui.NewSignal(DefaultSmoothing),
+		SniperSlowdown:        mygoui.NewSignal(true),
+		PrecisionScale:        mygoui.NewSignal(DefaultPrecisionScale),
+		BeautifyEnabled:       mygoui.NewSignal(true),
+		PredictionEnabled:     mygoui.NewSignal(true),
+		RawMouseAvailable:     mygoui.NewSignal(false),
+		RawMouseEnabled:       mygoui.NewSignal(false),
+		MouseGain:             mygoui.NewSignal(ink.DefaultMouseGain),
+		SpringEnabled:         mygoui.NewSignal(false),
+		ContinuousMode:        mygoui.NewSignal(false),
+		LigatureMode:          mygoui.NewSignal(false),
+		ZoomScale:             mygoui.NewSignal(DefaultZoomScale),
+		ZoomDwellMs:           mygoui.NewSignal(DefaultZoomDwellMs),
+		HoldToDraw:            mygoui.NewSignal(true),
+		HoldKey:               mygoui.NewSignal(ink.HoldKeySpace),
+		ShapeSnapping:         mygoui.NewSignal(false),
 		AutoDimWhileDrawing:   mygoui.NewSignal(true),
 		HandwriteFontSize:     mygoui.NewSignal(DefaultHandwriteFontSize),
 		TextStyle:             mygoui.NewSignal(string(handwrite.StyleHandwriting)),
@@ -173,16 +183,16 @@ func NewToolbarState() *ToolbarState {
 		TouchpadAvailable:     mygoui.NewSignal(false),
 		TouchpadTarget:        mygoui.NewSignal(TouchpadTargetZoomBox),
 		TouchpadSuppressMouse: mygoui.NewSignal(true),
-		IsDrawing:           mygoui.NewSignal(false),
-		Hovered:             mygoui.NewSignal(false),
-		WhiteboardMode:      mygoui.NewSignal(false),
-		ZoomBoxOpen:         mygoui.NewSignal(false),
-		SettingsOpen:        mygoui.NewSignal(false),
-		PaletteOpen:         mygoui.NewSignal(false),
-		CanUndo:             mygoui.NewSignal(false),
-		CanRedo:             mygoui.NewSignal(false),
-		ToolbarOffset:       mygoui.NewSignal(mygoui.Point{}),
-		DockedEdge:          mygoui.NewSignal(DockTop),
+		IsDrawing:             mygoui.NewSignal(false),
+		Hovered:               mygoui.NewSignal(false),
+		WhiteboardMode:        mygoui.NewSignal(false),
+		ZoomBoxOpen:           mygoui.NewSignal(false),
+		SettingsOpen:          mygoui.NewSignal(false),
+		PaletteOpen:           mygoui.NewSignal(false),
+		CanUndo:               mygoui.NewSignal(false),
+		CanRedo:               mygoui.NewSignal(false),
+		ToolbarOffset:         mygoui.NewSignal(mygoui.Point{}),
+		DockedEdge:            mygoui.NewSignal(DockTop),
 	}
 }
 
@@ -411,6 +421,9 @@ func (s *ToolbarState) StatusText() string {
 	if mode == ink.ToolText {
 		return str.StatusHandwriteText
 	}
+	if mode == ink.ToolPen && s.ContinuousMode.Get() {
+		return str.ContinuousLabel
+	}
 	base := localizedModeLabel(loc, mode)
 	if s.IsDrawing.Get() {
 		return str.FormatStatusInking(base)
@@ -520,21 +533,24 @@ func clampFloat32(v, lo, hi float32) float32 {
 // ToolbarCallbacks connects toolbar and settings interactions back to the
 // canvas controller and host application.
 type ToolbarCallbacks struct {
-	OnLocaleChange        func(locale i18n.Locale)
-	OnModeChange          func(mode ink.ToolMode)
-	OnColorChange         func(rgba uint32)
-	OnStrokeWidthChange    func(width float64)
-	OnThinningChange       func(thinning float64)
-	OnSmoothingChange      func(smoothing float64, cfg ink.OneEuroConfig)
-	OnSniperSlowdownChange func(enabled bool)
-	OnPrecisionScaleChange func(scale float64)
-	OnBeautifyChange       func(enabled bool)
-	OnPredictionChange     func(enabled bool)
-	OnLigatureModeChange   func(enabled bool)
-	OnZoomScaleChange      func(scale float64)
-	OnZoomDwellChange     func(dwell time.Duration)
-	OnHoldToDrawChange    func(enabled bool)
-	OnHoldKeyChange       func(key ink.HoldKey)
+	OnLocaleChange                func(locale i18n.Locale)
+	OnModeChange                  func(mode ink.ToolMode)
+	OnColorChange                 func(rgba uint32)
+	OnStrokeWidthChange           func(width float64)
+	OnThinningChange              func(thinning float64)
+	OnSmoothingChange             func(smoothing float64, cfg ink.OneEuroConfig)
+	OnSniperSlowdownChange        func(enabled bool)
+	OnPrecisionScaleChange        func(scale float64)
+	OnBeautifyChange              func(enabled bool)
+	OnPredictionChange            func(enabled bool)
+	OnRawMouseChange              func(enabled bool, gain float64)
+	OnSpringChange                func(enabled bool)
+	OnContinuousChange            func(enabled bool)
+	OnLigatureModeChange          func(enabled bool)
+	OnZoomScaleChange             func(scale float64)
+	OnZoomDwellChange             func(dwell time.Duration)
+	OnHoldToDrawChange            func(enabled bool)
+	OnHoldKeyChange               func(key ink.HoldKey)
 	OnShapeSnappingChange         func(enabled bool)
 	OnHandwriteFontSizeChange     func(size float64)
 	OnTextStyleChange             func(style string)
@@ -545,12 +561,12 @@ type ToolbarCallbacks struct {
 	OnSurfaceChange               func(surface SurfaceTheme)
 	OnWhiteboardModeChange        func(enabled bool)
 	OnToggleZoomBox               func()
-	OnUndo                func()
-	OnRedo                func()
-	OnClear               func()
-	OnMinimize            func()
-	OnQuit                func()
-	OnDockChange          func(edge DockEdge, offset mygoui.Point)
+	OnUndo                        func()
+	OnRedo                        func()
+	OnClear                       func()
+	OnMinimize                    func()
+	OnQuit                        func()
+	OnDockChange                  func(edge DockEdge, offset mygoui.Point)
 	// OnBoundsChange fires on the UI thread whenever the floating toolbar
 	// capsule or an open Settings/Palette popover changes its window-space
 	// bounds (used in Pass-through Mode to keep win.SetInputRegion in sync).
@@ -665,7 +681,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 			style.PaddingTop(DefaultDockMargin),
 		)
 
-	const approxToolbarW float32 = 880
+	const approxToolbarW float32 = 914
 	const approxToolbarH float32 = 48
 
 	var capsule mygoui.Element
@@ -759,11 +775,14 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 
 			// 4. Auxiliary action buttons (Zoom Box, Whiteboard, Settings, Theme, Undo, Redo, Clear, Minimize, Quit).
 			tb.renderActionGroup(c)
-			tb.renderDivider(c)
 
-			// 5. Subtle deziro-ui status badge showing active mode & Hold-to-Draw key
-			// using the active recipe's authored StatusAppearance.
+			// Keep the pass-through and quit buttons on screen at high DPI.
+			// The active tool is still indicated on the buttons themselves.
 			mygoui.Dynamic(func() {
+				if c.Size().Get().Width < 1000 {
+					return
+				}
+				tb.renderDivider(c)
 				_ = tb.theme.DarkSignal().Get()
 				_ = tb.theme.SurfaceSignal().Get()
 				_ = tb.state.Locale.Get()
@@ -827,7 +846,12 @@ func (tb *Toolbar) renderToolbarIconButton(
 		Disabled(disabled).
 		FocusRing(true).
 		Style(
-			style.Width(ToolbarButtonSize),
+			style.Dynamic(func() style.Attr {
+				if c.Size().Get().Width < 700 {
+					return style.Width(26)
+				}
+				return style.Width(ToolbarButtonSize)
+			}),
 			style.Height(ToolbarButtonSize),
 			style.Align(style.Center),
 			style.Justify(style.Center),
@@ -904,9 +928,13 @@ func (tb *Toolbar) renderColorGroup(c *mygoui.Context) {
 		}).
 		Style(style.Align(style.Center), style.Gap(5)).
 		Children(func() {
-			for _, preset := range ColorPresets() {
-				tb.renderColorSwatch(c, preset, 26)
-			}
+			// The full palette remains accessible through the adjacent
+			// popover even when quick swatches do not fit.
+			mygoui.Show(func() bool { return c.Size().Get().Width >= 840 }, func() {
+				for _, preset := range ColorPresets() {
+					tb.renderColorSwatch(c, preset, 26)
+				}
+			})
 
 			// Expanded palette & custom RGB trigger (stable anchor so theme or
 			// locale changes never dismiss the open popover; exact same
@@ -1063,7 +1091,7 @@ func (tb *Toolbar) applyRGBFromSliders() {
 func (tb *Toolbar) renderColorSwatch(c *mygoui.Context, preset ColorPreset, size float32) {
 	selected := func() bool { return tb.state.Color.Get() == preset.RGBA }
 	btn := mygoui.ButtonBase().
-		Key("color-" + preset.ID).
+		Key("color-"+preset.ID).
 		Label(func() string {
 			return preset.LocalizedName(tb.state.Locale.Get())
 		}).
@@ -1119,6 +1147,21 @@ func (tb *Toolbar) renderActionGroup(c *mygoui.Context) {
 		}).
 		Style(style.Align(style.Center), style.Gap(4)).
 		Children(func() {
+			continuous := func() bool { return tb.state.Mode.Get() == ink.ToolPen && tb.state.ContinuousMode.Get() }
+			tb.renderToolbarIconButton(
+				c, "action-continuous", svgContinuous,
+				func() string { return i18n.For(tb.state.Locale.Get()).ContinuousLabel },
+				func() string { return i18n.For(tb.state.Locale.Get()).ContinuousTooltip },
+				continuous, false,
+				func() {
+					next := tb.state.Mode.Peek() != ink.ToolPen || !tb.state.ContinuousMode.Peek()
+					tb.state.ContinuousMode.Set(next)
+					if tb.cb.OnContinuousChange != nil {
+						tb.cb.OnContinuousChange(next)
+					}
+				},
+			).Role(mygoui.RoleToggleButton).Checked(continuous)
+
 			// Zoom Box toggle button (Tab).
 			tb.renderToolbarIconButton(
 				c,
@@ -1334,6 +1377,8 @@ var (
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>`))
 	svgPalette = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.12-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.96 6.01 17.46 2 12 2z"/></svg>`))
+	svgContinuous = mygoui.MustParseSVG([]byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 16C6 11 10 3 12 5C15 8 4 15 7 18C10 21 15 10 16 13S17 21 22 13"/></svg>`))
 	svgWhiteboard = mygoui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="M7 21l5-5 5 5"/></svg>`))
 )

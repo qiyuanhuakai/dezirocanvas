@@ -21,7 +21,7 @@ const (
 	DefaultBaseWidth = ink.DefaultPenWidth
 	// DefaultThinning is the default velocity-to-width sensitivity (matches ink.DefaultPenThinning).
 	DefaultThinning = ink.DefaultPenThinning
-	// DefaultSmoothing is the default One Euro Filter smoothing factor in [0, 1].
+	// DefaultSmoothing is the default centerline smoothing factor in [0, 1].
 	DefaultSmoothing = 0.5
 	// TouchpadMouseSuppressWindow is the duration after a Precision Touchpad HID sample
 	// during which relative OS mouse pointer events are ignored on the drawing surface
@@ -43,6 +43,7 @@ const (
 	BakeResize
 	BakeZoomCommit
 	BakeTextCommit
+	BakeCorrection
 )
 
 // String returns a readable label for the bake reason.
@@ -68,6 +69,8 @@ func (r BakeReason) String() string {
 		return "ZoomCommit"
 	case BakeTextCommit:
 		return "TextCommit"
+	case BakeCorrection:
+		return "Correction"
 	default:
 		return "Unknown"
 	}
@@ -87,12 +90,14 @@ type Config struct {
 	Smoothing         float64
 	HoldToDraw        bool
 	HoldKey           ink.HoldKey
-	MouseFallback     *bool // nil defaults to true
-	SniperSlowdown    *bool // nil defaults to true (software low-DPI slowdown during keyboard Hold-to-Draw)
+	MouseFallback     *bool   // nil defaults to true
+	SniperSlowdown    *bool   // nil defaults to true (software low-DPI slowdown during keyboard Hold-to-Draw)
 	PrecisionScale    float64 // <= 0 defaults to ink.DefaultPrecisionScale (0.50), clamped [0.35, 1.0]
-	BeautifyEnabled   *bool // nil defaults to true (<=1.5px post-stroke beautification on pen-up)
-	PredictionEnabled *bool // nil defaults to true (transient 1-frame 12ms Active Layer stroke prediction)
-	LigatureMode      bool  // opt-in Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动游丝")
+	BeautifyEnabled   *bool   // nil defaults to true (<=1.5px post-stroke beautification on pen-up)
+	PredictionEnabled *bool   // nil defaults to true (transient 1-frame 12ms Active Layer stroke prediction)
+	UniformPen        bool    // fixed-width control for matched handwriting trials
+	ContinuousMode    bool    // infer pen lifts within one press (pen only)
+	LigatureMode      bool    // opt-in Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动游丝")
 	ShapeSnapping     bool
 	SnapDwellDuration time.Duration // <= 0 defaults to ink.DefaultDwellDuration (450ms)
 	EraserRadius      float64       // <= 0 defaults to DefaultEraserRadius
@@ -151,7 +156,7 @@ type Config struct {
 }
 
 // Controller manages the dual-layer GPU rendering pipeline (Static Layer offscreen
-// ui.Canvas + Active Layer live ui.Box().Draw), input decoupling, 300ms dwell shape
+// ui.Canvas + Active Layer live ui.Box().Draw), input decoupling, 450ms dwell shape
 // snapping, 1.5s laser auto-fade, whole-stroke erasing, visual nib crosshair, and
 // the integrated 2.5x Local Zoom Box.
 type Controller struct {
@@ -164,13 +169,15 @@ type Controller struct {
 	// Tool & style settings.
 	mode              ink.ToolMode
 	color             uint32
+	uniformPen        bool
 	baseWidth         float64
 	thinning          float64
 	smoothing         float64
 	beautifyEnabled   bool
-	beautifyCfg       ink.BeautifyConfig
+	springEnabled     bool
 	predictionEnabled bool
 	predictionHorizon time.Duration
+	continuousMode    bool
 	ligatureMode      bool
 	shapeSnapping     bool
 	snapCfg           ink.SnapConfig
@@ -200,6 +207,8 @@ type Controller struct {
 	lastTouchpadTime          time.Time
 
 	// Live in-progress stroke state (Active Layer only; never touches Static Layer until pen-up).
+	previewPending   bool
+	predictedTip     bool
 	activeOutline    [][2]float64
 	activeSubStrokes []ink.StrokeSegment
 	activeContours   [][][2]float64
@@ -343,12 +352,7 @@ func NewController(cfg Config) *Controller {
 	surfaceSig := cfg.SurfaceTheme
 	if surfaceSig == nil {
 		surfaceSig = ui.NewSignal(SurfaceFlatWhiteID)
-	} else {
-		surfaceSig.Set(NormalizeSurfaceID(surfaceSig.Peek()))
 	}
-
-	beautifyCfg := ink.DefaultBeautifyConfig()
-	beautifyCfg.Enabled = beautifyEnabled
 
 	c := &Controller{
 		doc:                doc,
@@ -356,12 +360,13 @@ func NewController(cfg Config) *Controller {
 		mode:               cfg.Mode,
 		color:              color,
 		baseWidth:          baseWidth,
+		uniformPen:         cfg.UniformPen,
 		thinning:           thinning,
 		smoothing:          smoothing,
 		beautifyEnabled:    beautifyEnabled,
-		beautifyCfg:        beautifyCfg,
 		predictionEnabled:  predictionEnabled,
 		predictionHorizon:  ink.DefaultPredictionHorizon,
+		continuousMode:     cfg.ContinuousMode,
 		ligatureMode:       cfg.LigatureMode,
 		shapeSnapping:      cfg.ShapeSnapping,
 		snapCfg:            snapCfg,
@@ -404,12 +409,14 @@ func NewController(cfg Config) *Controller {
 		SurfaceTheme:      surfaceSig,
 		BeautifyEnabled:   &beautifyEnabled,
 		PredictionEnabled: &predictionEnabled,
+		ContinuousMode:    cfg.ContinuousMode,
 		LigatureMode:      cfg.LigatureMode,
 		InputConfig:       inputCfg,
 		StyleProvider:     c.zoomBaseStyle,
 		IsDark:            c.isDark,
 		OnCommit:          c.commitZoomStrokes,
 		OnStateChange:     c.handleZoomStateChange,
+		OnHistoryChange:   c.notifyHistoryChanged,
 		OnScaleChange:     c.handleZoomScaleChange,
 		OnDwellChange:     c.handleZoomDwellChange,
 		OnHoverPad:        c.setPointerInPad,
@@ -497,7 +504,7 @@ func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
 	var bakedStatic bool
 	var histChanged bool
 	if res.Action == ink.ActionStrokeEnd {
-		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
+		bakedStatic, histChanged = c.finalizeStrokeLocked(res, now)
 	} else {
 		c.clearActivePreviewLocked()
 	}
@@ -513,21 +520,24 @@ func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
 	if mode != ink.ToolText && c.IsTypingText() {
 		c.CancelTextInput()
 	}
+	if mode == ink.ToolPassThrough && c.zoom.Open() {
+		// Commit before hiding the pad. SetOpen(false) cancels capture,
+		// which would otherwise discard a partly written final character.
+		c.zoom.Commit(now)
+		c.SetZoomBoxOpen(false)
+	}
 	if mode == ink.ToolPassThrough || mode == ink.ToolText {
 		c.CancelTouchpad()
 	}
 	c.setModeSignal(mode)
 	c.setDrawModeSignal(mode != ink.ToolPassThrough)
 	c.zoom.SyncToolMode(mode)
-	if mode == ink.ToolPassThrough && c.zoom.Open() {
-		c.SetZoomBoxOpen(false)
-	}
 
 	if wasDrawing && onDraw != nil {
 		onDraw(false)
 	}
 	if histChanged && onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 	if onMode != nil {
 		onMode(mode)
@@ -644,14 +654,14 @@ func (c *Controller) SetSurfaceTheme(id string) {
 	c.requestRepaint(false, true)
 }
 
-// Smoothing returns the One Euro Filter smoothing factor in [0, 1].
+// Smoothing returns the centerline smoothing factor in [0, 1].
 func (c *Controller) Smoothing() float64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.smoothing
 }
 
-// SetSmoothing updates the One Euro Filter smoothing strength in [0, 1].
+// SetSmoothing updates the centerline smoothing strength in [0, 1].
 func (c *Controller) SetSmoothing(smoothing float64) {
 	smoothing = clampFloat(smoothing, 0, 1)
 	c.mu.Lock()
@@ -659,6 +669,55 @@ func (c *Controller) SetSmoothing(smoothing float64) {
 	c.input.SetSmoothing(smoothing)
 	c.mu.Unlock()
 	c.zoom.SetSmoothing(smoothing)
+}
+
+// SetRelativeMouse routes physical mouse reports to the active writing
+// surface. A nil source preserves ordinary pointer handling on all platforms.
+func (c *Controller) SetRelativeMouse(source ink.RelativeMouse, gain float64) {
+	c.mu.Lock()
+	c.input.SetRelativeMouse(source, gain)
+	c.mu.Unlock()
+	c.zoom.mu.Lock()
+	c.zoom.input.SetRelativeMouse(source, gain)
+	c.zoom.mu.Unlock()
+}
+
+func (c *Controller) setMouseClutch(down bool, at time.Time) bool {
+	c.mu.Lock()
+	main, moved := c.input.SetClutch(down, at)
+	if moved {
+		c.activeSnapped = nil
+		c.updateActivePreviewLocked()
+	}
+	snap := moved && c.canSnapLocked()
+	c.mu.Unlock()
+	if main {
+		if snap {
+			c.scheduleSnapTimer()
+		}
+		if moved {
+			c.requestRepaint(false, true)
+		}
+		return true
+	}
+	z := c.zoom
+	z.mu.Lock()
+	handled, moved := z.input.SetClutch(down, at)
+	if moved {
+		z.updateActiveStrokeLocked()
+	}
+	z.mu.Unlock()
+	if moved {
+		z.Repaint()
+	}
+	return handled
+}
+
+// SetSpringEnabled opts into the bounded spring effect on subsequent strokes.
+func (c *Controller) SetSpringEnabled(enabled bool) {
+	c.mu.Lock()
+	c.springEnabled = enabled
+	c.mu.Unlock()
 }
 
 // HoldToDraw reports whether keyboard Hold-to-Draw mode is enabled.
@@ -732,7 +791,6 @@ func (c *Controller) BeautifyEnabled() bool {
 func (c *Controller) SetBeautifyEnabled(enabled bool) {
 	c.mu.Lock()
 	c.beautifyEnabled = enabled
-	c.beautifyCfg.Enabled = enabled
 	c.mu.Unlock()
 	c.zoom.SetBeautifyEnabled(enabled)
 }
@@ -756,6 +814,24 @@ func (c *Controller) SetPredictionEnabled(enabled bool) {
 	c.requestRepaint(false, true)
 }
 
+// ContinuousMode applies only to pen strokes and is latched at pen down.
+func (c *Controller) ContinuousMode() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.continuousMode
+}
+
+func (c *Controller) SetContinuousMode(enabled bool) {
+	c.mu.Lock()
+	c.continuousMode = enabled
+	c.mu.Unlock()
+	c.zoom.SetContinuousMode(enabled)
+}
+
+func (c *Controller) canSnapLocked() bool {
+	return c.shapeSnapping && !c.activeStyle.LigatureEnabled && !c.activeStyle.Continuous && c.activeStyle.Mode.IsDrawingTool()
+}
+
 // LigatureMode reports whether Continuous Chinese Cursive Ligature Mode ("连写模式") is enabled.
 func (c *Controller) LigatureMode() bool {
 	c.mu.Lock()
@@ -775,7 +851,7 @@ func (c *Controller) SetLigatureMode(enabled bool) {
 		c.cancelSnapTimerLocked()
 	}
 	if c.input.IsDrawing() && c.activeStyle.Mode == ink.ToolPen {
-		c.activeStyle.LigatureEnabled = enabled
+		c.activeStyle.LigatureEnabled = enabled && !c.activeStyle.Continuous
 		if c.activeSnapped == nil {
 			c.updateActivePreviewLocked()
 		}
@@ -785,14 +861,14 @@ func (c *Controller) SetLigatureMode(enabled bool) {
 	c.requestRepaint(false, true)
 }
 
-// ShapeSnapping reports whether 300ms dwell shape snapping is enabled.
+// ShapeSnapping reports whether 450ms dwell shape snapping is enabled.
 func (c *Controller) ShapeSnapping() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.shapeSnapping
 }
 
-// SetShapeSnapping enables or disables 300ms dwell geometry snapping.
+// SetShapeSnapping enables or disables 450ms dwell geometry snapping.
 func (c *Controller) SetShapeSnapping(enabled bool) {
 	c.mu.Lock()
 	c.shapeSnapping = enabled
@@ -833,15 +909,21 @@ func (c *Controller) IsDrawing() bool {
 
 // CanUndo reports whether the document has strokes that can be undone.
 func (c *Controller) CanUndo() bool {
+	if local, undo, _ := c.zoom.history(); local {
+		return undo
+	}
 	return c.doc.CanUndo()
 }
 
 // CanRedo reports whether undone document edits can be redone.
 func (c *Controller) CanRedo() bool {
+	if local, _, redo := c.zoom.history(); local {
+		return redo
+	}
 	return c.doc.CanRedo()
 }
 
-// NibPosition returns the One-Euro-filtered cursor/nib position on the main canvas.
+// NibPosition returns the exact virtual nib position on the main canvas.
 func (c *Controller) NibPosition() (ink.Vec2, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -934,8 +1016,11 @@ func (c *Controller) SetDisplaySize(w, h int, scale float64) {
 	}
 }
 
-// Undo reverts the last persistent document operation and triggers a Static Layer rebake.
+// Undo edits the open pad batch first, then the committed document.
 func (c *Controller) Undo() bool {
+	if local, changed := c.zoom.stepHistory(false); local {
+		return changed
+	}
 	if !c.doc.Undo() {
 		return false
 	}
@@ -944,8 +1029,11 @@ func (c *Controller) Undo() bool {
 	return true
 }
 
-// Redo reapplies the last undone document operation and triggers a Static Layer rebake.
+// Redo reapplies the last undone edit in the current surface.
 func (c *Controller) Redo() bool {
+	if local, changed := c.zoom.stepHistory(true); local {
+		return changed
+	}
 	if !c.doc.Redo() {
 		return false
 	}
@@ -1032,7 +1120,7 @@ func (c *Controller) HandleFocusLost() {
 	c.touchpadFilter.Reset()
 	var bakedStatic, histChanged bool
 	if res.Action == ink.ActionStrokeEnd {
-		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
+		bakedStatic, histChanged = c.finalizeStrokeLocked(res, now)
 	} else {
 		c.clearActivePreviewLocked()
 	}
@@ -1046,7 +1134,7 @@ func (c *Controller) HandleFocusLost() {
 		onDraw(false)
 	}
 	if histChanged && onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 	c.requestRepaint(bakedStatic, true)
 }
@@ -1076,6 +1164,14 @@ func (c *Controller) HandleKeyDownAt(key ui.Key, repeat bool, now time.Time) boo
 	// Never hijack keyboard events while the inline handwritten quick-type box is open
 	// so Windows Chinese IME composition and text editing work cleanly.
 	if c.IsTypingText() {
+		return false
+	}
+
+	if key == ui.KeyX {
+		return c.setMouseClutch(true, now)
+	}
+
+	if mapHoldKeyName(key) != "" && c.TouchpadActive() {
 		return false
 	}
 
@@ -1130,7 +1226,7 @@ func (c *Controller) HandleKeyDownAt(key ui.Key, repeat bool, now time.Time) boo
 		onDraw(isNowDrawing)
 	}
 	if histChanged && onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 	c.requestRepaint(bakedStatic, true)
 	return true
@@ -1144,6 +1240,9 @@ func (c *Controller) HandleKeyUpAt(key ui.Key, now time.Time) bool {
 	}
 	if c.IsTypingText() {
 		return false
+	}
+	if key == ui.KeyX {
+		return c.setMouseClutch(false, now)
 	}
 	keyName := mapHoldKeyName(key)
 	if keyName == "" {
@@ -1178,15 +1277,46 @@ func (c *Controller) HandleKeyUpAt(key ui.Key, now time.Time) bool {
 		onDraw(isNowDrawing)
 	}
 	if histChanged && onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 	c.requestRepaint(bakedStatic, true)
+	return true
+}
+
+// ToggleStraightening applies or restores a slight near-axis correction
+// to the last pen gesture. An open batch owns edits until commit.
+func (c *Controller) ToggleStraightening() bool {
+	if c.IsDrawing() || c.zoom.IsDrawing() || c.Mode() != ink.ToolPen {
+		return false
+	}
+	if local, _, _ := c.zoom.history(); local {
+		return c.zoom.editPending(ink.ToggleStraightening)
+	}
+	if !c.doc.ToggleStraightening() {
+		return false
+	}
+	c.MarkStaticDirty(BakeCorrection)
+	c.notifyHistoryChanged()
+	return true
+}
+
+// ToggleTransferAt corrects a connection with Shift+click.
+func (c *Controller) ToggleTransferAt(x, y float64) bool {
+	if !c.doc.ToggleTransferAt(ink.Vec2{X: x, Y: y}, 6) {
+		return false
+	}
+	c.MarkStaticDirty(BakeCorrection)
+	c.notifyHistoryChanged()
 	return true
 }
 
 // HandlePointerAt processes a main-canvas pointer event at an explicit timestamp.
 // This pure entry point powers both live MyGo pointer events and headless tests.
 func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, button int, now time.Time) {
+	c.handlePointer(kind, x, y, button, now, true)
+}
+
+func (c *Controller) handlePointer(kind ui.PointerEventKind, x, y float64, button int, now time.Time, mouse bool) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -1245,17 +1375,17 @@ func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, but
 		if button == 0 {
 			// Ensure cursor position is seeded at exact press coordinate before engaging.
 			_ = c.input.OnPointerMove(x, y, now)
-			res := c.input.OnMouseDown(now)
+			res := c.input.OnPointerDown(now, mouse)
 			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
 		}
 
 	case ui.PointerRelease:
 		if button == 0 {
 			moveRes := c.input.OnPointerMove(x, y, now)
-			if moveRes.Action == ink.ActionStrokeUpdate {
-				c.updateActivePreviewLocked()
-			}
 			res := c.input.OnMouseUp(now)
+			if res.Action == ink.ActionNone && moveRes.Action == ink.ActionStrokeUpdate {
+				res = moveRes
+			}
 			warpRes = res
 			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
 		}
@@ -1278,7 +1408,7 @@ func (c *Controller) HandlePointerAt(kind ui.PointerEventKind, x, y float64, but
 		onDraw(isNowDrawing)
 	}
 	if histChanged && onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 	c.requestRepaint(bakedStatic, true)
 }
@@ -1305,9 +1435,15 @@ func (c *Controller) HandleTouchpadSample(sample touchpad.Sample, info touchpad.
 	mode := c.mode
 	lw, lh := c.logicalW, c.logicalH
 	wasActive := c.touchpadActive
+	held := c.input.IsPenDown()
 	lockedTarget := c.touchpadStrokeTarget
-	c.lastTouchpadTime = ts
 	c.mu.Unlock()
+
+	// A new contact cannot replace a held mouse/keyboard gesture. Ignored
+	// contacts must not suppress its eventual button-up or steal its gain.
+	if !wasActive && (action != touchpad.FilterDown || held || c.zoom.IsPenDown()) {
+		return
+	}
 
 	if mode == ink.ToolPassThrough || mode == ink.ToolText {
 		if wasActive {
@@ -1475,7 +1611,7 @@ func (c *Controller) handleMainTouchpadAction(action touchpad.FilterAction, x, y
 		c.input.SetSniperSlowdown(false)
 		// Align exact absolute canvas coordinates with zero residual hover offset.
 		c.input.OnCursorWarped(x, y)
-		res := c.input.OnMouseDown(now)
+		res := c.input.OnPointerDown(now, false)
 		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
 
 	case touchpad.FilterMove:
@@ -1484,10 +1620,10 @@ func (c *Controller) handleMainTouchpadAction(action touchpad.FilterAction, x, y
 
 	case touchpad.FilterUp:
 		moveRes := c.input.OnPointerMove(x, y, now)
-		if moveRes.Action == ink.ActionStrokeUpdate {
-			c.updateActivePreviewLocked()
-		}
 		res := c.input.OnMouseUp(now)
+		if res.Action == ink.ActionNone && moveRes.Action == ink.ActionStrokeUpdate {
+			res = moveRes
+		}
 		c.restoreMainTouchpadConfigLocked()
 		bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
 
@@ -1511,7 +1647,7 @@ func (c *Controller) handleMainTouchpadAction(action touchpad.FilterAction, x, y
 		onDraw(isNowDrawing)
 	}
 	if histChanged && onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 	c.requestRepaint(bakedStatic, true)
 }
@@ -1525,7 +1661,7 @@ func (c *Controller) restoreMainTouchpadConfigLocked() {
 	c.touchpadDrawingMain = false
 }
 
-// EvaluateSnapDwell checks whether the current active stroke has dwelled >= 300ms
+// EvaluateSnapDwell checks whether the current active stroke has dwelled >= 450ms
 // and, if shape snapping is enabled, snaps the live preview to a standard primitive.
 // Returns true if a geometric shape was snapped.
 func (c *Controller) EvaluateSnapDwell(now time.Time) bool {
@@ -1534,7 +1670,7 @@ func (c *Controller) EvaluateSnapDwell(now time.Time) bool {
 	}
 
 	c.mu.Lock()
-	if !c.shapeSnapping || c.ligatureMode || !c.input.IsDrawing() {
+	if !c.canSnapLocked() || !c.input.IsDrawing() {
 		c.mu.Unlock()
 		return false
 	}
@@ -1554,6 +1690,7 @@ func (c *Controller) EvaluateSnapDwell(now time.Time) bool {
 	}
 	outline, contours := ink.GenerateShapeOutline(shape, c.activeStyle)
 	c.activeSnapped = shape
+	c.previewPending, c.predictedTip = false, false
 	c.activeOutline = outline
 	c.activeContours = contours
 	c.mu.Unlock()
@@ -1627,7 +1764,11 @@ func (c *Controller) Mount(ctx *ui.Context) ui.Element {
 				c.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, c.now())
 			}).
 			OnPointer(func(e ui.PointerEvent) {
-				c.HandlePointerAt(e.Kind, float64(e.X), float64(e.Y), e.Button, c.now())
+				if e.Kind == ui.PointerPress && e.Button == 0 && e.Mods == ui.Shift && c.Mode() == ink.ToolPen && !c.IsDrawing() {
+					c.ToggleTransferAt(float64(e.X), float64(e.Y))
+					return
+				}
+				c.handlePointer(e.Kind, float64(e.X), float64(e.Y), e.Button, c.now(), e.Pointer == ui.PointerMouse)
 			})
 
 		c.mu.Lock()
@@ -1791,9 +1932,9 @@ func strokeIDsMatchPrefix(baked []uint64, strokes []*ink.Stroke) bool {
 
 // drawActiveLayer paints Layer 2:
 //  1. Active fading laser strokes (with 1.5s smooth auto-fade & animation frame tick).
-//  2. Live in-progress stroke outline (freehand or live 300ms snapped shape).
+//  2. Live in-progress stroke outline (freehand or live 450ms snapped shape).
 //  3. ZoomBox target anchor box indicator + real-time 1/2.5 ghost preview when open.
-//  4. Minimalist nib crosshair at the One-Euro-filtered cursor position in Draw Mode.
+//  4. Minimalist nib crosshair at the exact virtual target in Draw Mode.
 func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 	now := p.Now()
 	if now.IsZero() {
@@ -1811,8 +1952,24 @@ func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 			p.RepaintNext()
 		}
 
-		// Snapshot active state under lock so painting never holds the mutex.
+		// Consume high-rate reports in a batch, including motion that never
+		// produced a WM_MOUSEMOVE (subpixel deltas or a screen edge).
 		c.mu.Lock()
+		pollMouse := c.input.UsingRelativeMouse()
+		moved := c.input.FlushMouse(now)
+		if moved {
+			c.activeSnapped = nil
+			c.previewPending = true
+		}
+		// Render the most recent capture once per frame. If a prediction
+		// was shown and no movement followed, retract it at the next paint.
+		if c.previewPending {
+			c.updateActivePreviewLocked()
+		} else if c.predictedTip {
+			c.buildPreviewLocked(false)
+		}
+		pollMouse = pollMouse || c.predictedTip
+		rearmSnap := moved && c.canSnapLocked()
 		mode := c.mode
 		color := c.color
 		baseWidth := c.baseWidth
@@ -1820,29 +1977,33 @@ func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 		isDrawing := c.input.IsDrawing()
 		isPenDown := c.input.IsPenDown()
 		nib, hasCursor := c.input.NibPosition()
-		if hasCursor && isDrawing && c.predictionEnabled && c.activeSnapped == nil {
-			if predNib, ok := c.input.PredictedNib(c.predictionHorizon); ok {
-				nib = predNib
-			}
-		}
 		inPad := c.pointerInPad
 		activeStyle := c.activeStyle
-		activeOutline := cloneOutline(c.activeOutline)
-		activeSubStrokes := cloneStrokeSegments(c.activeSubStrokes)
-		activeContours := cloneContours(c.activeContours)
+		// Each preview owns immutable geometry. The next frame replaces
+		// these slices as a unit without mutating the previous arrays.
+		activeOutline := c.activeOutline
+		activeSubStrokes := c.activeSubStrokes
+		activeContours := c.activeContours
 		c.mu.Unlock()
+
+		if pollMouse {
+			p.RepaintNext()
+		}
+		if rearmSnap {
+			c.scheduleSnapTimer()
+		}
 
 		// 2. Live in-progress stroke.
 		if isDrawing && (len(activeSubStrokes) > 0 || len(activeOutline) >= 3 || len(activeContours) > 0) {
 			if activeStyle.Mode == ink.ToolPen && len(activeSubStrokes) > 0 && len(activeContours) == 0 {
-				drawStrokeSegmentsOnPainter(p, activeSubStrokes, activeStyle.EffectiveColor(), 1.0)
+				drawStrokeSegmentsOnPainter(p, activeSubStrokes, activeStyle.EffectiveColor(), 1.0, 1)
 			} else {
 				subpaths := activeContours
 				if len(subpaths) == 0 {
 					subpaths = [][][2]float64{activeOutline}
 				}
 				if activeStyle.Mode == ink.ToolLaser {
-					drawLaserSubpaths(p, subpaths, activeStyle, 1.0)
+					drawLaserSubpaths(p, subpaths, activeStyle, 1.0, 1)
 				} else {
 					if path := BuildUIPath(subpaths); path != nil {
 						p.FillPath(path, inkColorToStyle(activeStyle.EffectiveColor(), 1.0))
@@ -1904,11 +2065,17 @@ func (c *Controller) drawZoomAnchorOverlay(p *ui.Painter) {
 	p.Line(rect.X+rect.W-tickLen, rect.Y, rect.X+rect.W, rect.Y, 2, tickColor)
 	p.Line(rect.X+rect.W, rect.Y, rect.X+rect.W, rect.Y+tickLen, 2, tickColor)
 
-	// Real-time 1/2.5 ghost preview of uncommitted ZoomBox strokes.
-	previews := c.zoom.PreviewCanvasStrokes()
-	for _, st := range previews {
-		drawStrokeOnPainter(p, st, 0.55)
-	}
+	// Share immutable paths with the pad. Do not deep-copy the full raw
+	// history on every repaint just to place this ghost.
+	c.zoom.mu.Lock()
+	strokes := c.zoom.visibleStrokesLocked()
+	anchor := c.zoom.anchor
+	c.zoom.mu.Unlock()
+	p.Transform(ui.Translation(float32(anchor.X), float32(anchor.Y)), func() {
+		for _, st := range strokes {
+			drawStrokeOnPainter(p, st, 0.55, 1)
+		}
+	})
 }
 
 // applyInputResultLocked processes an InputResult while holding c.mu.
@@ -1917,8 +2084,8 @@ func (c *Controller) applyInputResultLocked(res ink.InputResult, wasDrawing bool
 	case ink.ActionStrokeStart:
 		c.activeStyle = c.currentStrokeStyleLocked()
 		c.activeSnapped = nil
-		c.updateActivePreviewLocked()
-		if c.shapeSnapping && !c.ligatureMode && c.activeStyle.Mode.IsDrawingTool() {
+		c.queuePreviewLocked()
+		if c.canSnapLocked() {
 			needSnapTimer = true
 		}
 
@@ -1928,15 +2095,15 @@ func (c *Controller) applyInputResultLocked(res ink.InputResult, wasDrawing bool
 			c.activeSnapped = nil
 		}
 		if c.activeSnapped == nil {
-			c.updateActivePreviewLocked()
+			c.queuePreviewLocked()
 		}
-		if c.shapeSnapping && !c.ligatureMode && c.activeStyle.Mode.IsDrawingTool() {
+		if c.canSnapLocked() {
 			needSnapTimer = true
 		}
 
 	case ink.ActionStrokeEnd:
 		c.cancelSnapTimerLocked()
-		bakedStatic, histChanged = c.finalizeStrokeLocked(res.Points, now)
+		bakedStatic, histChanged = c.finalizeStrokeLocked(res, now)
 
 	case ink.ActionErase:
 		erased := c.doc.EraseAt(res.Point.X, res.Point.Y, c.eraserRadius)
@@ -1955,7 +2122,8 @@ func (c *Controller) applyInputResultLocked(res ink.InputResult, wasDrawing bool
 // finalizeStrokeLocked builds the completed stroke, applies dwell snapping if active,
 // pushes it to Document (baking persistent strokes to Static Layer, routing lasers to
 // transient fade overlay), and clears active preview state. Caller must hold c.mu.
-func (c *Controller) finalizeStrokeLocked(points []ink.RawPoint, now time.Time) (bakedStatic, histChanged bool) {
+func (c *Controller) finalizeStrokeLocked(res ink.InputResult, now time.Time) (bakedStatic, histChanged bool) {
+	points := res.Points
 	if len(points) == 0 {
 		c.clearActivePreviewLocked()
 		return false, false
@@ -1966,23 +2134,17 @@ func (c *Controller) finalizeStrokeLocked(points []ink.RawPoint, now time.Time) 
 		stStyle = c.currentStrokeStyleLocked()
 	}
 
-	snapped := c.activeSnapped
-	if snapped == nil && c.shapeSnapping && !c.ligatureMode && stStyle.Mode.IsDrawingTool() {
-		if detected, ok := ink.DetectShapeWithDwell(points, c.snapCfg); ok && detected != nil {
-			snapped = detected
+	// Release coordinates and the last queued mouse reports can move the
+	// nib after the live snap, without an intervening preview update.
+	var snapped *ink.SnappedShape
+	if c.canSnapLocked() && ink.HasDwell(points, c.snapCfg) {
+		snapped = c.activeSnapped
+		if snapped == nil {
+			snapped, _ = ink.DetectShape(points, c.snapCfg)
 		}
 	}
 
-	// Post-stroke beautification ("悄悄美化"): runs on finalized real points at pen-up
-	// when shape snapping did not trigger, preserving sharp corners and <= 1.5px deviation.
-	// Skip when Cursive Ligature Mode is active on Pen strokes: Douglas-Peucker simplification
-	// collapses straight writing/jump runs to 2 endpoints, distorting frame-dt kinematics and
-	// breaking 1:1 parity between live Active Layer preview and Static Layer baked ink.
-	if snapped == nil && c.beautifyEnabled && stStyle.Mode.IsDrawingTool() && !(stStyle.LigatureEnabled && stStyle.Mode == ink.ToolPen) {
-		points = ink.BeautifyStroke(points, c.beautifyCfg)
-	}
-
-	stroke := ink.BuildStroke(points, stStyle, snapped)
+	stroke := ink.FinishStroke(res, stStyle, snapped, c.beautifyEnabled)
 	if stroke == nil {
 		c.clearActivePreviewLocked()
 		return false, false
@@ -2007,32 +2169,31 @@ func (c *Controller) finalizeStrokeLocked(points []ink.RawPoint, now time.Time) 
 	return true, true
 }
 
+func (c *Controller) queuePreviewLocked() {
+	c.previewPending = true
+	if c.uiCtx == nil {
+		// A detached controller has no paint loop to service a pending frame.
+		c.updateActivePreviewLocked()
+	}
+}
+
 func (c *Controller) updateActivePreviewLocked() {
-	var pts []ink.RawPoint
-	if c.predictionEnabled {
-		pts = c.input.PredictedPoints(c.predictionHorizon)
-	} else {
-		pts = c.input.ActivePoints()
-	}
-	if len(pts) == 0 {
-		c.activeOutline = nil
-		c.activeSubStrokes = nil
-		c.activeContours = nil
+	c.buildPreviewLocked(c.predictionEnabled)
+}
+
+func (c *Controller) buildPreviewLocked(predict bool) {
+	c.previewPending = false
+	st := c.input.PreviewStroke(c.activeStyle, predict, c.predictionHorizon)
+	if st == nil {
+		c.clearActivePreviewLocked()
 		return
 	}
-	if c.activeStyle.LigatureEnabled && c.activeStyle.Mode == ink.ToolPen {
-		cfg := ink.DefaultLigatureConfig()
-		cfg.Enabled = true
-		c.activeOutline, c.activeSubStrokes = ink.GenerateLigatureSubStrokes(pts, c.activeStyle, cfg, false)
-		c.activeContours = nil
-		return
-	}
-	c.activeOutline = ink.GenerateStrokeOutlineWithOptions(pts, c.activeStyle, false)
-	c.activeSubStrokes = nil
-	c.activeContours = nil
+	c.predictedTip = len(st.Points) > c.input.SampleCount()
+	c.activeOutline, c.activeSubStrokes, c.activeContours = st.Outline, st.SubStrokes, st.Contours
 }
 
 func (c *Controller) clearActivePreviewLocked() {
+	c.previewPending, c.predictedTip = false, false
 	c.activeOutline = nil
 	c.activeSubStrokes = nil
 	c.activeContours = nil
@@ -2046,12 +2207,14 @@ func (c *Controller) currentStrokeStyleLocked() ink.StrokeStyle {
 		st.Color = c.color
 		st.BaseWidth = math.Min(math.Max(c.baseWidth*3.2, 14.0), 48.0)
 		st.Smoothing = c.smoothing
+		st.SpringEnabled = c.springEnabled
 		return st
 	case ink.ToolLaser:
 		st := ink.DefaultLaserStyle()
 		st.Color = c.color
 		st.BaseWidth = math.Max(c.baseWidth, 4.0)
 		st.Smoothing = c.smoothing
+		st.SpringEnabled = c.springEnabled
 		return st
 	default:
 		st := ink.DefaultPenStyle()
@@ -2059,8 +2222,13 @@ func (c *Controller) currentStrokeStyleLocked() ink.StrokeStyle {
 		st.BaseWidth = c.baseWidth
 		st.Thinning = c.thinning
 		st.Smoothing = c.smoothing
+		st.SpringEnabled = c.springEnabled
 		st.Mode = ink.ToolPen
-		st.LigatureEnabled = c.ligatureMode
+		if c.uniformPen {
+			st.Thinning, st.StartTaper, st.EndTaper = 0, 0, 0
+		}
+		st.Continuous = c.continuousMode
+		st.LigatureEnabled = c.ligatureMode && !st.Continuous
 		return st
 	}
 }
@@ -2076,7 +2244,9 @@ func (c *Controller) zoomBaseStyle() ink.StrokeStyle {
 	st.BaseWidth = c.baseWidth
 	st.Thinning = c.thinning
 	st.Smoothing = c.smoothing
-	st.LigatureEnabled = c.ligatureMode
+	st.SpringEnabled = c.springEnabled
+	st.Continuous = c.continuousMode
+	st.LigatureEnabled = c.ligatureMode && !st.Continuous
 	return st
 }
 
@@ -2185,7 +2355,7 @@ func (c *Controller) setPointerInPad(in bool) {
 func (c *Controller) scheduleSnapTimer() {
 	c.mu.Lock()
 	c.cancelSnapTimerLocked()
-	if !c.shapeSnapping || !c.input.IsDrawing() {
+	if !c.canSnapLocked() || !c.input.IsDrawing() {
 		c.mu.Unlock()
 		return
 	}
@@ -2249,7 +2419,7 @@ func (c *Controller) notifyHistoryChanged() {
 	onHist := c.onHistoryChanged
 	c.mu.Unlock()
 	if onHist != nil {
-		onHist(c.doc.CanUndo(), c.doc.CanRedo())
+		onHist(c.CanUndo(), c.CanRedo())
 	}
 }
 
@@ -2287,6 +2457,12 @@ func BuildUIPath(subpaths [][][2]float64) *ui.Path {
 // BuildUIPathWithFillRule converts one or more closed outline contours into a MyGo
 // GPU ui.Path with explicit EvenOdd vs NonZero winding selection.
 func BuildUIPathWithFillRule(subpaths [][][2]float64, evenOdd bool) *ui.Path {
+	return projectedPath(subpaths, evenOdd, 1)
+}
+
+// Project vertices before rasterization. A painter scaling transform also
+// scales MyGo's cached coverage mask, making the magnified edges blurry.
+func projectedPath(subpaths [][][2]float64, evenOdd bool, scale float64) *ui.Path {
 	if len(subpaths) == 0 {
 		return nil
 	}
@@ -2299,9 +2475,9 @@ func BuildUIPathWithFillRule(subpaths [][][2]float64, evenOdd bool) *ui.Path {
 		if len(pts) < 3 {
 			continue
 		}
-		path.MoveTo(float32(pts[0][0]), float32(pts[0][1]))
+		path.MoveTo(float32(pts[0][0]*scale), float32(pts[0][1]*scale))
 		for i := 1; i < len(pts); i++ {
-			path.LineTo(float32(pts[i][0]), float32(pts[i][1]))
+			path.LineTo(float32(pts[i][0]*scale), float32(pts[i][1]*scale))
 		}
 		path.Close()
 		added = true
@@ -2312,19 +2488,23 @@ func BuildUIPathWithFillRule(subpaths [][][2]float64, evenOdd bool) *ui.Path {
 	return path
 }
 
-func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul float64) {
+func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul, scale float64) {
 	if st == nil || alphaMul <= 0 {
 		return
 	}
+	if st.Style.Mode == ink.ToolLaser {
+		drawLaserSubpaths(p, st.Subpaths(), st.Style, alphaMul, scale)
+		return
+	}
 	if len(st.SubStrokes) > 0 {
-		drawStrokeSegmentsOnPainter(p, st.SubStrokes, st.Style.EffectiveColor(), alphaMul)
+		drawStrokeSegmentsOnPainter(p, st.SubStrokes, st.Style.EffectiveColor(), alphaMul, scale)
 		return
 	}
 	subpaths := st.Subpaths()
 	if len(subpaths) == 0 {
 		return
 	}
-	path := BuildUIPathWithFillRule(subpaths, st.UsesEvenOdd())
+	path := projectedPath(subpaths, st.UsesEvenOdd(), scale)
 	if path == nil {
 		return
 	}
@@ -2332,7 +2512,7 @@ func drawStrokeOnPainter(p *ui.Painter, st *ink.Stroke, alphaMul float64) {
 	p.FillPath(path, col)
 }
 
-func drawStrokeSegmentsOnPainter(p *ui.Painter, segs []ink.StrokeSegment, rgba uint32, alphaMul float64) {
+func drawStrokeSegmentsOnPainter(p *ui.Painter, segs []ink.StrokeSegment, rgba uint32, alphaMul, scale float64) {
 	if len(segs) == 0 || alphaMul <= 0 {
 		return
 	}
@@ -2340,7 +2520,7 @@ func drawStrokeSegmentsOnPainter(p *ui.Painter, segs []ink.StrokeSegment, rgba u
 		if len(seg.Outline) < 3 || seg.AlphaScale <= 0 {
 			continue
 		}
-		path := BuildUIPathWithFillRule([][][2]float64{seg.Outline}, false)
+		path := projectedPath([][][2]float64{seg.Outline}, false, scale)
 		if path == nil {
 			continue
 		}
@@ -2353,19 +2533,19 @@ func drawLaserOnPainter(p *ui.Painter, st *ink.Stroke, alpha float64) {
 	if st == nil || alpha <= 0 {
 		return
 	}
-	drawLaserSubpaths(p, st.Subpaths(), st.Style, alpha)
+	drawLaserSubpaths(p, st.Subpaths(), st.Style, alpha, 1)
 }
 
-func drawLaserSubpaths(p *ui.Painter, subpaths [][][2]float64, stStyle ink.StrokeStyle, alpha float64) {
+func drawLaserSubpaths(p *ui.Painter, subpaths [][][2]float64, stStyle ink.StrokeStyle, alpha, scale float64) {
 	if len(subpaths) == 0 || alpha <= 0 {
 		return
 	}
-	path := BuildUIPath(subpaths)
+	path := projectedPath(subpaths, len(subpaths) > 1, scale)
 	if path == nil {
 		return
 	}
 	// Outer soft glow ring + vivid inner laser core.
-	glowWidth := float32(math.Max(stStyle.BaseWidth*0.8, 4.0))
+	glowWidth := float32(math.Max(stStyle.BaseWidth*0.8, 4.0) * scale)
 	glowCol := inkColorToStyle(stStyle.Color, alpha*0.30)
 	p.StrokePath(path, glowWidth, glowCol)
 
@@ -2373,7 +2553,7 @@ func drawLaserSubpaths(p *ui.Painter, subpaths [][][2]float64, stStyle ink.Strok
 	p.FillPath(path, coreCol)
 }
 
-// drawNibCrosshair renders the minimalist dot/ring nib indicator at the filtered
+// drawNibCrosshair renders the minimalist dot/ring nib indicator at the virtual
 // cursor position in Draw Mode (Spec Section 4.1) using pure GPU SDF primitives
 // (Painter.Fill / Painter.Border / Painter.Line) with ZERO MaskAtlas usage so the
 // nib crosshair can never be dropped by atlas pressure or subpixel cache misses.
@@ -2466,40 +2646,6 @@ func mapHoldKeyName(k ui.Key) string {
 	default:
 		return ""
 	}
-}
-
-func cloneOutline(in [][2]float64) [][2]float64 {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([][2]float64, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneStrokeSegments(in []ink.StrokeSegment) []ink.StrokeSegment {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]ink.StrokeSegment, len(in))
-	for i, seg := range in {
-		out[i] = ink.StrokeSegment{
-			Outline:    cloneOutline(seg.Outline),
-			AlphaScale: seg.AlphaScale,
-		}
-	}
-	return out
-}
-
-func cloneContours(in [][][2]float64) [][][2]float64 {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([][][2]float64, len(in))
-	for i, c := range in {
-		out[i] = cloneOutline(c)
-	}
-	return out
 }
 
 func clampFloat(v, lo, hi float64) float64 {

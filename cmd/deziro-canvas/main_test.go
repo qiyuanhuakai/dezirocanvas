@@ -803,8 +803,12 @@ func TestSettingsAndPaletteUICallbacksEndToEnd(t *testing.T) {
 }
 
 func TestParseFlags(t *testing.T) {
-	if Version != "0.0.4" {
-		t.Fatalf("default Version = %q, want %q", Version, "0.0.4")
+	if Version != "0.0.5" {
+		t.Fatalf("default Version = %q, want %q", Version, "0.0.5")
+	}
+
+	if p, err := parseFlags([]string{"--practice"}); err != nil || !p.practice || p.showVersion {
+		t.Fatalf("practice option: %+v %v", p, err)
 	}
 
 	// Default: Draw Mode (startInPassThrough == false).
