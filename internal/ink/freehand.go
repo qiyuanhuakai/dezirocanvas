@@ -757,7 +757,9 @@ func buildStroke(ptsCopy []RawPoint, style StrokeStyle, snapped *SnappedShape, c
 	if len(s.Outline) == 0 && len(s.Contours) == 0 {
 		s.SnappedShape = nil
 		if style.Continuous && style.Mode == ToolPen {
-			s.Transfers = AnalyzeTransfers(ptsCopy, style.BaseWidth, complete)
+			if !style.ManualTransfers {
+				s.Transfers = AnalyzeTransfers(ptsCopy, style.BaseWidth, complete)
+			}
 			s.renderContinuous(complete)
 		} else if style.LigatureEnabled && style.Mode == ToolPen {
 			cfg := DefaultLigatureConfig()

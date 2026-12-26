@@ -276,7 +276,7 @@ func TestWritingToolbarFitsSmallDisplays(t *testing.T) {
 			tester.Frame()
 			tester.Frame()
 			str := i18n.For(locale)
-			for _, label := range []string{str.ModePassThroughLabel, str.ContinuousLabel, str.QuitLabel, str.MoreColorsLabel} {
+			for _, label := range []string{str.ModePassThroughLabel, str.ContinuousLabel, str.QuitLabel, str.MoreColorsLabel, str.WritingAutomatic, str.WritingManual, str.WritingDemo, str.WritingRestore} {
 				r, ok := tester.Find(label)
 				if !ok || r.X < 0 || r.X+r.W > width || r.W < 24 {
 					t.Errorf("%s %.0f: control %q clipped at %v", locale, width, label, r)
@@ -284,5 +284,106 @@ func TestWritingToolbarFitsSmallDisplays(t *testing.T) {
 			}
 		}
 		tester.Close()
+	}
+}
+
+func TestCorrectFromWritingToolbar(t *testing.T) {
+	a := NewAppController(newFakeHost())
+	c := a.canvasCtrl
+	tester := ui.NewTester(func() { a.Mount(ui.Current()) }, 960, 560)
+	defer tester.Close()
+	tester.Frame()
+	tester.Key(0, ui.KeyC)
+	str := i18n.For(a.toolbarState.Locale.Peek())
+	click := func(label string) {
+		t.Helper()
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tester.Frame()
+	}
+	click(str.WritingDemo)
+	if _, ok := tester.Find(str.WritingDemoTitle); !ok {
+		t.Fatal("demo did not open")
+	}
+	tester.Key(0, ui.KeyEscape)
+	if a.toolbarState.WritingDemo.Peek() {
+		t.Fatal("Escape did not close demo")
+	}
+	click(str.WritingManual)
+	click(str.WritingDemo)
+	p := func(x, y float32) ui.Point { return ui.Point{X: x, Y: y} }
+	tester.PressButton(p(155, 330), 0, 1)
+	for row := range 3 {
+		y := float32(330 + row*36)
+		for j := 1; j <= 12; j++ {
+			tester.MoveTo(p(float32(155+10*j), y))
+		}
+		if row != 2 {
+			for j := 1; j <= 6; j++ {
+				tester.MoveTo(p(float32(275-j*20), y+float32(j*6)))
+			}
+		}
+	}
+	tester.ReleaseButton(p(275, 402), 0)
+	doc := c.Document()
+	if a.toolbarState.WritingDemo.Peek() || doc.Count() != 1 || !doc.Strokes()[0].Style.ManualTransfers || doc.HitTest(215, 348, 1) == nil {
+		t.Fatal("manual grip, auto-close demo, or initial ink failed")
+	}
+	right := func(from, to ui.Point) {
+		tester.PressButton(from, 1, 1)
+		tester.MoveTo(to)
+		tester.ReleaseButton(to, 1)
+		tester.Frame()
+	}
+	right(p(215, 348), p(215, 348))
+	if !a.toolbarState.CanRestore.Peek() || doc.HitTest(215, 348, 1) != nil || doc.Count() != 1 {
+		st := doc.Strokes()[0]
+		t.Fatalf("right click failed: can restore %v, still ink %v, count %d, points %d, cuts %+v", a.toolbarState.CanRestore.Peek(), doc.HitTest(215, 348, 1) != nil, doc.Count(), len(st.Points), st.Transfers)
+	}
+	right(p(275, 366), p(155, 402))
+	if doc.HitTest(215, 384, 1) != nil || doc.Count() != 1 {
+		t.Fatal("mouse drag missed return")
+	}
+	click(str.WritingRestore)
+	if a.toolbarState.CanRestore.Peek() || doc.HitTest(215, 348, 1) == nil || doc.HitTest(215, 384, 1) == nil {
+		t.Fatal("restore button lost one of two gaps")
+	}
+	tester.Key(ui.Ctrl, ui.KeyZ)
+	if !a.toolbarState.CanRestore.Peek() {
+		t.Fatal("restore should be undoable")
+	}
+	if a.HandleKeyDown(ui.KeyEvent{Key: ui.KeyBackspace, Repeat: true}) || a.HandleKeyDown(ui.KeyEvent{Key: ui.KeyBackspace, Mods: ui.Ctrl}) {
+		t.Fatal("modified shortcut affected history")
+	}
+	tester.Key(0, ui.KeyBackspace)
+	if a.toolbarState.CanRestore.Peek() || doc.HitTest(215, 384, 1) == nil {
+		t.Fatal("Backspace did not restore ink")
+	}
+	click(str.WritingAutomatic)
+	if a.toolbarState.ManualTransfers.Peek() {
+		t.Fatal("auto mode button failed")
+	}
+	tester.Key(0, ui.KeyC)
+	if _, ok := tester.Find(str.WritingAutomatic); ok {
+		t.Fatal("extra controls stayed over ordinary canvas")
+	}
+}
+
+func TestSecondaryPressWhileDrawing(t *testing.T) {
+	a := NewAppController(newFakeHost())
+	tester := ui.NewTester(func() { a.Mount(ui.Current()) }, 960, 560)
+	defer tester.Close()
+	tester.Frame()
+	tester.Key(0, ui.KeyC)
+	start, end := ui.Point{X: 200, Y: 200}, ui.Point{X: 240, Y: 250}
+	tester.PressButton(start, 0, 1)
+	tester.MoveTo(end)
+	tester.PressButton(end, 1, 1)
+	tester.ReleaseButton(end, 1)
+	tester.ReleaseButton(end, 0)
+	tester.MoveTo(ui.Point{X: 380, Y: 290})
+	if a.canvasCtrl.IsDrawing() || a.doc.Count() != 1 || a.doc.HitTest(380, 290, 1) != nil {
+		t.Fatal("overlapping mouse buttons left the pen down")
 	}
 }

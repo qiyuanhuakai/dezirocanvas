@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the application version (overridden via -ldflags in release builds).
-var Version = "0.0.5"
+var Version = "0.1.0"
 
 // Default global shortcut accelerators for toggling Pass-through <-> Draw Mode.
 var DefaultGlobalShortcuts = []string{
@@ -161,6 +161,7 @@ func NewAppController(host overlayHost) *AppController {
 	predictionEnabled := toolbarState.PredictionEnabled.Peek()
 	a.canvasCtrl = canvas.NewController(canvas.Config{
 		Document:          doc,
+		References:        packagedReferences(),
 		Mode:              toolbarState.Mode.Peek(),
 		Color:             toolbarState.Color.Peek(),
 		BaseWidth:         toolbarState.StrokeWidth.Peek(),
@@ -189,6 +190,9 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnHistoryChanged: func(canUndo, canRedo bool) {
 			toolbarState.SetHistoryState(canUndo, canRedo)
+			if a.canvasCtrl != nil {
+				toolbarState.CanRestore.Set(a.canvasCtrl.CanRestoreLastTransfers())
+			}
 		},
 		OnZoomBoxChanged: func(open bool) {
 			toolbarState.ZoomBoxOpen.Set(open)
@@ -251,7 +255,15 @@ func NewAppController(host overlayHost) *AppController {
 		},
 		OnRawMouseChange:   a.applyRawMouse,
 		OnContinuousChange: a.SetContinuousMode,
-		OnSpringChange:     a.canvasCtrl.SetSpringEnabled,
+		OnManualTransfersChange: func(manual bool) {
+			a.canvasCtrl.SetManualTransfers(manual)
+			a.focusRoot()
+		},
+		OnRestoreTransfers: func() {
+			a.canvasCtrl.RestoreLastTransfers()
+			a.focusRoot()
+		},
+		OnSpringChange: a.canvasCtrl.SetSpringEnabled,
 		OnLigatureModeChange: func(enabled bool) {
 			a.canvasCtrl.SetLigatureMode(enabled)
 		},
@@ -639,6 +651,7 @@ func (a *AppController) SetContinuousMode(enabled bool) {
 	if enabled && a.toolbarState.Mode.Peek() != ink.ToolPen {
 		a.SetMode(ink.ToolPen)
 	}
+	a.toolbarState.WritingDemo.Set(false)
 	a.toolbarState.ContinuousMode.Set(enabled)
 	a.canvasCtrl.SetContinuousMode(enabled)
 	if !a.toolbarState.SettingsOpen.Peek() {
@@ -973,6 +986,11 @@ func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
 			a.focusRoot()
 			return true
 		}
+		if a.toolbarState.WritingDemo.Peek() {
+			a.toolbarState.WritingDemo.Set(false)
+			a.focusRoot()
+			return true
+		}
 		if a.canvasCtrl.ZoomBoxOpen() {
 			handled := a.canvasCtrl.HandleKeyDown(e)
 			a.focusRoot()
@@ -990,6 +1008,12 @@ func (a *AppController) HandleKeyDown(e ui.KeyEvent) bool {
 			a.ToggleZoomBox()
 			return true
 		}
+	}
+
+	if key == ui.KeyBackspace && mods == 0 && !e.Repeat &&
+		a.toolbarState.Mode.Peek() == ink.ToolPen && a.toolbarState.ContinuousMode.Peek() &&
+		!a.toolbarState.SettingsOpen.Peek() && !a.toolbarState.PaletteOpen.Peek() {
+		return a.canvasCtrl.RestoreLastTransfers()
 	}
 
 	if key == ui.KeyR && mods == 0 && !e.Repeat &&

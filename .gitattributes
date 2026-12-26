@@ -1,0 +1,6 @@
+# Preserve upstream licensing and reproducible data across Windows checkouts.
+# The original licence includes trailing spaces on two lines.
+/hanzi/ARPHICPL.TXT -text -whitespace
+/hanzi/medians.txt -text -diff linguist-vendored
+/assets/canvas.svg text eol=lf
+/internal/ink/lift_weights.go text eol=lf linguist-generated

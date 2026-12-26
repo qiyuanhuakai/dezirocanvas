@@ -14,10 +14,12 @@ import (
 func runPractice() {
 	mygo.App.WhenReady(func() {
 		board := practice.New(func(s string) error { return mygo.Clipboard.Write(transfer.TextData(s)) })
+		board.References = packagedReferences()
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "DeziroCanvas · 鼠标试写对照", Width: 1000, Height: 690, MinWidth: 810, MinHeight: 550, UseContentSize: true,
 			Content: ui.View(func() { board.Mount(ui.Current()) }),
 		})
+		applyWindowIcon(win)
 		win.OnBlur(board.Blur)
 	})
 	if err := mygo.App.Run(); err != nil {

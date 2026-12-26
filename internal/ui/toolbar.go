@@ -114,6 +114,9 @@ type ToolbarState struct {
 	MouseGain             *mygoui.Signal[float64]
 	SpringEnabled         *mygoui.Signal[bool]
 	ContinuousMode        *mygoui.Signal[bool]
+	ManualTransfers       *mygoui.Signal[bool]
+	CanRestore            *mygoui.Signal[bool]
+	WritingDemo           *mygoui.Signal[bool]
 	LigatureMode          *mygoui.Signal[bool]
 	ZoomScale             *mygoui.Signal[float64]
 	ZoomDwellMs           *mygoui.Signal[float64]
@@ -170,6 +173,9 @@ func NewToolbarState() *ToolbarState {
 		MouseGain:             mygoui.NewSignal(ink.DefaultMouseGain),
 		SpringEnabled:         mygoui.NewSignal(false),
 		ContinuousMode:        mygoui.NewSignal(false),
+		ManualTransfers:       mygoui.NewSignal(false),
+		CanRestore:            mygoui.NewSignal(false),
+		WritingDemo:           mygoui.NewSignal(false),
 		LigatureMode:          mygoui.NewSignal(false),
 		ZoomScale:             mygoui.NewSignal(DefaultZoomScale),
 		ZoomDwellMs:           mygoui.NewSignal(DefaultZoomDwellMs),
@@ -210,6 +216,9 @@ func (s *ToolbarState) SetSurface(surface SurfaceTheme) {
 // SetMode updates the active tool mode and remembers the last non-passthrough
 // mode so global shortcut toggling restores the presenter's active tool.
 func (s *ToolbarState) SetMode(mode ink.ToolMode) {
+	if mode != ink.ToolPen {
+		s.WritingDemo.Set(false)
+	}
 	if mode != ink.ToolPassThrough {
 		s.LastDrawMode.Set(mode)
 	}
@@ -398,6 +407,9 @@ func (s *ToolbarState) ToggleWhiteboardMode() bool {
 // SetDrawing notifies the toolbar whether a stroke is actively being drawn.
 func (s *ToolbarState) SetDrawing(active bool) {
 	s.IsDrawing.Set(active)
+	if active {
+		s.WritingDemo.Set(false)
+	}
 }
 
 // SetHistoryState updates Undo/Redo button enabled states.
@@ -546,6 +558,8 @@ type ToolbarCallbacks struct {
 	OnRawMouseChange              func(enabled bool, gain float64)
 	OnSpringChange                func(enabled bool)
 	OnContinuousChange            func(enabled bool)
+	OnManualTransfersChange       func(manual bool)
+	OnRestoreTransfers            func()
 	OnLigatureModeChange          func(enabled bool)
 	OnZoomScaleChange             func(scale float64)
 	OnZoomDwellChange             func(dwell time.Duration)
@@ -789,6 +803,7 @@ func (tb *Toolbar) Mount(c *mygoui.Context) mygoui.Element {
 				tb.theme.FormPattern().StatusActions(tb.state.StatusText(), tb.state.StatusActive(), nil)
 			})
 		})
+		tb.renderWritingTools(c)
 	})
 
 	// Reactively synchronize interactive input bounds whenever popovers open or

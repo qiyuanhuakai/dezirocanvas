@@ -164,6 +164,19 @@ type Strings struct {
 	SpringLabel                  string
 	ContinuousLabel              string
 	ContinuousTooltip            string
+	WritingAutomatic             string
+	WritingManual                string
+	WritingRestore               string
+	WritingDemo                  string
+	WritingHint                  string
+	WritingAutoHint              string
+	WritingManualHint            string
+	WritingRestoreHint           string
+	WritingDemoTitle             string
+	WritingDemoMove              string
+	WritingDemoLift              string
+	WritingDemoFix               string
+	WritingDemoDrag              string
 	LigatureModeLabel            string
 	LigatureModeTooltip          string
 	ZoomScaleLabel               string
@@ -408,7 +421,20 @@ var catalogZhCN = Strings{
 	MouseGainSliderLabel:         "原始输入增益滑块",
 	SpringLabel:                  "弹簧手感",
 	ContinuousLabel:              "连续书写",
-	ContinuousTooltip:            "连续书写 (C) · 按住左键写多笔，换笔时稍停再移向下一笔。Shift + 单击连接处可断开或恢复。",
+	ContinuousTooltip:            "连续书写 (C) · 按住左键直接写下一笔。松开后，右键点线断开，点缺口接回。",
+	WritingAutomatic:             "自动分笔",
+	WritingManual:                "手动分笔",
+	WritingRestore:               "整笔接回",
+	WritingDemo:                  "看示范",
+	WritingHint:                  "按住左键写，右键点线断开，点缺口接回",
+	WritingAutoHint:              "根据整条轨迹判断哪些线是移向下一笔的路线",
+	WritingManualHint:            "先保留所有线，写完再用右键改",
+	WritingRestoreHint:           "接回上一次按住左键时断开的所有线 (Backspace)",
+	WritingDemoTitle:             "试写“三” · 只按一次左键",
+	WritingDemoMove:              "从左往右画横，再直接移回左下方。",
+	WritingDemoLift:              "画完第三横再松开，虚线表示回移。",
+	WritingDemoFix:               "右键点多余的线断开，点缺口接回。",
+	WritingDemoDrag:              "也可以按住右键，从这段的起点拖到终点。",
 	SmoothingSliderLabel:         "笔迹稳定度滑块",
 	SmoothingSpringFmt:           "%d%% · k=%.0f / d=%.1f",
 	SniperSlowdownLabel:          "落笔降速",
@@ -566,7 +592,20 @@ var catalogEn = Strings{
 	MouseGainSliderLabel:         "Raw input gain slider",
 	SpringLabel:                  "Spring response",
 	ContinuousLabel:              "Continuous writing",
-	ContinuousTooltip:            "Continuous writing (C) · Hold the mouse button and pause briefly between strokes. Shift-click a connection to split or restore it.",
+	ContinuousTooltip:            "Continuous writing (C) · Hold the left button across strokes. Right-click a line to split or a gap to join.",
+	WritingAutomatic:             "Auto",
+	WritingManual:                "Manual",
+	WritingRestore:               "Join all",
+	WritingDemo:                  "Demo",
+	WritingHint:                  "Hold left to write. Right-click a line or gap to edit.",
+	WritingAutoHint:              "Detect moves to the next stroke automatically",
+	WritingManualHint:            "Keep all ink until you cut a connection yourself",
+	WritingRestoreHint:           "Restore all gaps in the last gesture (Backspace)",
+	WritingDemoTitle:             "Write 三 in one press",
+	WritingDemoMove:              "Draw right, then move back down and left.",
+	WritingDemoLift:              "Release after line three. Dashes show travel.",
+	WritingDemoFix:               "Right-click a line to cut or a gap to join.",
+	WritingDemoDrag:              "Or right-drag between two points to cut.",
 	SmoothingSliderLabel:         "Smoothing Slider",
 	SmoothingSpringFmt:           "%d%% · k=%.0f / d=%.1f",
 	SniperSlowdownLabel:          "Precision Slowdown",
@@ -724,7 +763,20 @@ var catalogEo = Strings{
 	MouseGainSliderLabel:         "Ŝovilo de musa gajno",
 	SpringLabel:                  "Risorta glatigo",
 	ContinuousLabel:              "Kontinua skribo",
-	ContinuousTooltip:            "Kontinua skribo (C) · Tenu la musbutonon kaj paŭzu inter strekoj. Disigu aŭ restarigu ligon per Majusklo kaj klako.",
+	ContinuousTooltip:            "Kontinua skribo (C) · Tenu la maldekstran butonon por skribi. Dekstre alklaku linion aŭ breĉon por redakti.",
+	WritingAutomatic:             "Aŭtomate",
+	WritingManual:                "Mane",
+	WritingRestore:               "Rekunigi",
+	WritingDemo:                  "Demonstro",
+	WritingHint:                  "Skribu maldekstre, redaktu per dekstra klako.",
+	WritingAutoHint:              "Aŭtomate detekti movojn al la sekva streko",
+	WritingManualHint:            "Konservi la tutan inkon ĝis mana redakto",
+	WritingRestoreHint:           "Rekunigi ĉiujn breĉojn de la lasta gesto (Backspace)",
+	WritingDemoTitle:             "Skribu 三 per unu premo",
+	WritingDemoMove:              "Streku dekstren, revenu maldekstren pli sube.",
+	WritingDemoLift:              "Liberigu post la tria streko. Streketoj montras la revenon.",
+	WritingDemoFix:               "Dekstre alklaku linion por tranĉi aŭ breĉon por kunigi.",
+	WritingDemoDrag:              "Aŭ trenu per la dekstra butono inter du punktoj.",
 	SmoothingSliderLabel:         "Ŝovilo de glatigo",
 	SmoothingSpringFmt:           "%d%% · k=%.0f / d=%.1f",
 	SniperSlowdownLabel:          "Preciza malrapidigo",

@@ -387,6 +387,8 @@ type StrokeStyle struct {
 	// Continuous separates transfers during a single press. It takes
 	// precedence over the older purely kinematic ligature effect.
 	Continuous bool
+	// ManualTransfers keeps all ink until the writer designates a move.
+	ManualTransfers bool
 }
 
 // DefaultPenStyle returns a balanced, crisp calligraphic pen preset for presentation writing.

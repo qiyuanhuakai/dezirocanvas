@@ -174,16 +174,21 @@ func acceleratesAfterTurn(before, turn, mid, after motionPoint) bool {
 	return v > 1.1*before.speedTo(turn) && v < mid.speedTo(after)
 }
 
-// AnalyzeTransfers examines both sides of each possible lift. Fast motion
-// alone never hides ink: there must be a plausible restart with independent
-// timing AND geometric evidence. The unlanded tail can only be provisional.
+// AnalyzeTransfers ranks structural and motion evidence together. A
+// sequence of rows or a crossing can be separated at a constant speed.
+// Otherwise require movement and direction evidence on both boundaries.
 func AnalyzeTransfers(pts []RawPoint, width float64, complete bool) []Transfer {
 	path := motionPath(pts)
 	if len(path) < 3 {
 		return nil
 	}
 	knots := motionBreaks(path)
-	var transfers []Transfer
+	corners := layoutCorners(path, knots)
+	// A simple closed figure has no free end to suggest a pen lift.
+	if len(corners) >= 4 && len(corners) <= 7 && corners[0].pos.Dist(corners[len(corners)-1].pos) <= math.Max(2, width) {
+		return nil
+	}
+	options := layoutLifts(path, corners, width)
 	for k := 1; k < len(knots)-1; k++ {
 		a, b := path[knots[k]], path[knots[k+1]]
 		before := path[knots[k-1]]
@@ -223,8 +228,16 @@ func AnalyzeTransfers(pts []RawPoint, width float64, complete bool) []Transfer {
 		launch := speed / math.Max(before.progressTo(a), 1)
 		if tail {
 			if launch >= 1.7 && speed >= 220 && (up || back || paused) && (depart < 0.35 || paused) {
-				transfers = append(transfers, Transfer{From: a.index, To: b.index})
+				options = append(options, liftCandidate{Transfer{From: a.index, To: b.index}, 0.1})
 			}
+			continue
+		}
+		// Preserve retraced arrowheads, a downstroke or a horizontal
+		// that happens to be bounded by two pauses. A change of speed
+		// alone is particularly misleading in the middle of a character.
+		retrace := math.Max(1.5, length*.12)
+		if a.pos.Dist(after.pos) <= retrace || (!up && b.pos.Dist(before.pos) <= retrace) ||
+			(length >= 8 && (dir.Y > .96 || (dir.X > .90 && dir.Y > -.15))) {
 			continue
 		}
 		if after.arc-b.arc < 2 {
@@ -238,6 +251,14 @@ func AnalyzeTransfers(pts []RawPoint, width float64, complete bool) []Transfer {
 			continue
 		}
 		surge := burst >= 1.65 && speed >= 200
+		// A rising diagonal in a check mark or radical can follow a
+		// hesitation at both ends. Require an actual launch for these.
+		if dir.X > 0.2 && up && !surge && in.Y > 0.45 && out.X > .75 {
+			continue
+		}
+		if surge && (slowHook(path, knots, k) || (!doublePause && !clearTransit(path, knots[k], knots[k+1]))) {
+			continue
+		}
 		strongBurst := burst >= 2.4 && speed >= 250
 		// In a hook or lift, the start of a transfer can be tangent to
 		// writing. Accept a single clear turn only with a distinct speed
@@ -267,9 +288,22 @@ func AnalyzeTransfers(pts []RawPoint, width float64, complete bool) []Transfer {
 		if math.Abs(depart) < 0.22 && math.Abs(land) < 0.22 && !parallel && !doublePause {
 			continue
 		}
-		confirmed := doublePause || (surge && (reversal || parallel || paused || settled || burst >= 2.4))
-		transfers = append(transfers, Transfer{From: a.index, To: b.index, Confirmed: confirmed})
-		k++ // the landing is writing, never immediately another lift
+		// Two parallel sloping lines also occur in graphs and letters.
+		// A small velocity change without a reversal is weak evidence.
+		confirmed := doublePause || (surge && (reversal || (parallel && burst >= 2) || paused || settled || burst >= 2.4))
+		weight := 0.25
+		if confirmed {
+			weight = 1 + math.Min(3, burst)
+			if reversal || parallel {
+				weight += 0.5
+			}
+		}
+		options = append(options, liftCandidate{Transfer{From: a.index, To: b.index, Confirmed: confirmed}, weight})
 	}
-	return transfers
+	if len(knots) >= 5 {
+		landmarks := gestureLandmarks(path, knots)
+		options = learnedLifts(path, landmarks, width, options)
+		options = rhythmLifts(path, landmarks, width, options)
+	}
+	return chooseLifts(options)
 }

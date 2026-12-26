@@ -1,19 +1,24 @@
+<img src="assets/canvas.png" width="76" height="76" alt="DeziroCanvas">
+
 # DeziroCanvas
 
-**DeziroCanvas** 是给演示和屏幕教学用的透明白板。用普通鼠标就能在幻灯片或网页上批注。按 `B` 切换到白板，按 `Alt+D` 把鼠标交还给底下的窗口，悬浮工具条仍可点击。
+一块用普通鼠标就能写字的透明白板。直接在幻灯片或网页上做批注，按 `B` 切到白板，按 `Alt+D` 把鼠标交还给底下的窗口。悬浮工具条仍可点击。
 
-## 一次按住，写完多笔
+[下载 v0.1.0 稳定版](https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.0) · [Windows x64](https://github.com/qiyuanhuakai/dezirocanvas/releases/download/v0.1.0/deziro-canvas_0.1.0_windows_amd64.zip) · [试写指南](docs/continuous-writing.md)
 
-1. 启动后按 `C`，或点击工具条上调色板旁的**连续书写**图标。图标高亮后就可以开始了。较窄的窗口会收起文字状态和快捷色块，完整颜色仍在调色板里。
-2. 试写“三”。按住左键画第一横，稍停，向左下方快速移回，稍停后画第二横。重复一次，第三横写完才松开左键。
-3. 书写时，可能的换笔路线会变成细淡的线。松开后，判断明确的连接会消失。按住 `Shift` 单击连接处，可以恢复误断的线，也可以在两个转折间补一次分笔。
-4. 再试“永”“我”和“桃花”。短钩和最后一笔会优先保留。写公式或画图时，按 `C` 随时回到普通画笔。
+## 左键只按一次，写个“三”
 
-连续书写根据停顿、加速、转向、前后笔画和局部跨度估计换笔。它保留你画出的形状，不识别字义。连贯的折线和两笔之间的移动有时非常相似，仍可能判断错误。分笔、横竖整理和撤销都能在放大盒中使用。
+1. 按 `C` 开启**连续书写**，或点调色板旁的连写图标。工具条下方的**看示范**会演示鼠标怎么走。
+2. 按住左键，从左往右写第一横，直接移到下一横的起点，继续写。第三横写完才松手。中间不用等，也不用换键。
+3. 松手后，程序会尝试隐藏两条回移线。**多了一条线，就右键点线。少了一笔，就右键点缺口。** 移到笔迹附近时，橙色减号预览要断开的段，绿色加号预览要接回的段。
 
-![相同合成轨迹在普通画笔、连续书写和放大盒中的实际渲染](docs/continuous-demo.png)
+如果线条挤在一起，可以按住右键从多余线的起点拖到终点。想先保留全部笔迹，选**手动分笔**。按 `Backspace` 或点**整笔接回**可恢复最后一次按住左键写下的完整路线。改线也可以撤销。
 
-[查看试写方法、测试结果和已知限制](docs/continuous-writing.md)
+![同一组合成轨迹在普通画笔、自动分笔和放大盒中的实际渲染](docs/continuous-demo.png)
+
+上图回放了“永”“我”“桃花”。回移很短或与笔钩同向时仍可能分错，例如“桃”右边的两笔还连着。程序始终保留原始路径，画公式或图形时可按 `C` 退出连续书写。
+
+整个分笔过程在本地完成。解压时保留 `hanzi` 文件夹，程序可以参考 9,574 个汉字的笔顺，画面上仍是自己的笔迹。[了解手写模型、笔顺数据与测试边界](docs/handwriting-models.md)。
 
 ## 放大盒和书写带
 
@@ -47,7 +52,9 @@
 | `Alt+D` / `Ctrl+Shift+D` | 全局切换穿透和书写，跟随鼠标所在屏幕 |
 | `C` | 启用或退出连续书写，启用时自动选择画笔 |
 | 鼠标左键 / `Space` 或 `Z` | 按住书写，松开抬笔 |
-| `Shift` + 单击 | 修正连续书写的一段连接 |
+| 右键单击 / `Shift` + 左键单击 | 在连续书写中，点线断开，点缺口接回 |
+| 右键拖动 | 指定同一次连写中要断开的两端 |
+| `Backspace` | 接回最近一次连写中的所有缺口 |
 | `R` | 整理最近一次书写的横竖或还原 |
 | 按住 `X` | 原始鼠标输入期间暂时固定笔尖 |
 | `B` | 切换白板和透明背景 |
@@ -62,6 +69,8 @@
 ```text
 DeziroCanvas/
 ├── cmd/deziro-canvas/       # 应用入口：MyGo 真透明覆盖窗口、SetInputRegion 可点穿透、全局热键、多屏对齐与 Win32 无跳变光标同步
+├── assets/                  # 应用图标与 SVG 源文件
+├── hanzi/                   # 可选的汉字笔顺参考数据及独立许可
 ├── internal/
 │   ├── i18n/                # 三语国际化词条（简体中文 zh-CN / English en / Esperanto eo）
 │   ├── ink/                 # 纯 Go 笔迹引擎（零 GUI 依赖）
@@ -71,7 +80,11 @@ DeziroCanvas/
 │   │   ├── pressure.go      # 原始目标的文档速度与虚拟压感
 │   │   ├── reconstruct.go   # 自适应预览、端点保护与抬笔重建
 │   │   ├── continuous.go    # 从一次长按中推断换笔
-│   │   ├── transfers.go     # 分段轮廓和可逆分笔纠正
+│   │   ├── sequence.go      # 横竖交叉、平行笔画与整条轨迹的分笔选择
+│   │   ├── lift_features.go # 内置本地分笔模型
+│   │   ├── reference.go     # 可选的笔顺参考与对齐
+│   │   ├── correction.go    # 右键选线、接回和撤销
+│   │   ├── transfers.go     # 分段轮廓和回移预览
 │   │   ├── structure.go     # 主动触发的横竖整理
 │   │   ├── spring.go        # 弹簧-质量-阻尼物理滤波（4ms 固定子步 + 65° 汉字折角速度清零）
 │   │   ├── predict.go       # 1 帧瞬态笔尖运动预测（12ms，不污染真实点列）
@@ -127,6 +140,8 @@ go test -race -p 2 -count=1 -tags mygo_nowebview ./...
 go build -tags mygo_nowebview -o deziro-canvas ./cmd/deziro-canvas
 ```
 
+要启用笔顺参考，请将 `hanzi` 文件夹放在可执行文件旁。直接在项目根目录构建即可。缺少该目录时仍可使用内置模型。图标以 [SVG](assets/canvas.svg) 为源文件，安装 resvg 0.51.0 后运行 `go generate ./assets` 可更新 PNG、ICO、ICNS 和 Windows 资源。仅编译应用时无需生成图标或训练模型。
+
 Windows 发布构建可附加 `-H=windowsgui` 隐藏控制台窗口。
 
 ```powershell
@@ -140,25 +155,15 @@ go build -tags mygo_nowebview -trimpath -ldflags "-s -w -H=windowsgui" -o deziro
 
 ## 发布与下载
 
-预编译二进制包通过 GitHub Actions（[.github/workflows/release.yml](.github/workflows/release.yml)）在推送 `v*` 标签时自动完成测试、跨平台构建、SHA-256 校验清单生成与发布。
+在 [GitHub Releases](https://github.com/qiyuanhuakai/dezirocanvas/releases/latest) 下载对应系统的压缩包并完整解压。Windows 使用 `.zip`，macOS 和 Linux 使用 `.tar.gz`。Intel 和 AMD 电脑选 `amd64`，Apple 芯片和 Windows on Arm 设备选 `arm64`。Windows 双击 `deziro-canvas.exe` 即可启动，`practice.cmd` 可打开独立试写窗口。
 
-- 发布页面：[GitHub Releases](https://github.com/qiyuanhuakai/dezirocanvas/releases)
-- 支持平台：
-  - Windows：`amd64` / `arm64`（`.zip`）
-  - macOS：`arm64` / `amd64`（`.tar.gz`）
-  - Linux：`amd64` / `arm64`（`.tar.gz`）
-- 每个版本均附带 `SHA256SUMS.txt`，可在下载后执行校验：
-
-```sh
-sha256sum -c SHA256SUMS.txt --ignore-missing
-```
-
----
+每个版本都附有 `SHA256SUMS.txt`。将它放到压缩包旁，可用 PowerShell 的 `Get-FileHash` 核对，或在有 GNU coreutils 的系统上运行 `sha256sum -c SHA256SUMS.txt --ignore-missing`。
 
 ## 开源协议（License）与致谢
 
 - **DeziroCanvas 源代码**：采用 **[MITNC-1.0](LICENSE)**（MIT + NO CLAUDE，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）协议开源，完整许可文本见根目录 [LICENSE](LICENSE)。第 2 条列出了对 Anthropic 及相关方的限制。
 - **UI 控件与主题**：采用 [deziro-ui v0.8.1](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.8.1/packages/ui-native)（`packages/ui-native`，双许可 `MITNC-1.0 OR GPL-3.0-only`，本项目依 `MITNC-1.0` 使用，无 `ui-presets` 依赖）原生控件及随附的 **平白（FlatWhite）**、**液态玻璃（Liquid Glass）** 主题；其他第三方 Go 依赖保留各自开源许可。
+- **可选笔顺参考**取自 [Hanzi Writer Data](https://github.com/chanind/hanzi-writer-data)，源自 [Make Me a Hanzi](https://github.com/skishore/makemeahanzi)。[参考数据](hanzi/README.md)按独立的 [ARPHIC PUBLIC LICENSE](hanzi/ARPHICPL.TXT) 分发，项目根目录的许可不适用于这些数据。
 - **内置字体**：
   - 拟真手写体速打功能内嵌开源手写字体 **龙藏体（Long Cang）**（[googlefonts/longcang](https://github.com/googlefonts/longcang)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。
   - 清晰打印体速打功能内嵌开源无衬线静态字体 **Noto Sans SC（思源黑体简体中文）**（[notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL-NotoSansSC.txt](internal/handwrite/fonts/OFL-NotoSansSC.txt)。

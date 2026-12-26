@@ -108,7 +108,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Copy-Item README.md "$stage/README.md"
             New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
-            Copy-Item docs/continuous-writing.md, docs/continuous-demo.png -Destination "$stage/docs"
+            Copy-Item docs/continuous-writing.md, docs/continuous-demo.png, docs/handwriting-models.md -Destination "$stage/docs"
+            Copy-Item -LiteralPath hanzi -Destination "$stage/hanzi" -Recurse
+            New-Item -ItemType Directory -Force -Path "$stage/assets" | Out-Null
+            Copy-Item assets/canvas.* -Destination "$stage/assets"
             Copy-Item docs/practice.cmd "$stage/practice.cmd"
             Copy-Item internal/handwrite/fonts/OFL*.txt -Destination "$stage"
             if (Test-Path LICENSE) { Copy-Item LICENSE "$stage/LICENSE" }
@@ -139,7 +142,10 @@ jobs:
             fi
             cp README.md "${stage}/README.md"
             mkdir -p "${stage}/docs"
-            cp docs/continuous-writing.md docs/continuous-demo.png "${stage}/docs/"
+            cp docs/continuous-writing.md docs/continuous-demo.png docs/handwriting-models.md "${stage}/docs/"
+            cp -R hanzi "${stage}/hanzi"
+            mkdir -p "${stage}/assets"
+            cp assets/canvas.* "${stage}/assets/"
             cp internal/handwrite/fonts/OFL*.txt "${stage}/"
             if [[ -f LICENSE ]]; then
               cp LICENSE "${stage}/LICENSE"
@@ -163,7 +169,10 @@ jobs:
             chmod 0755 "${stage}/deziro-canvas"
             cp README.md "${stage}/README.md"
             mkdir -p "${stage}/docs"
-            cp docs/continuous-writing.md docs/continuous-demo.png "${stage}/docs/"
+            cp docs/continuous-writing.md docs/continuous-demo.png docs/handwriting-models.md "${stage}/docs/"
+            cp -R hanzi "${stage}/hanzi"
+            mkdir -p "${stage}/assets"
+            cp assets/canvas.* "${stage}/assets/"
             cp internal/handwrite/fonts/OFL*.txt "${stage}/"
             if [[ -f LICENSE ]]; then
               cp LICENSE "${stage}/LICENSE"
@@ -224,6 +233,10 @@ jobs:
           fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber
+          elif [[ -f "docs/release-${TAG}.md" ]]; then
+            gh release create "${TAG}" dist/* \
+              --title "DeziroCanvas ${TAG}" \
+              --latest --verify-tag --notes-file "docs/release-${TAG}.md"
           else
             gh release create "${TAG}" dist/* \
               --title "DeziroCanvas ${TAG}" \

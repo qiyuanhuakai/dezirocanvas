@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/qiyuanhuakai/dezirocanvas/assets"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/ink"
 	"github.com/qiyuanhuakai/dezirocanvas/internal/touchpad"
 )
@@ -148,6 +150,18 @@ func (h *mygoHost) Quit() {
 	mygo.App.Quit()
 }
 
+func applyWindowIcon(w *mygo.Window) {
+	var err error
+	if runtime.GOOS == "darwin" {
+		err = mygo.App.Dock.SetIcon(assets.IconPNG)
+	} else {
+		err = w.SetIcon(assets.IconPNG)
+	}
+	if err != nil {
+		log.Printf("deziro-canvas: could not set the window icon: %v", err)
+	}
+}
+
 func main() {
 	opts, err := parseFlags(os.Args[1:])
 	if err != nil {
@@ -182,6 +196,7 @@ func main() {
 			winOpts.IgnoreMouseEvents = true
 		}
 		win := mygo.NewWindow(winOpts)
+		applyWindowIcon(win)
 		host.setWindow(win)
 		appCtrl.attachMouse(newWindowMouse(win.NativeHandle()))
 		appCtrl.canvasCtrl.SetDisplaySize(initialDisp.Bounds.Width, initialDisp.Bounds.Height, initialDisp.ScaleFactor)

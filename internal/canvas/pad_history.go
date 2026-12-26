@@ -25,6 +25,7 @@ func (z *ZoomBox) recordEditLocked(index int, st *ink.Stroke) {
 }
 
 func (z *ZoomBox) resetBatchLocked() {
+	z.correction = correctionPointer{}
 	z.edits = nil
 	z.applied = 0
 	z.pendingStrokes = nil
@@ -98,7 +99,7 @@ func (z *ZoomBox) stepHistory(redo bool) (local, changed bool) {
 
 func (z *ZoomBox) restartDwellLocked() bool {
 	z.cancelDwellTimerLocked()
-	z.dwellPending = z.open && z.commitMode == ZoomTimed && z.dwellDuration > 0 && !z.input.IsDrawing() && len(z.pendingStrokes) > 0
+	z.dwellPending = z.open && z.commitMode == ZoomTimed && z.dwellDuration > 0 && !z.input.IsDrawing() && !z.correction.down && len(z.pendingStrokes) > 0
 	if z.dwellPending {
 		z.lastPenUpTime = z.nowLocked()
 	}

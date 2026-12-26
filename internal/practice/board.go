@@ -24,11 +24,12 @@ var (
 // Board owns only the current drawing and anonymous aggregate rows.
 // The regular presentation overlay never instantiates a Board.
 type Board struct {
-	page      *ui.Signal[int]
-	current   *canvas.Controller
-	rows      []result
-	reverse   bool
-	copyTable func(string) error
+	References *ink.StrokeReferences
+	page       *ui.Signal[int]
+	current    *canvas.Controller
+	rows       []result
+	reverse    bool
+	copyTable  func(string) error
 }
 
 func New(copyTable func(string) error) *Board {
@@ -86,7 +87,8 @@ func (b *Board) exercise(ctx *ui.Context, index int) {
 	// Keep exactly the same ordinary mouse, geometry, pen width and
 	// display for both conditions. Only transfer inference changes.
 	c = canvas.NewController(canvas.Config{
-		Mode: ink.ToolPen, Color: ink.RGB(24, 48, 83), BaseWidth: 3.5, UniformPen: true,
+		References: b.References,
+		Mode:       ink.ToolPen, Color: ink.RGB(24, 48, 83), BaseWidth: 3.5, UniformPen: true,
 		PredictionEnabled: &off, BeautifyEnabled: &off, SniperSlowdown: &off, ContinuousMode: r.continuous,
 		OnHistoryChanged: func(_, _ bool) {
 			a := state.Peek()
@@ -111,7 +113,7 @@ func (b *Board) exercise(ctx *ui.Context, index int) {
 			caption(r.mode(), 17, accent).Style(style.FontWeight(650))
 			hint := "按住左键写一笔，松开后再移向下一笔。"
 			if r.continuous {
-				hint = "按住左键写多笔，换笔时稍停。Shift + 单击可改线。"
+				hint = "按住左键连续写。松开后，右键点多余的线或缺口。"
 			}
 			caption(hint, 14, muted)
 		})

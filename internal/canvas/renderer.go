@@ -90,14 +90,15 @@ type Config struct {
 	Smoothing         float64
 	HoldToDraw        bool
 	HoldKey           ink.HoldKey
-	MouseFallback     *bool   // nil defaults to true
-	SniperSlowdown    *bool   // nil defaults to true (software low-DPI slowdown during keyboard Hold-to-Draw)
-	PrecisionScale    float64 // <= 0 defaults to ink.DefaultPrecisionScale (0.50), clamped [0.35, 1.0]
-	BeautifyEnabled   *bool   // nil defaults to true (<=1.5px post-stroke beautification on pen-up)
-	PredictionEnabled *bool   // nil defaults to true (transient 1-frame 12ms Active Layer stroke prediction)
-	UniformPen        bool    // fixed-width control for matched handwriting trials
-	ContinuousMode    bool    // infer pen lifts within one press (pen only)
-	LigatureMode      bool    // opt-in Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动游丝")
+	MouseFallback     *bool                 // nil defaults to true
+	SniperSlowdown    *bool                 // nil defaults to true (software low-DPI slowdown during keyboard Hold-to-Draw)
+	PrecisionScale    float64               // <= 0 defaults to ink.DefaultPrecisionScale (0.50), clamped [0.35, 1.0]
+	BeautifyEnabled   *bool                 // nil defaults to true (<=1.5px post-stroke beautification on pen-up)
+	PredictionEnabled *bool                 // nil defaults to true (transient 1-frame 12ms Active Layer stroke prediction)
+	UniformPen        bool                  // fixed-width control for matched handwriting trials
+	References        *ink.StrokeReferences // optional local evidence at pen-up
+	ContinuousMode    bool                  // infer pen lifts within one press (pen only)
+	LigatureMode      bool                  // opt-in Continuous Chinese Cursive Ligature Mode ("连写模式 · 自动游丝")
 	ShapeSnapping     bool
 	SnapDwellDuration time.Duration // <= 0 defaults to ink.DefaultDwellDuration (450ms)
 	EraserRadius      float64       // <= 0 defaults to DefaultEraserRadius
@@ -177,7 +178,10 @@ type Controller struct {
 	springEnabled     bool
 	predictionEnabled bool
 	predictionHorizon time.Duration
+	references        *ink.StrokeReferences
 	continuousMode    bool
+	manualTransfers   bool
+	correction        correctionPointer
 	ligatureMode      bool
 	shapeSnapping     bool
 	snapCfg           ink.SnapConfig
@@ -366,6 +370,7 @@ func NewController(cfg Config) *Controller {
 		beautifyEnabled:    beautifyEnabled,
 		predictionEnabled:  predictionEnabled,
 		predictionHorizon:  ink.DefaultPredictionHorizon,
+		references:         cfg.References,
 		continuousMode:     cfg.ContinuousMode,
 		ligatureMode:       cfg.LigatureMode,
 		shapeSnapping:      cfg.ShapeSnapping,
@@ -409,6 +414,7 @@ func NewController(cfg Config) *Controller {
 		SurfaceTheme:      surfaceSig,
 		BeautifyEnabled:   &beautifyEnabled,
 		PredictionEnabled: &predictionEnabled,
+		References:        cfg.References,
 		ContinuousMode:    cfg.ContinuousMode,
 		LigatureMode:      cfg.LigatureMode,
 		InputConfig:       inputCfg,
@@ -499,6 +505,7 @@ func (c *Controller) setModeAt(mode ink.ToolMode, now time.Time) {
 	prevMode := c.mode
 	res := c.input.SetMode(mode, now)
 	c.mode = mode
+	c.correction = correctionPointer{}
 	whiteboardVisibilityChanged := c.whiteboardMode && (prevMode == ink.ToolPassThrough) != (mode == ink.ToolPassThrough)
 
 	var bakedStatic bool
@@ -824,6 +831,7 @@ func (c *Controller) ContinuousMode() bool {
 func (c *Controller) SetContinuousMode(enabled bool) {
 	c.mu.Lock()
 	c.continuousMode = enabled
+	c.correction = correctionPointer{}
 	c.mu.Unlock()
 	c.zoom.SetContinuousMode(enabled)
 }
@@ -1114,6 +1122,7 @@ func (c *Controller) HandleFocusLost() {
 	now := time.Now()
 	c.mu.Lock()
 	wasDrawing := c.input.IsDrawing()
+	c.correction = correctionPointer{}
 	res := c.input.OnFocusLost(now)
 	c.restoreMainTouchpadConfigLocked()
 	c.touchpadActive = false
@@ -1365,6 +1374,13 @@ func (c *Controller) handlePointer(kind ui.PointerEventKind, x, y float64, butto
 	wasDrawing := c.input.IsDrawing()
 	var bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer bool
 	var warpRes ink.InputResult
+	applyEdit := c.correction.step(kind, x, y, button, mouse && !wasDrawing && c.mode == ink.ToolPen && c.continuousMode)
+	if applyEdit {
+		if c.doc.EditTransfer(c.correction.rangeAt(1)) {
+			c.markStaticDirtyLocked(BakeCorrection)
+			bakedStatic, histChanged = true, true
+		}
+	}
 
 	switch kind {
 	case ui.PointerMove:
@@ -1377,6 +1393,11 @@ func (c *Controller) handlePointer(kind ui.PointerEventKind, x, y float64, butto
 			_ = c.input.OnPointerMove(x, y, now)
 			res := c.input.OnPointerDown(now, mouse)
 			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(res, wasDrawing, now)
+		} else if mouse && c.input.IsPenDown() {
+			// MyGo hands capture to the new button. We may never get
+			// the primary release. Preserve ink and any keyboard hold.
+			warpRes = c.input.OnMouseUp(now)
+			bakedStatic, histChanged, drawChanged, isNowDrawing, needSnapTimer = c.applyInputResultLocked(warpRes, wasDrawing, now)
 		}
 
 	case ui.PointerRelease:
@@ -1757,8 +1778,12 @@ func (c *Controller) Mount(ctx *ui.Context) ui.Element {
 			OnHover(func(in bool) {
 				if in {
 					c.setPointerInPad(false)
-					c.requestRepaint(false, true)
+				} else {
+					c.mu.Lock()
+					c.correction.hover = c.correction.down
+					c.mu.Unlock()
 				}
+				c.requestRepaint(false, true)
 			}).
 			OnPointerMove(func(x, y float32) {
 				c.HandlePointerAt(ui.PointerMove, float64(x), float64(y), 0, c.now())
@@ -1978,6 +2003,7 @@ func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 		isPenDown := c.input.IsPenDown()
 		nib, hasCursor := c.input.NibPosition()
 		inPad := c.pointerInPad
+		correction := c.correction
 		activeStyle := c.activeStyle
 		// Each preview owns immutable geometry. The next frame replaces
 		// these slices as a unit without mutating the previous arrays.
@@ -2023,6 +2049,9 @@ func (c *Controller) drawActiveLayer(p *ui.Painter, r ui.Rect) {
 
 		// 4. Visual nib crosshair in Draw Mode (hidden in PassThrough, ToolText, or while cursor is inside open ZoomBox pad).
 		if mode != ink.ToolPassThrough && mode != ink.ToolText && hasCursor && (!inPad || !zoomOpen) {
+			if !isPenDown && correction.hover {
+				drawCorrection(p, c.doc.FindTransfer(correction.rangeAt(1)), correction, 1)
+			}
 			drawNibCrosshair(p, nib, mode, color, baseWidth, eraserRadius, isPenDown)
 		}
 	}
@@ -2145,6 +2174,7 @@ func (c *Controller) finalizeStrokeLocked(res ink.InputResult, now time.Time) (b
 	}
 
 	stroke := ink.FinishStroke(res, stStyle, snapped, c.beautifyEnabled)
+	c.references.RefineTransfers(stroke)
 	if stroke == nil {
 		c.clearActivePreviewLocked()
 		return false, false
@@ -2228,6 +2258,7 @@ func (c *Controller) currentStrokeStyleLocked() ink.StrokeStyle {
 			st.Thinning, st.StartTaper, st.EndTaper = 0, 0, 0
 		}
 		st.Continuous = c.continuousMode
+		st.ManualTransfers = c.manualTransfers
 		st.LigatureEnabled = c.ligatureMode && !st.Continuous
 		return st
 	}
@@ -2246,6 +2277,7 @@ func (c *Controller) zoomBaseStyle() ink.StrokeStyle {
 	st.Smoothing = c.smoothing
 	st.SpringEnabled = c.springEnabled
 	st.Continuous = c.continuousMode
+	st.ManualTransfers = c.manualTransfers
 	st.LigatureEnabled = c.ligatureMode && !st.Continuous
 	return st
 }
