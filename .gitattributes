@@ -1,4 +1,10 @@
 # Preserve upstream licensing and reproducible data across Windows checkouts.
+# Prevent the checkout's core.autocrlf from changing future Go binaries.
+# The two font notices are part of the binary through go:embed.
+*.go text eol=lf
+/go.mod text eol=lf
+/go.sum text eol=lf
+/internal/handwrite/fonts/OFL*.txt text eol=lf
 # The original licence includes trailing spaces on two lines.
 /hanzi/ARPHICPL.TXT -text -whitespace
 /hanzi/medians.txt -text -diff linguist-vendored

@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      public_updates:
+        description: 'Check the deployed signed feed on six native hosts (use after publication)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +25,7 @@ env:
 
 jobs:
   verify:
+    if: github.event_name != 'workflow_dispatch' || !inputs.public_updates
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -101,3 +107,57 @@ jobs:
               -ldflags "-s -w" \
               -o "dist/deziro-canvas-darwin-${arch}" ./cmd/deziro-canvas
           done
+
+  check-public-updates:
+    name: Signed update on ${{ matrix.os }}-${{ matrix.cpu }}
+    if: github.event_name == 'workflow_dispatch' && inputs.public_updates && github.repository == 'qiyuanhuakai/dezirocanvas'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows, cpu: amd64, runner: windows-latest}
+          - {os: windows, cpu: arm64, runner: windows-11-arm}
+          - {os: linux, cpu: amd64, runner: ubuntu-24.04}
+          - {os: linux, cpu: arm64, runner: ubuntu-24.04-arm}
+          - {os: darwin, cpu: amd64, runner: macos-26-intel}
+          - {os: darwin, cpu: arm64, runner: macos-26}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+          architecture: ${{ matrix.cpu == 'arm64' && 'arm64' || 'x64' }}
+      - name: Verify official updates through Settings on this host
+        shell: bash
+        env:
+          EXPECT_OS: ${{ matrix.os }}
+          EXPECT_CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOHOSTOS)" = "$EXPECT_OS"
+          test "$(go env GOHOSTARCH)" = "$EXPECT_CPU"
+          version="$(sed -n 's/^var Version = "\([0-9.]*\)"\r*$/\1/p' cmd/deziro-canvas/app.go)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          go mod download
+          go mod verify
+          mkdir update-screens
+          export CANVAS_TEST_CAPTURES="$(pwd -W 2>/dev/null || pwd)/update-screens"
+          export CANVAS_LIVE_SIGNED_VERSION="v$version"
+          go test -mod=readonly -count=1 -v -timeout 8m -tags mygo_nowebview \
+            -run '^TestSignedReleaseUI$' ./cmd/deziro-canvas | tee results.log
+          ext=tar.gz
+          if [[ "$EXPECT_OS" == windows ]]; then ext=zip; fi
+          grep -F -- "verified deziro-canvas_${version}_${EXPECT_OS}_${EXPECT_CPU}.$ext " results.log
+          for step in ready current offer verified; do test -s "update-screens/$step.png"; done
+      - name: Keep the four views of the update panel
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: update-panel-${{ matrix.os }}-${{ matrix.cpu }}
+          path: update-screens/*.png
+          if-no-files-found: error
+          retention-days: 14

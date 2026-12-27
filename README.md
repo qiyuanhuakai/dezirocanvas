@@ -170,10 +170,18 @@ v0.1.0 需要从上面的下载链接手动升级一次。应用内检查使用 
 从 v0.1.1 开始，六个归档和校验表由同一次 GitHub Actions 构建证明覆盖。将发布页里的 `provenance.sigstore.json` 和要检查的归档放在一起，用 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) 验证。其他平台只需替换第一处文件名。
 
 ~~~sh
-gh attestation verify deziro-canvas_0.1.1_windows_amd64.zip --repo qiyuanhuakai/dezirocanvas --bundle provenance.sigstore.json --source-ref refs/tags/v0.1.1 --signer-workflow qiyuanhuakai/dezirocanvas/.github/workflows/release.yml --deny-self-hosted-runners
+gh attestation verify deziro-canvas_0.1.1_windows_amd64.zip --repo qiyuanhuakai/dezirocanvas --bundle provenance.sigstore.json --source-ref refs/tags/v0.1.1 --source-digest 04caac148a759320a8177c1cb396707451d81279 --signer-workflow qiyuanhuakai/dezirocanvas/.github/workflows/release.yml --deny-self-hosted-runners
 ~~~
 
 GitHub 构建证明和应用内的更新目录签名各有用途。这次发布没有附加 Windows Authenticode 签名或 macOS 公证。
+
+### 复现和验收
+
+复现 [v0.1.1](https://github.com/qiyuanhuakai/dezirocanvas/tree/v0.1.1) 时，请在检出前选择与[构建任务](https://github.com/qiyuanhuakai/dezirocanvas/actions/runs/52147804370)一致的换行方式。Windows 使用 `core.autocrlf=true`，Linux 和 macOS 使用 `false`。使用 Go 1.27.5 与该标签下的 [release.yml](https://github.com/qiyuanhuakai/dezirocanvas/blob/v0.1.1/.github/workflows/release.yml) 参数，在干净目录构建，将输出放在源码树外。比较解压后的程序，压缩包时间戳可能不同。
+
+v0.1.1 之后的主分支通过 [.gitattributes](.gitattributes) 统一 Go 源码、模块文件和两份嵌入程序的字体许可文本的换行。只统一 Go 源码，仍会因许可文本不同而得到不同的程序摘要。
+
+官网完成部署后，维护者可在 [CI](https://github.com/qiyuanhuakai/dezirocanvas/actions/workflows/ci.yml) 手动选择 `public_updates`。请在源码版本与已批准版本一致时运行。六种系统和架构各自通过设置页检查当前版本，再用同一控制器模拟旧版本、下载并校验归档。测试确认文件路径传给定位回调，并在退出时清理临时文件。它不会打开文件管理器、运行下载的程序或替换已安装应用。常规推送和拉取请求仍使用离线测试。
 
 ## 开源协议（License）与致谢
 
