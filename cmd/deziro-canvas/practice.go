@@ -13,6 +13,7 @@ import (
 // device registration or single-instance toggle is needed for these tests.
 func runPractice() {
 	mygo.App.WhenReady(func() {
+		registerTextFallback()
 		board := practice.New(func(s string) error { return mygo.Clipboard.Write(transfer.TextData(s)) })
 		board.References = packagedReferences()
 		win := mygo.NewWindow(mygo.WindowOptions{

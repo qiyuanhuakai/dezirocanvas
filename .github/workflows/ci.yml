@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -122,7 +122,7 @@ jobs:
           - {os: linux, cpu: amd64, runner: ubuntu-24.04}
           - {os: linux, cpu: arm64, runner: ubuntu-24.04-arm}
           - {os: darwin, cpu: amd64, runner: macos-26-intel}
-          - {os: darwin, cpu: arm64, runner: macos-26}
+          - {os: darwin, cpu: arm64, runner: macos-15}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -141,6 +141,15 @@ jobs:
           set -euo pipefail
           test "$(go env GOHOSTOS)" = "$EXPECT_OS"
           test "$(go env GOHOSTARCH)" = "$EXPECT_CPU"
+          if [[ "$EXPECT_OS" == linux ]]; then
+            # Restrict just this process to Latin fonts. The app must render
+            # Chinese update actions with the existing bundled font.
+            export FONTCONFIG_FILE="$RUNNER_TEMP/canvas-fonts.conf"
+            test -d /usr/share/fonts/truetype/dejavu
+            printf '%s\n' '<fontconfig><dir>/usr/share/fonts/truetype/dejavu</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>' > "$FONTCONFIG_FILE"
+            cjk="$(fc-list :lang=zh)"
+            test -z "$cjk"
+          fi
           version="$(sed -n 's/^var Version = "\([0-9.]*\)"\r*$/\1/p' cmd/deziro-canvas/app.go)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           go mod download

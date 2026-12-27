@@ -157,6 +157,8 @@ go build -tags mygo_nowebview -trimpath -ldflags "-s -w -H=windowsgui" -o deziro
 
 在 [GitHub Releases](https://github.com/qiyuanhuakai/dezirocanvas/releases/latest) 下载对应系统的压缩包并完整解压。Windows 使用 `.zip`，macOS 和 Linux 使用 `.tar.gz`。Intel 和 AMD 电脑选 `amd64`，Apple 芯片和 Windows on Arm 设备选 `arm64`。Windows 双击 `deziro-canvas.exe` 即可启动，`practice.cmd` 可打开独立试写窗口。
 
+**Linux 中文显示**　如果 v0.1.1 的设置按钮是空白的，请在系统中安装中文字体（如 Ubuntu 的 `fonts-noto-cjk`）后重启应用，或在设置里选择 English。主分支已为工具栏、设置和试写窗口启用随程序提供的 Noto Sans SC 作为后备字体，无需安装到系统。
+
 ### 检查更新
 
 从 v0.1.1 开始，在设置底部的「软件更新」点「检查更新」。有新版本时，点「下载并校验」，校验通过后点「显示文件」。请先把压缩包复制到其他目录，或解压到新目录，再退出旧版。重新检查或退出会清理临时文件。应用不会自行覆盖程序、启动新版或在后台轮询。

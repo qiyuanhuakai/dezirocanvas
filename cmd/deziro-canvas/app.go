@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -136,9 +137,20 @@ func BuildWindowOptions(disp mygo.Display, content mygo.Content) mygo.WindowOpti
 	}
 }
 
+// A minimal Linux desktop may have no CJK fonts. Let Pango fall back to
+// the same font we already ship for the print tool. No system install.
+var registerTextFallback = sync.OnceFunc(func() {
+	if runtime.GOOS == "linux" {
+		if err := ui.RegisterFont(handwrite.PrintFontData(), ""); err != nil {
+			log.Print("deziro-canvas: CJK font registration unavailable, using system fonts")
+		}
+	}
+})
+
 // NewAppController constructs and wires together internal/ink, internal/canvas,
 // internal/ui, and the platform overlayHost.
 func NewAppController(host overlayHost) *AppController {
+	registerTextFallback()
 	doc := ink.NewDocument()
 	sysDark := false
 	if host != nil {

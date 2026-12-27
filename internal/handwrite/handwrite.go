@@ -25,6 +25,10 @@ var embeddedPrintFontOTF []byte
 //go:embed fonts/OFL-NotoSansSC.txt
 var embeddedPrintFontLicense string
 
+// PrintFontData returns the existing Noto Sans SC font for UI registration.
+// The shared bytes are read-only for the lifetime of the process.
+func PrintFontData() []byte { return embeddedPrintFontOTF }
+
 // TextStyle selects the visual typography style rendered by Engine.RenderText.
 type TextStyle string
 
