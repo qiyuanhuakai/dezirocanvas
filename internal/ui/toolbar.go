@@ -545,6 +545,7 @@ func clampFloat32(v, lo, hi float32) float32 {
 // ToolbarCallbacks connects toolbar and settings interactions back to the
 // canvas controller and host application.
 type ToolbarCallbacks struct {
+	RenderUpdates                 func(*mygoui.Context, *ThemeManager, i18n.Locale)
 	OnLocaleChange                func(locale i18n.Locale)
 	OnModeChange                  func(mode ink.ToolMode)
 	OnColorChange                 func(rgba uint32)

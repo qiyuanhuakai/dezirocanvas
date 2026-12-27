@@ -4,7 +4,7 @@
 
 一块用普通鼠标就能写字的透明白板。直接在幻灯片或网页上做批注，按 `B` 切到白板，按 `Alt+D` 把鼠标交还给底下的窗口。悬浮工具条仍可点击。
 
-[下载 v0.1.0 稳定版](https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.0) · [Windows x64](https://github.com/qiyuanhuakai/dezirocanvas/releases/download/v0.1.0/deziro-canvas_0.1.0_windows_amd64.zip) · [试写指南](docs/continuous-writing.md)
+[下载 v0.1.1 稳定版](https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.1) · [Windows x64](https://github.com/qiyuanhuakai/dezirocanvas/releases/download/v0.1.1/deziro-canvas_0.1.1_windows_amd64.zip) · [试写指南](docs/continuous-writing.md)
 
 ## 左键只按一次，写个“三”
 
@@ -99,16 +99,16 @@ DeziroCanvas/
 │   ├── canvas/              # 双层渲染与交互
 │   │   ├── raster.go        # 物理 DPI 离屏预乘 RGBA 解析光栅化器（支持变透明游丝分段、NonZero / EvenOdd，无 MaskAtlas 限制）
 │   │   ├── renderer.go      # Static Layer（持久化 Bitmap）+ Active Layer（实时游丝/预测预览、触控板绝对输入与 SDF 准星）
-│   │   ├── surface.go       # deziro-ui v0.8.1 平白 / 液态玻璃悬浮卡片与官方 desktop.Backdrop 毛玻璃材质封装
+│   │   ├── surface.go       # deziro-ui v0.10.2 平白 / 液态玻璃悬浮卡片与官方 desktop.Backdrop 毛玻璃材质封装
 │   │   ├── handwrite_input.go # 原生 IME 内联手写文本输入卡片与实时矢量手写预览
 │   │   ├── strip.go         # 书写带换组和提交方式
 │   │   ├── pad_history.go   # 放大盒内逐笔撤销和重做
 │   │   └── zoombox.go       # 放大盒视图投影、锚点和批量提交
-│   └── ui/                  # 100% 基于 deziro-ui v0.8.1（MITNC-1.0）的原生界面层
-│       ├── theme.go         # deziro-ui v0.8.1 平白 / 液态玻璃主题管理、自动桌面配方控件、透明根节点绑定与明暗/系统主题切换
+│   └── ui/                  # 100% 基于 deziro-ui v0.10.2（MITNC-1.0）的原生界面层
+│       ├── theme.go         # deziro-ui v0.10.2 平白 / 液态玻璃主题管理、自动桌面配方控件、透明根节点绑定与明暗/系统主题切换
 │       ├── toolbar.go       # 可停靠悬浮工具条（实时交互区域跟踪）、RGB 自定义取色器与状态指示器
 │       └── settings.go      # 笔迹/手感/连写模式/放大盒/手写字号/触控板数位板/多语言设置 Popover
-├── .github/workflows/       # CI 验证与跨平台自动发布工作流
+├── .github/workflows/       # CI 验证、跨平台构建与来源证明
 └── go.mod
 ```
 
@@ -116,7 +116,7 @@ DeziroCanvas/
 
 ## 本地构建与运行
 
-项目基于 Go、MyGo Native 和 [deziro-ui v0.8.1](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.8.1/packages/ui-native)，构建标签 `mygo_nowebview` 会关闭 WebView 依赖。
+项目基于 Go、MyGo Native 和 [deziro-ui v0.10.2](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.10.2/packages/ui-native)，构建标签 `mygo_nowebview` 会关闭 WebView 依赖。
 
 ### 环境要求
 
@@ -157,12 +157,30 @@ go build -tags mygo_nowebview -trimpath -ldflags "-s -w -H=windowsgui" -o deziro
 
 在 [GitHub Releases](https://github.com/qiyuanhuakai/dezirocanvas/releases/latest) 下载对应系统的压缩包并完整解压。Windows 使用 `.zip`，macOS 和 Linux 使用 `.tar.gz`。Intel 和 AMD 电脑选 `amd64`，Apple 芯片和 Windows on Arm 设备选 `arm64`。Windows 双击 `deziro-canvas.exe` 即可启动，`practice.cmd` 可打开独立试写窗口。
 
+### 检查更新
+
+从 v0.1.1 开始，在设置底部的「软件更新」点「检查更新」。有新版本时，点「下载并校验」，校验通过后点「显示文件」。请先把压缩包复制到其他目录，或解压到新目录，再退出旧版。重新检查或退出会清理临时文件。应用不会自行覆盖程序、启动新版或在后台轮询。
+
+v0.1.0 需要从上面的下载链接手动升级一次。应用内检查使用 [Deziro SDK](https://github.com/qiyuanhuakai/dezirosdk/releases/tag/v0.2.0-dev.2) 校验官网的签名目录。签名或时效检查失败时，下载会暂停。离线时仍可正常书写。
+
+### 独立验证下载
+
 每个版本都附有 `SHA256SUMS.txt`。将它放到压缩包旁，可用 PowerShell 的 `Get-FileHash` 核对，或在有 GNU coreutils 的系统上运行 `sha256sum -c SHA256SUMS.txt --ignore-missing`。
+
+从 v0.1.1 开始，六个归档和校验表由同一次 GitHub Actions 构建证明覆盖。将发布页里的 `provenance.sigstore.json` 和要检查的归档放在一起，用 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) 验证。其他平台只需替换第一处文件名。
+
+~~~sh
+gh attestation verify deziro-canvas_0.1.1_windows_amd64.zip --repo qiyuanhuakai/dezirocanvas --bundle provenance.sigstore.json --source-ref refs/tags/v0.1.1 --signer-workflow qiyuanhuakai/dezirocanvas/.github/workflows/release.yml --deny-self-hosted-runners
+~~~
+
+GitHub 构建证明和应用内的更新目录签名各有用途。这次发布没有附加 Windows Authenticode 签名或 macOS 公证。
 
 ## 开源协议（License）与致谢
 
+- **手动更新**使用 [Deziro SDK v0.2.0-dev.2](https://github.com/qiyuanhuakai/dezirosdk/tree/sdk/v0.2.0-dev.2/sdk)，遵循 [MITNC-1.0](https://github.com/qiyuanhuakai/dezirosdk/blob/v0.2.0-dev.2/LICENSE)。
+
 - **DeziroCanvas 源代码**：采用 **[MITNC-1.0](LICENSE)**（MIT + NO CLAUDE，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）协议开源，完整许可文本见根目录 [LICENSE](LICENSE)。第 2 条列出了对 Anthropic 及相关方的限制。
-- **UI 控件与主题**：采用 [deziro-ui v0.8.1](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.8.1/packages/ui-native)（`packages/ui-native`，双许可 `MITNC-1.0 OR GPL-3.0-only`，本项目依 `MITNC-1.0` 使用，无 `ui-presets` 依赖）原生控件及随附的 **平白（FlatWhite）**、**液态玻璃（Liquid Glass）** 主题；其他第三方 Go 依赖保留各自开源许可。
+- **UI 控件与主题**：采用 [deziro-ui v0.10.2](https://github.com/qiyuanhuakai/deziro-ui/tree/v0.10.2/packages/ui-native)（`packages/ui-native`，双许可 `MITNC-1.0 OR GPL-3.0-only`，本项目依 `MITNC-1.0` 使用，无 `ui-presets` 依赖）原生控件及随附的 **平白（FlatWhite）**、**液态玻璃（Liquid Glass）** 主题；其他第三方 Go 依赖保留各自开源许可。
 - **可选笔顺参考**取自 [Hanzi Writer Data](https://github.com/chanind/hanzi-writer-data)，源自 [Make Me a Hanzi](https://github.com/skishore/makemeahanzi)。[参考数据](hanzi/README.md)按独立的 [ARPHIC PUBLIC LICENSE](hanzi/ARPHICPL.TXT) 分发，项目根目录的许可不适用于这些数据。
 - **内置字体**：
   - 拟真手写体速打功能内嵌开源手写字体 **龙藏体（Long Cang）**（[googlefonts/longcang](https://github.com/googlefonts/longcang)），基于 **SIL Open Font License 1.1** 协议发布，完整许可文本见 [internal/handwrite/fonts/OFL.txt](internal/handwrite/fonts/OFL.txt)。

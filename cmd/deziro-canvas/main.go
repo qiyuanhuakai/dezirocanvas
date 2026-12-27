@@ -206,6 +206,7 @@ func main() {
 		})
 		win.OnClosed(func() {
 			if appCtrl != nil {
+				appCtrl.closeUpdates()
 				appCtrl.CloseTouchpad()
 			}
 			host.setWindow(nil)
@@ -253,6 +254,7 @@ func main() {
 
 	mygo.App.OnQuit(func() {
 		if appCtrl != nil {
+			appCtrl.closeUpdates()
 			appCtrl.CloseTouchpad()
 		}
 		mygo.GlobalShortcut.UnregisterAll()
@@ -264,7 +266,12 @@ func main() {
 		}
 	})
 
-	if err := mygo.App.Run(); err != nil {
+	err = mygo.App.Run()
+	if appCtrl != nil && appCtrl.updates != nil {
+		appCtrl.closeUpdates()
+		appCtrl.updates.Wait()
+	}
+	if err != nil {
 		log.Fatalf("deziro-canvas: %v", err)
 	}
 }

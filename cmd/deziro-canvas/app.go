@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the application version (overridden via -ldflags in release builds).
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // Default global shortcut accelerators for toggling Pass-through <-> Draw Mode.
 var DefaultGlobalShortcuts = []string{
@@ -69,7 +69,8 @@ type touchpadDevice interface {
 // canvas, 2.5x ZoomBox, floating deziro-ui toolbar, settings popover, theme,
 // Precision Touchpad tablet mode, and Handwritten Text Quick-Type.
 type AppController struct {
-	mu sync.Mutex
+	updates updatePane
+	mu      sync.Mutex
 
 	host     overlayHost
 	doc      *ink.Document
@@ -219,7 +220,8 @@ func NewAppController(host overlayHost) *AppController {
 		},
 	})
 
-	a.toolbar = uipkg.NewToolbar(themeMgr, toolbarState, uipkg.ToolbarCallbacks{
+	a.updates = newUpdatePane(host)
+	callbacks := uipkg.ToolbarCallbacks{
 		OnLocaleChange: func(locale i18n.Locale) {
 			a.canvasCtrl.SetLocale(locale)
 		},
@@ -333,7 +335,11 @@ func NewAppController(host overlayHost) *AppController {
 		OnBoundsChange: func() {
 			a.OnToolbarBoundsChanged()
 		},
-	})
+	}
+	if a.updates != nil {
+		callbacks.RenderUpdates = a.updates.Render
+	}
+	a.toolbar = uipkg.NewToolbar(themeMgr, toolbarState, callbacks)
 
 	// Keep canvas backdrop and floating overlays synced whenever theme mode or
 	// MIT surface theme (平白 / 液态玻璃) changes.
@@ -888,6 +894,7 @@ func (a *AppController) handleTouchpadSampleAsync(sample touchpad.Sample) {
 // Quit unregisters global shortcuts, closes touchpad hooks, releases active
 // strokes, and terminates the app.
 func (a *AppController) Quit() {
+	a.closeUpdates()
 	a.CloseTouchpad()
 	a.canvasCtrl.CancelTouchpad()
 	a.canvasCtrl.HandleFocusLost()

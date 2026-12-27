@@ -694,7 +694,7 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						Label: i18n.LocaleDisplayName(l),
 					})
 				}
-				form.Row(c, patterns.FormRowOptions{Last: true}).Children(func() {
+				form.Row(c, patterns.FormRowOptions{Last: sp.cb.RenderUpdates == nil}).Children(func() {
 					form.Label(c, str.LanguageLabel)
 					form.Choices(
 						c,
@@ -712,6 +712,9 @@ func (sp *SettingsPopover) RenderContent(c *mygoui.Context) {
 						},
 					)
 				})
+				if sp.cb.RenderUpdates != nil {
+					sp.cb.RenderUpdates(c, sp.theme, loc)
+				}
 			})
 		})
 }

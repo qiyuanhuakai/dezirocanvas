@@ -5,22 +5,13 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release version tag (e.g. v0.0.1). Leave blank to build a dry-run artifact bundle.'
-        required: false
-        type: string
-      publish:
-        description: 'Create/update the GitHub Release when triggered manually with a v* tag'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 env:
-  GOTOOLCHAIN: auto
+  GOTOOLCHAIN: local
+  GOWORK: off
 
 jobs:
   build:
@@ -38,45 +29,38 @@ jobs:
             runner: ubuntu-24.04
           - name: macOS (arm64 + amd64)
             os: darwin
-            runner: macos-latest
+            runner: macos-26-intel
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
-      - name: Resolve release version (Windows)
-        if: matrix.os == 'windows'
-        shell: pwsh
+      - name: Verify commit and version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $tag = $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.tag }}')) {
-            $tag = '${{ inputs.tag }}'
-          } else {
-            $tag = "v0.0.0-dev+$($env:GITHUB_SHA.Substring(0, 7))"
-          }
-          $ver = $tag -replace '^v', ''
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Resolve release version (Unix)
-        if: matrix.os != 'windows'
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            tag="${{ inputs.tag }}"
-          else
-            tag="v0.0.0-dev+${GITHUB_SHA:0:7}"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.verification.verified)" = true
+          version="$(sed -n 's/^var Version = "\([0-9.]*\)"\r*$/\1/p' cmd/deziro-canvas/app.go)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$GITHUB_SHA"
           fi
-          ver="${tag#v}"
-          echo "RELEASE_TAG=${tag}" >> "${GITHUB_ENV}"
-          echo "RELEASE_VERSION=${ver}" >> "${GITHUB_ENV}"
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          go mod download
+          go mod verify
+          test -z "$(git status --porcelain)"
 
       - name: Run go vet
         run: go vet -tags mygo_nowebview ./...
@@ -104,7 +88,7 @@ jobs:
             $env:CGO_ENABLED = '0'
             $env:GOOS = 'windows'
             $env:GOARCH = $arch
-            go build -tags mygo_nowebview -trimpath `
+            go build -mod=readonly -buildvcs=true -tags mygo_nowebview -trimpath `
               -ldflags "-s -w -H=windowsgui -X main.Version=$ver" `
               -o "$stage/deziro-canvas.exe" ./cmd/deziro-canvas
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -133,7 +117,7 @@ jobs:
           for arch in amd64 arm64; do
             stage="${RUNNER_TEMP}/deziro-canvas_${ver}_linux_${arch}"
             mkdir -p "${stage}"
-            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -mod=readonly -buildvcs=true \
               -tags mygo_nowebview -trimpath \
               -ldflags "-s -w -X main.Version=${ver}" \
               -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
@@ -169,7 +153,7 @@ jobs:
           for arch in arm64 amd64; do
             stage="${RUNNER_TEMP}/deziro-canvas_${ver}_darwin_${arch}"
             mkdir -p "${stage}"
-            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build \
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -mod=readonly -buildvcs=true \
               -tags mygo_nowebview -trimpath \
               -ldflags "-s -w -X main.Version=${ver}" \
               -o "${stage}/deziro-canvas" ./cmd/deziro-canvas
@@ -188,65 +172,56 @@ jobs:
             tar -C "${stage}" -czf "dist/deziro-canvas_${ver}_darwin_${arch}.tar.gz" .
           done
 
+      - name: Keep the source tree clean
+        shell: bash
+        run: test -z "$(git status --porcelain)"
+
       - name: Upload platform archives
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-${{ matrix.os }}
           path: dist/deziro-canvas_*
           if-no-files-found: error
           retention-days: 7
 
-  release:
-    name: Checksums & GitHub Release
-    needs: [build]
-    runs-on: ubuntu-latest
+  attest:
+    name: Attest all six archives and their checksums
+    needs: build
+    if: github.repository == 'qiyuanhuakai/dezirocanvas' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Download all platform archives
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: release-*
           merge-multiple: true
           path: dist
-
-      - name: Generate SHA256SUMS.txt
+      - name: Bind the complete matrix to the tag
+        working-directory: dist
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum deziro-canvas_* | LC_ALL=C sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(find . -mindepth 1 | wc -l)" -eq 6
+          sha256sum deziro-canvas_${version}_{darwin,linux}_{amd64,arm64}.tar.gz deziro-canvas_${version}_windows_{amd64,arm64}.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        id: provenance
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Attach the verification bundle
+        env:
+          PROOF: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp "$PROOF" dist/provenance.sigstore.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-bundle
           path: dist/*
           if-no-files-found: error
+          compression-level: 0
           retention-days: 14
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(inputs.tag, 'v'))
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="${{ inputs.tag }}"
-          fi
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber
-          elif [[ -f "docs/release-${TAG}.md" ]]; then
-            gh release create "${TAG}" dist/* \
-              --title "DeziroCanvas ${TAG}" \
-              --latest --verify-tag --notes-file "docs/release-${TAG}.md"
-          else
-            gh release create "${TAG}" dist/* \
-              --title "DeziroCanvas ${TAG}" \
-              --generate-notes
-          fi
