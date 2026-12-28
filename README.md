@@ -4,7 +4,7 @@
 
 一块用普通鼠标就能写字的透明白板。直接在幻灯片或网页上做批注，按 `B` 切到白板，按 `Alt+D` 把鼠标交还给底下的窗口。悬浮工具条仍可点击。
 
-[下载 v0.1.1 稳定版](https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.1) · [Windows x64](https://github.com/qiyuanhuakai/dezirocanvas/releases/download/v0.1.1/deziro-canvas_0.1.1_windows_amd64.zip) · [试写指南](docs/continuous-writing.md)
+[下载 v0.1.2 稳定版](https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.2) · [Windows x64](https://github.com/qiyuanhuakai/dezirocanvas/releases/download/v0.1.2/deziro-canvas_0.1.2_windows_amd64.zip) · [试写指南](docs/continuous-writing.md)
 
 ## 左键只按一次，写个“三”
 
@@ -157,7 +157,7 @@ go build -tags mygo_nowebview -trimpath -ldflags "-s -w -H=windowsgui" -o deziro
 
 在 [GitHub Releases](https://github.com/qiyuanhuakai/dezirocanvas/releases/latest) 下载对应系统的压缩包并完整解压。Windows 使用 `.zip`，macOS 和 Linux 使用 `.tar.gz`。Intel 和 AMD 电脑选 `amd64`，Apple 芯片和 Windows on Arm 设备选 `arm64`。Windows 双击 `deziro-canvas.exe` 即可启动，`practice.cmd` 可打开独立试写窗口。
 
-**Linux 中文显示**　如果 v0.1.1 的设置按钮是空白的，请在系统中安装中文字体（如 Ubuntu 的 `fonts-noto-cjk`）后重启应用，或在设置里选择 English。主分支已为工具栏、设置和试写窗口启用随程序提供的 Noto Sans SC 作为后备字体，无需安装到系统。
+**Linux 中文显示**　v0.1.2 为工具栏、设置和试写窗口启用了程序自带的 Noto Sans SC 后备字体，无需安装到系统。如果 v0.1.1 的中文按钮为空白，可先在设置里切换到 English，点「Check for updates」，或从本页下载新版。
 
 ### 检查更新
 
@@ -169,10 +169,10 @@ v0.1.0 需要从上面的下载链接手动升级一次。应用内检查使用 
 
 每个版本都附有 `SHA256SUMS.txt`。将它放到压缩包旁，可用 PowerShell 的 `Get-FileHash` 核对，或在有 GNU coreutils 的系统上运行 `sha256sum -c SHA256SUMS.txt --ignore-missing`。
 
-从 v0.1.1 开始，六个归档和校验表由同一次 GitHub Actions 构建证明覆盖。将发布页里的 `provenance.sigstore.json` 和要检查的归档放在一起，用 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) 验证。其他平台只需替换第一处文件名。
+从 v0.1.1 开始，六个归档和校验表由同一次 GitHub Actions 构建证明覆盖。将发布页里的 `provenance.sigstore.json` 和要检查的归档放在一起，用 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) 验证。以下命令适用于 Bash 和 PowerShell，读取 v0.1.2 标签指向的提交。其他平台只需替换归档文件名。
 
 ~~~sh
-gh attestation verify deziro-canvas_0.1.1_windows_amd64.zip --repo qiyuanhuakai/dezirocanvas --bundle provenance.sigstore.json --source-ref refs/tags/v0.1.1 --source-digest 04caac148a759320a8177c1cb396707451d81279 --signer-workflow qiyuanhuakai/dezirocanvas/.github/workflows/release.yml --deny-self-hosted-runners
+gh attestation verify deziro-canvas_0.1.2_windows_amd64.zip --repo qiyuanhuakai/dezirocanvas --bundle provenance.sigstore.json --source-ref refs/tags/v0.1.2 --source-digest "$(gh api repos/qiyuanhuakai/dezirocanvas/git/ref/tags/v0.1.2 --jq .object.sha)" --signer-workflow qiyuanhuakai/dezirocanvas/.github/workflows/release.yml --deny-self-hosted-runners
 ~~~
 
 GitHub 构建证明和应用内的更新目录签名各有用途。这次发布没有附加 Windows Authenticode 签名或 macOS 公证。
@@ -181,7 +181,7 @@ GitHub 构建证明和应用内的更新目录签名各有用途。这次发布�
 
 复现 [v0.1.1](https://github.com/qiyuanhuakai/dezirocanvas/tree/v0.1.1) 时，请在检出前选择与[构建任务](https://github.com/qiyuanhuakai/dezirocanvas/actions/runs/52147804370)一致的换行方式。Windows 使用 `core.autocrlf=true`，Linux 和 macOS 使用 `false`。使用 Go 1.27.5 与该标签下的 [release.yml](https://github.com/qiyuanhuakai/dezirocanvas/blob/v0.1.1/.github/workflows/release.yml) 参数，在干净目录构建，将输出放在源码树外。比较解压后的程序，压缩包时间戳可能不同。
 
-v0.1.1 之后的主分支通过 [.gitattributes](.gitattributes) 统一 Go 源码、模块文件和两份嵌入程序的字体许可文本的换行。只统一 Go 源码，仍会因许可文本不同而得到不同的程序摘要。
+从 v0.1.2 起，[.gitattributes](.gitattributes) 统一 Go 源码、模块文件和两份嵌入程序的字体许可文本的换行。在干净检出中按 [v0.1.2 工作流](https://github.com/qiyuanhuakai/dezirocanvas/blob/v0.1.2/.github/workflows/release.yml) 构建即可。维护者更新 `app.go` 中的版本号后，请运行 `go generate ./assets` 并提交更新的两份 Windows 资源。打包时会核对程序属性与版本号。
 
 官网完成部署后，维护者可在 [CI](https://github.com/qiyuanhuakai/dezirocanvas/actions/workflows/ci.yml) 手动选择 `public_updates`。请在源码版本与已批准版本一致时运行。六种系统和架构各自通过设置页检查当前版本，再用同一控制器模拟旧版本、下载并校验归档。测试确认文件路径传给定位回调，并在退出时清理临时文件。它不会打开文件管理器、运行下载的程序或替换已安装应用。常规推送和拉取请求仍使用离线测试。
 

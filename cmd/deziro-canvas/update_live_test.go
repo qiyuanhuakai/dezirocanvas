@@ -61,7 +61,7 @@ func TestSignedReleaseUI(t *testing.T) {
 				cfg.Current = live
 			}
 			if scenario == "older" {
-				cfg.Current = "0.1.0"
+				cfg.Current = "0.1.1"
 			}
 			_ = u.client.Close()
 			u.installed = cfg.Current

@@ -39,7 +39,7 @@ func checkUpdateLayout(t *testing.T, width, height float32, prefix string) {
 				step   portable.Step
 				action string
 			}{{"offer", portable.Offered, text.download}, {"verified", portable.Verified, text.show}} {
-				u.view.Set(portable.ManualState{Step: state.step, Tag: "v0.1.2", ReleasePage: "https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.2"})
+				u.view.Set(portable.ManualState{Step: state.step, Tag: "v0.1.3", ReleasePage: "https://github.com/qiyuanhuakai/dezirocanvas/releases/tag/v0.1.3"})
 				tester.Frame()
 				header, ok := tester.Find(labels.SettingsTitle)
 				if !ok {

@@ -96,6 +96,10 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or -not ($info -match 'vcs\.modified=false$')) {
               throw "Expected a clean checkout for Windows $arch"
             }
+            $resource = (Get-Item -LiteralPath "$stage/deziro-canvas.exe").VersionInfo
+            if ($resource.FileVersion -cne $ver -or $resource.ProductVersion -cne $ver) {
+              throw "Windows $arch version resources must match $ver. Regenerate with go generate ./assets."
+            }
             Copy-Item README.md "$stage/README.md"
             New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
             Copy-Item docs/continuous-writing.md, docs/continuous-demo.png, docs/handwriting-models.md -Destination "$stage/docs"
